@@ -1,0 +1,94 @@
+name: CyNNL CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  documentation:
+    name: CyDoc 0.2.0 (English + French)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: .CyDocBuild/package-lock.json
+
+      - name: Install documentation toolchain
+        working-directory: .CyDocBuild
+        run: npm ci
+
+      - name: Validate and regenerate both languages
+        working-directory: .CyDocBuild
+        run: npm run check
+
+      - name: Check generated documentation is current
+        run: git diff --exit-code -- Documentation
+
+  cpu-headless:
+    name: CPU Headless (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2022 ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure (CPU-only, zero Vulkan)
+        run: >
+          cmake -B build-cpu -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCYNNL_ENABLE_VULKAN=OFF
+          -DCYNNL_BUILD_TESTS=ON
+          -DCYNNL_BUILD_BENCHMARKS=OFF
+
+      - name: Build cynnl_core & cynnl-tests-cpu
+        run: cmake --build build-cpu --parallel
+
+      - name: Run cynnl-tests-cpu
+        run: ctest --test-dir build-cpu --output-on-failure
+
+  vulkan-lavapipe:
+    name: Vulkan + Slang (Lavapipe)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan Loader & Mesa Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan-dev vulkan-tools
+
+      - name: Configure (Vulkan + Slang)
+        run: >
+          cmake -B build-vk -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCYNNL_ENABLE_VULKAN=ON
+          -DCYNNL_BUILD_TESTS=ON
+          -DCYNNL_BUILD_BENCHMARKS=OFF
+
+      - name: Build
+        run: cmake --build build-vk --parallel
+
+      - name: Run tests (CPU + Vulkan Lavapipe if built)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: ctest --test-dir build-vk --output-on-failure

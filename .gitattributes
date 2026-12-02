@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.hpp text eol=lf
+*.cpp text eol=lf
+*.slang text eol=lf
+*.cmake text eol=lf
+*.tgz binary

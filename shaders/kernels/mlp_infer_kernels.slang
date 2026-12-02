@@ -1,0 +1,100 @@
+// Copyright (c) 2026 CyNNL Contributors
+// SPDX-License-Identifier: MIT
+
+module mlp_infer_kernels;
+
+import cynnl;
+
+struct MlpInferPC {
+    uint sampleCount;
+    uint useIndirectCount;
+    uint maxSamples;
+    uint inputDim;
+    uint outputDim;
+    uint numLayers;
+    uint netMlpParamOffset;
+    uint netQuantWeightByteOffset;
+    uint netQuantScaleOffset;
+    uint indirectCountOffsetU32;
+    float leakyAlpha;
+    float softplusBeta;
+    float safeExpMaxLog;
+    uint pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<MlpInferPC> pc;
+
+// FP16 Inference Bindings
+[[vk::binding(0, 0)]] StructuredBuffer<CynnlLayerDesc> gLayers;
+[[vk::binding(1, 0)]] ByteAddressBuffer                gFp16Params;
+[[vk::binding(2, 0)]] StructuredBuffer<float>          gEncodedIn;
+[[vk::binding(3, 0)]] RWStructuredBuffer<float>        gOutputs;
+[[vk::binding(4, 0)]] StructuredBuffer<uint>           gIndirectCount;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
+    uint count = (pc.useIndirectCount != 0u)
+        ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
+        : pc.sampleCount;
+    uint s = tid.x;
+    if (s >= count) {
+        return;
+    }
+
+    float buf[CYNNL_MAX_HIDDEN];
+    uint inBase = s * pc.inputDim;
+    for (uint i = 0u; i < pc.inputDim; ++i) {
+        buf[i] = gEncodedIn[inBase + i];
+    }
+
+    CynnlActivationParams ap;
+    ap.leakyAlpha = pc.leakyAlpha;
+    ap.softplusBeta = pc.softplusBeta;
+    ap.safeExpMaxLog = pc.safeExpMaxLog;
+
+    cynnlMlpEvalFp16(pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
+
+    uint outBase = s * pc.outputDim;
+    for (uint o = 0u; o < pc.outputDim; ++o) {
+        gOutputs[outBase + o] = buf[o];
+    }
+}
+
+// DP4a INT8 Inference Bindings (same set 0 layout extended)
+[[vk::binding(5, 0)]] ByteAddressBuffer       gInt8Weights;
+[[vk::binding(6, 0)]] StructuredBuffer<float> gInt8Scales;
+[[vk::binding(7, 0)]] StructuredBuffer<float> gMlpFloatParams;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+public void mainInferDp4a(uint3 tid : SV_DispatchThreadID) {
+    uint count = (pc.useIndirectCount != 0u)
+        ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
+        : pc.sampleCount;
+    uint s = tid.x;
+    if (s >= count) {
+        return;
+    }
+
+    float buf[CYNNL_MAX_HIDDEN];
+    uint inBase = s * pc.inputDim;
+    for (uint i = 0u; i < pc.inputDim; ++i) {
+        buf[i] = gEncodedIn[inBase + i];
+    }
+
+    CynnlActivationParams ap;
+    ap.leakyAlpha = pc.leakyAlpha;
+    ap.softplusBeta = pc.softplusBeta;
+    ap.safeExpMaxLog = pc.safeExpMaxLog;
+
+    cynnlMlpEvalDp4a(pc.numLayers, pc.netQuantWeightByteOffset, pc.netQuantScaleOffset,
+                     pc.netMlpParamOffset, gLayers, gInt8Weights, gInt8Scales,
+                     gMlpFloatParams, ap, buf);
+
+    uint outBase = s * pc.outputDim;
+    for (uint o = 0u; o < pc.outputDim; ++o) {
+        gOutputs[outBase + o] = buf[o];
+    }
+}
