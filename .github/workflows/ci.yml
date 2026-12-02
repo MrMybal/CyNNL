@@ -77,6 +77,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan-dev vulkan-tools
 
+      - name: Select installed Lavapipe driver
+        run: |
+          lavapipe_icd="$(dpkg -L mesa-vulkan-drivers | awk '/\/lvp_icd(\.[^/]*)?\.json$/ { print; exit }')"
+          test -n "$lavapipe_icd"
+          test -f "$lavapipe_icd"
+          export VK_DRIVER_FILES="$lavapipe_icd"
+          printf 'VK_DRIVER_FILES=%s\n' "$VK_DRIVER_FILES" >> "$GITHUB_ENV"
+          vulkaninfo --summary
+
       - name: Configure (Vulkan + Slang)
         run: >
           cmake -B build-vk -G Ninja
@@ -89,6 +98,4 @@ jobs:
         run: cmake --build build-vk --parallel
 
       - name: Run tests (CPU + Vulkan Lavapipe if built)
-        env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: ctest --test-dir build-vk --output-on-failure
