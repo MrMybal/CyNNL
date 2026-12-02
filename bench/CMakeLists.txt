@@ -1,11 +1,11 @@
 add_executable(cynnl-bench
     main.cpp
-    "${CMAKE_SOURCE_DIR}/tests/vulkan/vk_test_harness.cpp"
+    "${PROJECT_SOURCE_DIR}/tests/vulkan/vk_test_harness.cpp"
 )
 
 target_include_directories(cynnl-bench
     PRIVATE
-        "${CMAKE_SOURCE_DIR}/tests/vulkan"
+        "${PROJECT_SOURCE_DIR}/tests/vulkan"
 )
 
 target_link_libraries(cynnl-bench

@@ -5,7 +5,7 @@ description: Create a non-owning context, select backends and record synchronize
 section: Manual
 order: 4
 parent: overview
-revision: 1
+revision: 2
 ---
 
 ## Build the runtime {#build}
@@ -46,6 +46,12 @@ auto net = std::move(networkResult).value();
 
 Keep `ctx` at a stable address and alive longer than networks and `GpuBuffer` objects that reference it. Wait for in-flight work before destroying those resources, and destroy them before the host device. Use `enableTraining = false` for an inference-only network to avoid training storage.
 
+## Fused inference and independent batch limits {#fused}
+
+Version 0.2.0 enables `VkNetworkCreateInfo.enableFusedInference` by default. `recordInfer` and `recordInferIndirect` evaluate the encoding and MLP in one dispatch using packed FP16 grid tables. Training keeps FP32 master/EMA parameters and synchronizes their FP16 representations after optimizer updates. Check `isFusedInferenceActive()` to observe this mode; set `enableFusedInference = false` before creation to compare with the separate encoding/MLP path. `recordEncode` and `recordInferMlpOnly` remain available for explicit pipelines.
+
+Set `maxInferBatchSize` and `maxTrainBatchSize` separately when a large inference batch accompanies a smaller online training batch. A zero value falls back to `maxBatchSize`; disabling training gives a training capacity of zero. Inspect the corresponding getters and `allocatedDeviceMemoryBytes()` instead of estimating the internal allocation from inference resolution alone. Allocate host buffers for the relevant capacity and keep submitted counts within it.
+
 ## Inspect selected backends {#backends}
 
 `ctx.capabilities()` exposes FP16, integer dot products, cooperative matrix/vector properties and subgroup information. Current cooperative paths require padded encoded dimensions ≤128. Cooperative vector inference also requires output dimensions ≤16; matrix compatibility requires the supported 16×16×16 shape and subgroup behavior. Cooperative matrix training additionally needs FP32 accumulation.
@@ -62,7 +68,7 @@ ctx.barrierComputeToCompute(cmd);
 net.recordInfer(cmd, queryInputs, queryOutputs, queryCount, true);
 ```
 
-For GPU-generated sample counts, `recordTrainStepIndirect` and `recordInferIndirect` accept a count buffer and a maximum count. Keep the maximum within `maxBatchSize()` and allocate buffers for that maximum. A producer writing the count needs compute-to-indirect/compute synchronization; `barrierComputeToIndirectAndCompute()` is provided. Manage cross-queue ownership and synchronization in the host. A compute-to-compute barrier does not cover every transfer or graphics consumer.
+For GPU-generated sample counts, `recordTrainStepIndirect` and `recordInferIndirect` accept a count buffer and a maximum count. Keep the maximum within `maxInferBatchSize()` for inference or `maxTrainBatchSize()` for training and allocate buffers for that maximum. A producer writing the count needs compute-to-indirect/compute synchronization; `barrierComputeToIndirectAndCompute()` is provided. Manage cross-queue ownership and synchronization in the host. A compute-to-compute barrier does not cover every transfer or graphics consumer.
 
 ## Transfer weights {#weights}
 

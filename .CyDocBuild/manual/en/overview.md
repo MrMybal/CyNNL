@@ -4,12 +4,12 @@ title: CyNNL overview
 description: Choose a CPU or Vulkan integration for compact neural rendering networks.
 section: Manual
 order: 0
-revision: 1
+revision: 2
 ---
 
 ## Choose your starting point {#getting-started}
 
-CyNNL 0.1.0 supplies differentiable encodings, small fully connected networks and training primitives. It is an engine-independent C++20 library with an optional Slang/Vulkan runtime. Rendering systems such as neural radiance caches and neural texture representations must be built around these primitives.
+CyNNL 0.2.0 supplies differentiable encodings, small fully connected networks and training primitives. It is an engine-independent C++20 library with an optional Slang/Vulkan runtime. Rendering systems such as neural radiance caches and neural texture representations must be built around these primitives.
 
 - [Build a CPU example](doc:quickstart#build) without Vulkan, Slang, Python or CUDA.
 - [Configure encodings and networks](doc:configuration) for your data.

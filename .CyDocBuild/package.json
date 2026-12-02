@@ -1,9 +1,11 @@
 {
   "name": "cynnl-documentation",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "cydoc build cydoc.config.json",
     "check": "cydoc check cydoc.config.json"

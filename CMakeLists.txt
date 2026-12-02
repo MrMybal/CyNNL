@@ -1,17 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(CyNNL
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Cy NeuralNetworkLibrary - Cross-vendor real-time neural rendering library (C++20 + Slang + Vulkan 1.3)"
     LANGUAGES C CXX
 )
 
 # ---------------------------------------------------------------------------
-# Options
+# Options (tests & benchmarks default ON only when CyNNL is the top-level project)
 # ---------------------------------------------------------------------------
+set(_cynnl_is_top_level OFF)
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_cynnl_is_top_level ON)
+endif()
+
 option(CYNNL_ENABLE_VULKAN    "Build Vulkan 1.3 + Slang runtime (cynnl_vk)" ON)
-option(CYNNL_BUILD_TESTS      "Build unit and parity tests"                 ON)
-option(CYNNL_BUILD_BENCHMARKS "Build Vulkan benchmarks (requires Vulkan)"   ON)
+option(CYNNL_BUILD_TESTS      "Build unit and parity tests"                 ${_cynnl_is_top_level})
+option(CYNNL_BUILD_BENCHMARKS "Build Vulkan benchmarks (requires Vulkan)"   ${_cynnl_is_top_level})
+
+set(CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public"
+    CACHE PATH "Directory containing CyNNL public inline Slang modules (import cynnl;)")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,6 +66,7 @@ target_include_directories(cynnl_core
 
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)
+set_target_properties(cynnl_core PROPERTIES CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public")
 cynnl_configure_target(cynnl_core)
 
 # ---------------------------------------------------------------------------

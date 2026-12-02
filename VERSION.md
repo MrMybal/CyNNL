@@ -1,8 +1,15 @@
-# CyNNL 0.1.0
+# CyNNL 0.2.0
 
 [Français](VERSION.fr.md) · [README](README.md)
 
-This source snapshot uses **0.1.0**, as declared by CMake. No stable/alpha/beta designation or binary release is established by this snapshot. CyDoc **0.2.0** is a separate documentation dependency.
+This source snapshot uses **0.2.0**, as declared by CMake. No stable/alpha/beta designation or binary release is established by this snapshot. CyDoc **0.2.0** is a separate documentation dependency.
+
+## Highlights in 0.2.0
+
+- **Fused Single-Pass Inference (`Encoding + MLP`)**: New fused Slang kernels for `GpuCoopVec`, `GpuCoopMat`, `GpuFp16`, and `GpuDp4a` plus compact packed `half2` FP16 `HashGrid3D`/`Grid2D` tables synced sparsely at the end of Adam/EMA (`enableFusedInference = true` by default; `recordEncode` and `recordInferMlpOnly` preserved).
+- **Split Inference & Training Batch Sizes**: `VkNetworkCreateInfo::maxInferBatchSize` and `maxTrainBatchSize` (0 falls back to `maxBatchSize` for 100% backward compatibility) keep VRAM footprint tiny for full-resolution 1440p/4K inference alongside online training.
+- **Zero-Copy Read-Only `BufferSlice` Accessors**: `VkNetwork` exposes live GPU weight/descriptor slices (`encodingSlicesBuffer`, `gridLevelsBuffer`, `encodingParamsBuffer`, `encodingParamsHalfBuffer`, `mlpLayerDescsBuffer`, `mlpFp16WeightsBuffer`, `mlpInt8*Buffer`, `mlpCoopVec*Buffer`) plus `cynnlEncodeHashGrid3DFp16` / `cynnlEncodeCompositeFp16` for inline Slang shaders.
+- **Clean Native `add_subdirectory()` & Out-of-Line `VkNetwork()`**: `${PROJECT_SOURCE_DIR}` throughout CMake, `CYNNL_PUBLIC_SLANG_DIR` cache var + target property, tests/benchmarks default `OFF` as a subproject, and out-of-line `VkNetwork::VkNetwork()` preventing MSVC incomplete-`Impl` errors in client structs.
 
 ## Included
 

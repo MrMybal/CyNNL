@@ -4,12 +4,12 @@ title: Présentation de CyNNL
 description: Choisir une intégration CPU ou Vulkan pour de petits réseaux de rendu neuronal.
 section: Manuel
 order: 0
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Choisir un point de départ {#getting-started}
 
-CyNNL 0.1.0 fournit des encodages différentiables, de petits réseaux entièrement connectés et des primitives d’entraînement. C’est une bibliothèque C++20 indépendante du moteur, avec runtime Slang/Vulkan optionnel. Les systèmes de rendu, comme les caches de radiance et représentations neuronales de textures, restent à construire autour de ces primitives.
+CyNNL 0.2.0 fournit des encodages différentiables, de petits réseaux entièrement connectés et des primitives d’entraînement. C’est une bibliothèque C++20 indépendante du moteur, avec runtime Slang/Vulkan optionnel. Les systèmes de rendu, comme les caches de radiance et représentations neuronales de textures, restent à construire autour de ces primitives.
 
 - [Compiler un exemple CPU](doc:quickstart#build) sans Vulkan, Slang, Python ni CUDA.
 - [Configurer les encodages et réseaux](doc:configuration) pour vos données.

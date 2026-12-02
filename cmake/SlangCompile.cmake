@@ -55,6 +55,7 @@ if(NOT CYNNL_SLANGC OR NOT EXISTS "${CYNNL_SLANGC}")
     message(FATAL_ERROR "CyNNL: slangc not found! Install Slang, pass -DCYNNL_SLANGC_PATH=..., or enable -DCYNNL_FETCH_SLANG=ON.")
 endif()
 
+set(CYNNL_SLANGC "${CYNNL_SLANGC}" CACHE FILEPATH "Resolved path to slangc executable" FORCE)
 message(STATUS "CyNNL: Using slangc at ${CYNNL_SLANGC}")
 
 function(cynnl_add_slang_shader)
@@ -82,8 +83,8 @@ function(cynnl_add_slang_shader)
         -fvk-use-entrypoint-name
         -emit-spirv-directly
         -O2
-        -I "${CMAKE_SOURCE_DIR}/shaders/public"
-        -I "${CMAKE_SOURCE_DIR}/shaders/kernels"
+        -I "${PROJECT_SOURCE_DIR}/shaders/public"
+        -I "${PROJECT_SOURCE_DIR}/shaders/kernels"
         -o "${_spv_file}"
     )
 
@@ -101,8 +102,8 @@ function(cynnl_add_slang_shader)
             "-DINPUT_SPV=${_spv_file}"
             "-DOUTPUT_HPP=${_hpp_file}"
             "-DSYMBOL_NAME=${_symbol}"
-            -P "${CMAKE_SOURCE_DIR}/cmake/EmbedSpv.cmake"
-        DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS} "${CMAKE_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+            -P "${PROJECT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+        DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS} "${PROJECT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
         COMMENT "Compiling Slang shader ${ARG_NAME} (${ARG_ENTRY}) -> SPIR-V"
         VERBATIM
     )

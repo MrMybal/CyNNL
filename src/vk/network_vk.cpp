@@ -12,6 +12,12 @@
 #include "mlp_infer_coopvec_spv.hpp"
 #include "mlp_infer_dp4a_spv.hpp"
 #include "mlp_infer_fp16_spv.hpp"
+#include "mlp_infer_fused_coopmat_spv.hpp"
+#include "mlp_infer_fused_coopmat_w64_spv.hpp"
+#include "mlp_infer_fused_coopvec_spv.hpp"
+#include "mlp_infer_fused_coopvec_w64_spv.hpp"
+#include "mlp_infer_fused_dp4a_spv.hpp"
+#include "mlp_infer_fused_fp16_spv.hpp"
 #include "mlp_train_bwd_dw_coopmat_atomicf32_spv.hpp"
 #include "mlp_train_bwd_dw_coopmat_spv.hpp"
 #include "mlp_train_bwd_dx_coopmat_spv.hpp"
@@ -231,6 +237,69 @@ struct CoopVecInferPC {
     float safeExpMaxLog;
 };
 
+struct FusedCoopVecPC {
+    uint32_t sampleCount;
+    uint32_t useIndirectCount;
+    uint32_t maxSamples;
+    uint32_t rawInputDim;
+    uint32_t encodedDim;
+    uint32_t paddedInputDim;
+    uint32_t sliceCount;
+    uint32_t netEncBaseOffset;
+    uint32_t hiddenWidth;
+    uint32_t outputDim;
+    uint32_t numLayers;
+    uint32_t netRowMajorWeightHalfOff;
+    uint32_t netOptWeightByteOff;
+    uint32_t netBiasHalfOff;
+    uint32_t useOptimalLayout;
+    uint32_t indirectCountOffsetU32;
+    float leakyAlpha;
+    float softplusBeta;
+    float safeExpMaxLog;
+    uint32_t pad0;
+};
+
+struct FusedCoopMatPC {
+    uint32_t sampleCount;
+    uint32_t useIndirectCount;
+    uint32_t maxSamples;
+    uint32_t rawInputDim;
+    uint32_t encodedDim;
+    uint32_t paddedInputDim;
+    uint32_t sliceCount;
+    uint32_t netEncBaseOffset;
+    uint32_t hiddenWidth;
+    uint32_t outputDim;
+    uint32_t numLayers;
+    uint32_t netWeightHalfOffset;
+    uint32_t netBiasHalfOffset;
+    uint32_t indirectCountOffsetU32;
+    float leakyAlpha;
+    float softplusBeta;
+    float safeExpMaxLog;
+    uint32_t pad0;
+};
+
+struct FusedUniversalPC {
+    uint32_t sampleCount;
+    uint32_t useIndirectCount;
+    uint32_t maxSamples;
+    uint32_t rawInputDim;
+    uint32_t encodedDim;
+    uint32_t sliceCount;
+    uint32_t netEncBaseOffset;
+    uint32_t outputDim;
+    uint32_t numLayers;
+    uint32_t netMlpParamOffset;
+    uint32_t netQuantWeightByteOffset;
+    uint32_t netQuantScaleOffset;
+    uint32_t indirectCountOffsetU32;
+    float leakyAlpha;
+    float softplusBeta;
+    float safeExpMaxLog;
+};
+
 struct ComputePipelineBundle {
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -443,12 +512,15 @@ Status flattenEncoding(const EncodingConfig& cfg,
 struct VkNetwork::Impl {
     const VkContext* ctx = nullptr;
     NetworkConfig cfg{};
-    uint32_t maxBatchSize = 0;
-    uint32_t coopMaxSamples = 0; // alignUp(maxBatchSize, 32)
+    uint32_t maxInferBatchSize = 0;
+    uint32_t maxTrainBatchSize = 0;
+    uint32_t coopMaxTrainSamples = 0; // alignUp(maxTrainBatchSize, 32)
     bool enableTraining = true;
+    bool enableFusedInference = true;
     ExecutionBackend inferBackend = ExecutionBackend::GpuFp16;
     ExecutionBackend trainBackend = ExecutionBackend::GpuFp16;
     bool useCoopVecOptimalLayout = false;
+    uint64_t allocatedDeviceBytes = 0;
 
     uint32_t inputDim = 0;
     uint32_t encodedDim = 0;
@@ -495,6 +567,11 @@ struct VkNetwork::Impl {
     ComputePipelineBundle pipeTrainBwdDxCoopMat;
     ComputePipelineBundle pipeTrainBwdDwCoopMat;
     ComputePipelineBundle pipeInferCoopVec;
+    // v0.2 Fused single-pass inference pipelines
+    ComputePipelineBundle pipeInferFusedFp16;
+    ComputePipelineBundle pipeInferFusedDp4a;
+    ComputePipelineBundle pipeInferFusedCoopMat;
+    ComputePipelineBundle pipeInferFusedCoopVec;
 
     // Metadata buffers
     GpuBuffer slicesBuf;
@@ -520,9 +597,11 @@ struct VkNetwork::Impl {
     GpuBuffer mlpCoopVecOptBuf;
     GpuBuffer mlpEmaCoopVecOptBuf;
 
-    // Encoding parameter buffers
+    // Encoding parameter buffers (FP32 master/EMA + v0.2 FP16 half2 packed for fast inference!)
     GpuBuffer encMasterBuf;
     GpuBuffer encEmaBuf;
+    GpuBuffer encFp16Buf;
+    GpuBuffer encEmaFp16Buf;
 
     // Optimizer & scratchpad buffers
     GpuBuffer mlpMomentMBuf;
@@ -541,7 +620,7 @@ struct VkNetwork::Impl {
     GpuBuffer mlpGradsBuf;
     GpuBuffer encGradsBuf;
     GpuBuffer lossAccumBuf;
-    GpuBuffer indirectCmdBuf; // 48 bytes: [0]=wg64, [16]=wg32, [32]=wg16
+    GpuBuffer indirectCmdBuf; // 64 bytes: [0]=wg64, [16]=wg32, [32]=wg16, [48]=wg64 x maxGridLevels
 
     ~Impl() {
         if (ctx != nullptr) {
@@ -560,6 +639,10 @@ struct VkNetwork::Impl {
             pipeTrainBwdDxCoopMat.destroy(*ctx);
             pipeTrainBwdDwCoopMat.destroy(*ctx);
             pipeInferCoopVec.destroy(*ctx);
+            pipeInferFusedFp16.destroy(*ctx);
+            pipeInferFusedDp4a.destroy(*ctx);
+            pipeInferFusedCoopMat.destroy(*ctx);
+            pipeInferFusedCoopVec.destroy(*ctx);
             if (descPool != VK_NULL_HANDLE) {
                 ctx->table().vkDestroyDescriptorPool(ctx->device(), descPool, nullptr);
             }
@@ -687,6 +770,182 @@ struct VkNetwork::Impl {
                                     0, 1, &ds, 0, nullptr);
         tbl.vkCmdPushConstants(cmd, pipeEncodeFwd.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, sizeof(pc), &pc);
+
+        if (isIndirect) {
+            tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 0);
+        } else {
+            tbl.vkCmdDispatch(cmd, (sampleCount + 63u) / 64u, 1, 1);
+        }
+    }
+
+    // v0.2: Single-pass FUSED Encoding (FP16 half2) + MLP Inference (zero VRAM round-trip!)
+    void recordFusedInferInternal(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
+                                  uint32_t sampleCount, bool isIndirect, BufferSlice countBuf,
+                                  uint32_t maxSamples, bool useEmaWeights, uint32_t networkId) {
+        const auto& tbl = ctx->table();
+        const bool useEma = useEmaWeights && cfg.ema.enabled;
+        const BufferSlice encFp16Slice = useEma ? encEmaFp16Buf.slice() : encFp16Buf.slice();
+
+        if (inferBackend == ExecutionBackend::GpuCoopVec && pipeInferFusedCoopVec.pipeline != VK_NULL_HANDLE) {
+            VkDescriptorSet ds = pipeInferFusedCoopVec.nextSet();
+            const BufferSlice wSlice = useCoopVecOptimalLayout
+                ? (useEma ? mlpEmaCoopVecOptBuf.slice() : mlpCoopVecOptBuf.slice())
+                : (useEma ? mlpEmaCoopWeightsBuf.slice() : mlpCoopWeightsBuf.slice());
+            const std::array<BufferSlice, 9> bufs = {
+                slicesBuf.slice(),
+                gridLevelsBuf.slice(),
+                encFp16Slice,
+                coopLayersBuf.slice(),
+                wSlice,
+                useEma ? mlpEmaCoopBiasesBuf.slice() : mlpCoopBiasesBuf.slice(),
+                inBuf,
+                outBuf,
+                isIndirect ? countBuf : dummyCountBuf.slice()
+            };
+            writeStorageDescriptors(*ctx, ds, bufs);
+
+            FusedCoopVecPC pc{};
+            pc.sampleCount = sampleCount;
+            pc.useIndirectCount = isIndirect ? 1u : 0u;
+            pc.maxSamples = maxSamples;
+            pc.rawInputDim = inputDim;
+            pc.encodedDim = encodedDim;
+            pc.paddedInputDim = paddedEncodedDim;
+            pc.sliceCount = sliceCount;
+            pc.netEncBaseOffset = static_cast<uint32_t>(networkId * encStrideFloats);
+            pc.hiddenWidth = cfg.mlp.hiddenWidth;
+            pc.outputDim = outputDim;
+            pc.numLayers = numLayers;
+            pc.netRowMajorWeightHalfOff = networkId * coopWeightHalfStride;
+            pc.netOptWeightByteOff = networkId * coopOptWeightByteStride;
+            pc.netBiasHalfOff = networkId * coopBiasHalfStride;
+            pc.useOptimalLayout = useCoopVecOptimalLayout ? 1u : 0u;
+            pc.indirectCountOffsetU32 = 0u;
+            pc.leakyAlpha = cfg.mlp.leakyReluAlpha;
+            pc.softplusBeta = cfg.mlp.softplusBeta;
+            pc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
+
+            tbl.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedCoopVec.pipeline);
+            tbl.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedCoopVec.pipelineLayout,
+                                        0, 1, &ds, 0, nullptr);
+            tbl.vkCmdPushConstants(cmd, pipeInferFusedCoopVec.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(pc), &pc);
+            if (isIndirect) {
+                tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 0);
+            } else {
+                tbl.vkCmdDispatch(cmd, (sampleCount + 63u) / 64u, 1, 1);
+            }
+            return;
+        }
+
+        if (inferBackend == ExecutionBackend::GpuCoopMat && pipeInferFusedCoopMat.pipeline != VK_NULL_HANDLE) {
+            VkDescriptorSet ds = pipeInferFusedCoopMat.nextSet();
+            const std::array<BufferSlice, 9> bufs = {
+                slicesBuf.slice(),
+                gridLevelsBuf.slice(),
+                encFp16Slice,
+                coopLayersBuf.slice(),
+                useEma ? mlpEmaCoopWeightsBuf.slice() : mlpCoopWeightsBuf.slice(),
+                useEma ? mlpEmaCoopBiasesBuf.slice() : mlpCoopBiasesBuf.slice(),
+                inBuf,
+                outBuf,
+                isIndirect ? countBuf : dummyCountBuf.slice()
+            };
+            writeStorageDescriptors(*ctx, ds, bufs);
+
+            FusedCoopMatPC pc{};
+            pc.sampleCount = sampleCount;
+            pc.useIndirectCount = isIndirect ? 1u : 0u;
+            pc.maxSamples = maxSamples;
+            pc.rawInputDim = inputDim;
+            pc.encodedDim = encodedDim;
+            pc.paddedInputDim = paddedEncodedDim;
+            pc.sliceCount = sliceCount;
+            pc.netEncBaseOffset = static_cast<uint32_t>(networkId * encStrideFloats);
+            pc.hiddenWidth = cfg.mlp.hiddenWidth;
+            pc.outputDim = outputDim;
+            pc.numLayers = numLayers;
+            pc.netWeightHalfOffset = networkId * coopWeightHalfStride;
+            pc.netBiasHalfOffset = networkId * coopBiasHalfStride;
+            pc.indirectCountOffsetU32 = 0u;
+            pc.leakyAlpha = cfg.mlp.leakyReluAlpha;
+            pc.softplusBeta = cfg.mlp.softplusBeta;
+            pc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
+
+            tbl.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedCoopMat.pipeline);
+            tbl.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedCoopMat.pipelineLayout,
+                                        0, 1, &ds, 0, nullptr);
+            tbl.vkCmdPushConstants(cmd, pipeInferFusedCoopMat.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(pc), &pc);
+            if (isIndirect) {
+                tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 16); // wgSize = 32
+            } else {
+                tbl.vkCmdDispatch(cmd, (sampleCount + 31u) / 32u, 1, 1);
+            }
+            return;
+        }
+
+        // Universal Fused FP16 or DP4a
+        FusedUniversalPC pc{};
+        pc.sampleCount = sampleCount;
+        pc.useIndirectCount = isIndirect ? 1u : 0u;
+        pc.maxSamples = maxSamples;
+        pc.rawInputDim = inputDim;
+        pc.encodedDim = encodedDim;
+        pc.sliceCount = sliceCount;
+        pc.netEncBaseOffset = static_cast<uint32_t>(networkId * encStrideFloats);
+        pc.outputDim = outputDim;
+        pc.numLayers = numLayers;
+        pc.netMlpParamOffset = networkId * mlpStrideFloats;
+        pc.netQuantWeightByteOffset = networkId * quantWeightStrideBytes;
+        pc.netQuantScaleOffset = networkId * quantScaleStrideFloats;
+        pc.indirectCountOffsetU32 = 0u;
+        pc.leakyAlpha = cfg.mlp.leakyReluAlpha;
+        pc.softplusBeta = cfg.mlp.softplusBeta;
+        pc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
+
+        if (inferBackend == ExecutionBackend::GpuDp4a && pipeInferFusedDp4a.pipeline != VK_NULL_HANDLE) {
+            VkDescriptorSet ds = pipeInferFusedDp4a.nextSet();
+            const std::array<BufferSlice, 11> bufs = {
+                slicesBuf.slice(),
+                gridLevelsBuf.slice(),
+                encFp16Slice,
+                layersBuf.slice(),
+                useEma ? mlpEmaFp16Buf.slice() : mlpFp16Buf.slice(),
+                inBuf,
+                outBuf,
+                isIndirect ? countBuf : dummyCountBuf.slice(),
+                useEma ? mlpEmaInt8WeightsBuf.slice() : mlpInt8WeightsBuf.slice(),
+                useEma ? mlpEmaInt8ScalesBuf.slice() : mlpInt8ScalesBuf.slice(),
+                useEma ? mlpEmaBuf.slice() : mlpMasterBuf.slice()
+            };
+            writeStorageDescriptors(*ctx, ds, bufs);
+
+            tbl.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedDp4a.pipeline);
+            tbl.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedDp4a.pipelineLayout,
+                                        0, 1, &ds, 0, nullptr);
+            tbl.vkCmdPushConstants(cmd, pipeInferFusedDp4a.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(pc), &pc);
+        } else {
+            VkDescriptorSet ds = pipeInferFusedFp16.nextSet();
+            const std::array<BufferSlice, 8> bufs = {
+                slicesBuf.slice(),
+                gridLevelsBuf.slice(),
+                encFp16Slice,
+                layersBuf.slice(),
+                useEma ? mlpEmaFp16Buf.slice() : mlpFp16Buf.slice(),
+                inBuf,
+                outBuf,
+                isIndirect ? countBuf : dummyCountBuf.slice()
+            };
+            writeStorageDescriptors(*ctx, ds, bufs);
+
+            tbl.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedFp16.pipeline);
+            tbl.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeInferFusedFp16.pipelineLayout,
+                                        0, 1, &ds, 0, nullptr);
+            tbl.vkCmdPushConstants(cmd, pipeInferFusedFp16.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0, sizeof(pc), &pc);
+        }
 
         if (isIndirect) {
             tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 0);
@@ -883,10 +1142,11 @@ struct VkNetwork::Impl {
     void recordTrainInternal(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice targetBuf,
                              uint32_t sampleCount, bool isIndirect, BufferSlice countBuf,
                              uint32_t maxSamples, uint32_t networkId) {
-        if (!enableTraining) return;
+        if (!enableTraining || maxTrainBatchSize == 0u) return;
 
         const auto& tbl = ctx->table();
-        const uint32_t cappedMax = std::min(maxSamples, maxBatchSize);
+        const uint32_t cappedMax = std::min(maxSamples, maxTrainBatchSize);
+        const uint32_t effectiveDirectCount = std::min(sampleCount, maxTrainBatchSize);
         const bool useCoopMatTrain =
             (trainBackend == ExecutionBackend::GpuCoopMat) &&
             (pipeTrainFwdCoopMat.pipeline != VK_NULL_HANDLE);
@@ -912,20 +1172,20 @@ struct VkNetwork::Impl {
             ctx->barrierTransferToCompute(cmd);
         }
 
-        // 2. Encode forward
-        recordEncodeInternal(cmd, inBuf, encodedScratchBuf.slice(), sampleCount,
+        // 2. Encode forward (into train-sized encodedScratchBuf)
+        recordEncodeInternal(cmd, inBuf, encodedScratchBuf.slice(), effectiveDirectCount,
                              isIndirect, countBuf, cappedMax, false, networkId);
         ctx->barrierComputeToCompute(cmd);
 
         // 3 & 4. MLP Forward + Loss + Backward (CoopMat Tensor Cores OR universal FP16)
         if (useCoopMatTrain) {
-            const uint32_t splitK = (sampleCount >= 8192u || isIndirect) ? 64u
-                                  : ((sampleCount >= 1024u) ? 16u : 1u);
+            const uint32_t splitK = (effectiveDirectCount >= 8192u || isIndirect) ? 64u
+                                  : ((effectiveDirectCount >= 1024u) ? 16u : 1u);
 
             CoopMatPC cpc{};
-            cpc.sampleCount = sampleCount;
+            cpc.sampleCount = effectiveDirectCount;
             cpc.useIndirectCount = isIndirect ? 1u : 0u;
-            cpc.maxSamples = coopMaxSamples;
+            cpc.maxSamples = coopMaxTrainSamples;
             cpc.inputDim = encodedDim;
             cpc.paddedInputDim = paddedEncodedDim;
             cpc.hiddenWidth = cfg.mlp.hiddenWidth;
@@ -973,7 +1233,7 @@ struct VkNetwork::Impl {
                 if (isIndirect) {
                     tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 16);
                 } else {
-                    tbl.vkCmdDispatch(cmd, (sampleCount + 31u) / 32u, 1, 1);
+                    tbl.vkCmdDispatch(cmd, (effectiveDirectCount + 31u) / 32u, 1, 1);
                 }
             }
             ctx->barrierComputeToCompute(cmd);
@@ -990,12 +1250,12 @@ struct VkNetwork::Impl {
                 if (isIndirect) {
                     tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 16);
                 } else {
-                    tbl.vkCmdDispatch(cmd, (sampleCount + 31u) / 32u, 1, 1);
+                    tbl.vkCmdDispatch(cmd, (effectiveDirectCount + 31u) / 32u, 1, 1);
                 }
             }
             ctx->barrierComputeToCompute(cmd);
 
-            // 4b. CoopMat Split-K 32x64 Register-Tiled Backward dW & dB
+            // 4b. CoopMat Split-K 32x32 Register-Tiled Backward dW & dB
             {
                 VkDescriptorSet ds = pipeTrainBwdDwCoopMat.nextSet();
                 writeStorageDescriptors(*ctx, ds, cmBufs);
@@ -1004,15 +1264,13 @@ struct VkNetwork::Impl {
                                             0, 1, &ds, 0, nullptr);
                 tbl.vkCmdPushConstants(cmd, pipeTrainBwdDwCoopMat.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                        0, sizeof(cpc), &cpc);
-                const uint32_t dwBlocksX = (maxCoopOutTiles + 1u) / 2u; // 32 rows per workgroup
-                const uint32_t dwBlocksY = (maxCoopInTiles + 1u) / 2u;  // 32 cols per workgroup
+                const uint32_t dwBlocksX = (maxCoopOutTiles + 1u) / 2u;
+                const uint32_t dwBlocksY = (maxCoopInTiles + 1u) / 2u;
                 tbl.vkCmdDispatch(cmd, dwBlocksX, dwBlocksY, numLayers * splitK);
             }
-            // Note: encode_backward only depends on dEncodedBuf (ready after step 4a!),
-            // so on GPU it can run concurrently with step 4b if we don't stall between 4b and 5!
         } else {
             TrainMlpPC tpc{};
-            tpc.sampleCount = sampleCount;
+            tpc.sampleCount = effectiveDirectCount;
             tpc.useIndirectCount = isIndirect ? 1u : 0u;
             tpc.maxSamples = cappedMax;
             tpc.inputDim = encodedDim;
@@ -1054,7 +1312,7 @@ struct VkNetwork::Impl {
                 if (isIndirect) {
                     tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 0);
                 } else {
-                    tbl.vkCmdDispatch(cmd, (sampleCount + 63u) / 64u, 1, 1);
+                    tbl.vkCmdDispatch(cmd, (effectiveDirectCount + 63u) / 64u, 1, 1);
                 }
             }
             ctx->barrierComputeToCompute(cmd);
@@ -1068,9 +1326,9 @@ struct VkNetwork::Impl {
                 tbl.vkCmdPushConstants(cmd, pipeTrainBwd.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                        0, sizeof(tpc), &tpc);
                 if (isIndirect) {
-                    tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 32); // wgSize = 16
+                    tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 32);
                 } else {
-                    tbl.vkCmdDispatch(cmd, (sampleCount + 15u) / 16u, 1, 1);
+                    tbl.vkCmdDispatch(cmd, (effectiveDirectCount + 15u) / 16u, 1, 1);
                 }
             }
             ctx->barrierComputeToCompute(cmd);
@@ -1090,7 +1348,7 @@ struct VkNetwork::Impl {
             writeStorageDescriptors(*ctx, ds, bwdBufs);
 
             EncodePC epc{};
-            epc.sampleCount = sampleCount;
+            epc.sampleCount = effectiveDirectCount;
             epc.useIndirectCount = isIndirect ? 1u : 0u;
             epc.maxSamples = cappedMax;
             epc.inputDim = inputDim;
@@ -1105,9 +1363,9 @@ struct VkNetwork::Impl {
             tbl.vkCmdPushConstants(cmd, pipeEncodeBwd.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                    0, sizeof(epc), &epc);
             if (isIndirect) {
-                tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 48); // wg64 x maxGridLevels
+                tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 48);
             } else {
-                tbl.vkCmdDispatch(cmd, (sampleCount + 63u) / 64u, maxGridLevels, 1);
+                tbl.vkCmdDispatch(cmd, (effectiveDirectCount + 63u) / 64u, maxGridLevels, 1);
             }
         }
         ctx->barrierComputeToCompute(cmd);
@@ -1155,7 +1413,7 @@ struct VkNetwork::Impl {
             tbl.vkCmdDispatch(cmd, (pairs + 63u) / 64u, 1, 1);
         }
 
-        // 7. Dedicated Adam/SGD + EMA for Encoding parameters
+        // 7. Dedicated Adam/SGD + EMA + FP16 (half2) sync for Encoding parameters!
         if (encParamsPerNet > 0) {
             ++encStepCounts[networkId];
             VkDescriptorSet ds = pipeOptimAdamEma.nextSet();
@@ -1166,8 +1424,8 @@ struct VkNetwork::Impl {
                 encMomentMBuf.slice(),
                 encMomentVBuf.slice(),
                 weightMaskBuf.slice(),
-                mlpFp16Buf.slice(),
-                mlpEmaFp16Buf.slice()
+                encFp16Buf.slice(),
+                encEmaFp16Buf.slice()
             };
             writeStorageDescriptors(*ctx, ds, encOptBufs);
 
@@ -1177,7 +1435,7 @@ struct VkNetwork::Impl {
             opc.optimizerType = static_cast<uint32_t>(cfg.optimizer.type);
             opc.useWeightMask = 0u;
             opc.emaEnabled = cfg.ema.enabled ? 1u : 0u;
-            opc.syncFp16 = 0u;
+            opc.syncFp16 = 1u; // Sync compact FP16 half2 copy for fused inference & inline shaders!
             opc.stepIndex = encStepCounts[networkId];
             opc.emaBiasWarmup = cfg.ema.biasCorrectedWarmup ? 1u : 0u;
             opc.learningRate = cfg.optimizer.encodingLearningRate;
@@ -1231,8 +1489,9 @@ struct VkNetwork::Impl {
 };
 
 // ===========================================================================
-// VkNetwork public methods
+// VkNetwork public methods (out-of-line default ctor for clean pImpl usage)
 // ===========================================================================
+VkNetwork::VkNetwork() = default;
 VkNetwork::~VkNetwork() = default;
 VkNetwork::VkNetwork(VkNetwork&&) noexcept = default;
 VkNetwork& VkNetwork::operator=(VkNetwork&&) noexcept = default;
@@ -1264,9 +1523,15 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     auto impl = std::make_unique<Impl>();
     impl->ctx = &ctx;
     impl->cfg = info.config;
-    impl->maxBatchSize = std::max(1u, info.maxBatchSize);
-    impl->coopMaxSamples = alignUp(impl->maxBatchSize, 32u);
     impl->enableTraining = info.enableTraining;
+    impl->enableFusedInference = info.enableFusedInference;
+
+    const uint32_t fallbackBatch = std::max(1u, info.maxBatchSize);
+    impl->maxInferBatchSize = (info.maxInferBatchSize > 0u) ? info.maxInferBatchSize : fallbackBatch;
+    impl->maxTrainBatchSize = info.enableTraining
+        ? ((info.maxTrainBatchSize > 0u) ? info.maxTrainBatchSize : fallbackBatch)
+        : 0u;
+    impl->coopMaxTrainSamples = (impl->maxTrainBatchSize > 0u) ? alignUp(impl->maxTrainBatchSize, 32u) : 0u;
 
     impl->inputDim = enc.inputDim();
     impl->encodedDim = enc.outputDim();
@@ -1289,7 +1554,6 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     const bool coopMatCompatible = caps.canUseCoopMat16x16x16 &&
                                    (impl->paddedEncodedDim <= 128u);
 
-    // Resolve inference backend with dynamic hardware fallback
     auto resolveInfer = [&]() -> ExecutionBackend {
         if (info.inferBackend == ExecutionBackend::GpuCoopVec) {
             if (coopVecCompatible) return ExecutionBackend::GpuCoopVec;
@@ -1311,7 +1575,6 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     };
     impl->inferBackend = resolveInfer();
 
-    // Resolve training backend with dynamic hardware fallback
     auto resolveTrain = [&]() -> ExecutionBackend {
         const bool cmTrainOk = coopMatCompatible && caps.coopMatSupportsFp32Accum;
         if (info.trainBackend == ExecutionBackend::GpuCoopMat ||
@@ -1359,7 +1622,6 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         qSOff += lay.outDim;
         totalOutN += lay.outDim;
 
-        // Query InferencingOptimal byte size via vkConvertCooperativeVectorMatrixNV if supported
         uint64_t optSize = static_cast<uint64_t>(padOut) * padIn * sizeof(uint16_t);
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
         if (impl->useCoopVecOptimalLayout && ctx.table().vkConvertCooperativeVectorMatrixNV != nullptr) {
@@ -1420,8 +1682,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     impl->mlpStepCounts.assign(info.config.networkCount, 0u);
     impl->encStepCounts.assign(info.config.networkCount, 0u);
 
-    // Descriptor pool for up to 15 pipelines * kDescRingSize
-    const uint32_t maxSets = 15u * kDescRingSize;
+    // Descriptor pool sized for up to 19 pipelines * kDescRingSize
+    const uint32_t maxSets = 19u * kDescRingSize;
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     poolSize.descriptorCount = maxSets * 13u;
@@ -1439,17 +1701,25 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
             "mainBuildIndirectDispatch", 2, sizeof(IndirectDispatchPC), impl->pipeIndirect); checkSt(st)) return st;
     if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getEncodeForwardSpv(),
             "mainEncodeForward", 6, sizeof(EncodePC), impl->pipeEncodeFwd); checkSt(st)) return st;
+
     const auto encBwdSpv = caps.supportsFloat32AtomicAdd
         ? shaders::getEncodeBackwardAtomicf32Spv()
         : shaders::getEncodeBackwardSpv();
     if (auto st = buildComputePipeline(ctx, impl->descPool, encBwdSpv,
             "mainEncodeBackward", 6, sizeof(EncodePC), impl->pipeEncodeBwd); checkSt(st)) return st;
+
     if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpInferFp16Spv(),
             "mainInferFp16", 5, sizeof(MlpInferPC), impl->pipeInferFp16); checkSt(st)) return st;
+    if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpInferFusedFp16Spv(),
+            "mainInferFusedFp16", 8, sizeof(FusedUniversalPC), impl->pipeInferFusedFp16); checkSt(st)) return st;
+
     if (caps.supportsDp4a) {
         if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpInferDp4aSpv(),
                 "mainInferDp4a", 8, sizeof(MlpInferPC), impl->pipeInferDp4a); checkSt(st)) return st;
+        if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpInferFusedDp4aSpv(),
+                "mainInferFusedDp4a", 11, sizeof(FusedUniversalPC), impl->pipeInferFusedDp4a); checkSt(st)) return st;
     }
+
     if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpTrainFwdFp16Spv(),
             "mainTrainForward", 10, sizeof(TrainMlpPC), impl->pipeTrainFwd); checkSt(st)) return st;
     if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpTrainBwdFp16Spv(),
@@ -1459,6 +1729,7 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getQuantizeInt8Spv(),
             "mainQuantizeInt8", 4, sizeof(QuantizeInt8PC), impl->pipeQuantizeInt8); checkSt(st)) return st;
 
+    const bool useW64 = (info.config.mlp.hiddenWidth <= 64u) && (impl->paddedEncodedDim <= 64u);
     const bool needCoopPipelines = coopMatCompatible || coopVecCompatible;
     if (needCoopPipelines) {
         if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getSyncCoopWeightsSpv(),
@@ -1466,11 +1737,15 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     }
 
     if (coopMatCompatible) {
-        const bool useW64 = (info.config.mlp.hiddenWidth <= 64u) && (impl->paddedEncodedDim <= 64u);
         const auto inferCmSpv = useW64 ? shaders::getMlpInferCoopmatW64Spv()
                                        : shaders::getMlpInferCoopmatSpv();
+        const auto fusedCmSpv = useW64 ? shaders::getMlpInferFusedCoopmatW64Spv()
+                                       : shaders::getMlpInferFusedCoopmatSpv();
         if (auto st = buildComputePipeline(ctx, impl->descPool, inferCmSpv,
                 "mainInferCoopMat", 13, sizeof(CoopMatPC), impl->pipeInferCoopMat, 32u); checkSt(st)) return st;
+        if (auto st = buildComputePipeline(ctx, impl->descPool, fusedCmSpv,
+                "mainInferFusedCoopMat", 9, sizeof(FusedCoopMatPC), impl->pipeInferFusedCoopMat, 32u); checkSt(st)) return st;
+
         if (info.enableTraining && caps.coopMatSupportsFp32Accum) {
             const auto fwdCmSpv = useW64 ? shaders::getMlpTrainFwdCoopmatW64Spv()
                                          : shaders::getMlpTrainFwdCoopmatSpv();
@@ -1492,9 +1767,13 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     if (coopVecCompatible) {
         if (auto st = buildComputePipeline(ctx, impl->descPool, shaders::getMlpInferCoopvecSpv(),
                 "mainInferCoopVec", 6, sizeof(CoopVecInferPC), impl->pipeInferCoopVec); checkSt(st)) return st;
+        const auto fusedCvSpv = useW64 ? shaders::getMlpInferFusedCoopvecW64Spv()
+                                       : shaders::getMlpInferFusedCoopvecSpv();
+        if (auto st = buildComputePipeline(ctx, impl->descPool, fusedCvSpv,
+                "mainInferFusedCoopVec", 9, sizeof(FusedCoopVecPC), impl->pipeInferFusedCoopVec); checkSt(st)) return st;
     }
 
-    // Allocate persistent GPU buffers
+    // Allocate persistent GPU buffers (tracking total DEVICE_LOCAL VRAM footprint!)
     constexpr VkBufferUsageFlags kStorageUsage =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkBufferUsageFlags kBdaUsage = caps.supportsBufferDeviceAddress
@@ -1504,13 +1783,16 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
     auto allocDev = [&](GpuBuffer& dst, VkDeviceSize bytes, VkBufferUsageFlags extra = 0) -> Status {
-        auto res = GpuBuffer::create(ctx, std::max<VkDeviceSize>(16, bytes), kStorageUsage | extra, kDeviceMem);
+        const VkDeviceSize actual = std::max<VkDeviceSize>(16, bytes);
+        auto res = GpuBuffer::create(ctx, actual, kStorageUsage | extra, kDeviceMem);
         if (!res.ok()) return res.status();
         dst = std::move(res.value());
+        impl->allocatedDeviceBytes += actual;
         return Status::success();
     };
     auto allocHostInit = [&](GpuBuffer& dst, const void* data, VkDeviceSize bytes) -> Status {
-        auto res = GpuBuffer::create(ctx, std::max<VkDeviceSize>(16, bytes), kStorageUsage, kHostMem);
+        const VkDeviceSize actual = std::max<VkDeviceSize>(16, bytes);
+        auto res = GpuBuffer::create(ctx, actual, kStorageUsage, kHostMem);
         if (!res.ok()) return res.status();
         dst = std::move(res.value());
         return (data != nullptr && bytes > 0) ? dst.uploadHost(data, bytes) : Status::success();
@@ -1554,11 +1836,15 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     if (auto st = allocDev(impl->mlpCoopVecOptBuf, totalCoopOptBytes, kBdaUsage); !st.ok()) return st;
     if (auto st = allocDev(impl->mlpEmaCoopVecOptBuf, totalCoopOptBytes, kBdaUsage); !st.ok()) return st;
 
-    const VkDeviceSize totalEncBytes = static_cast<VkDeviceSize>(impl->encStrideFloats) * info.config.networkCount * sizeof(float);
+    const VkDeviceSize totalEncFloats = static_cast<VkDeviceSize>(impl->encStrideFloats) * info.config.networkCount;
+    const VkDeviceSize totalEncBytes = totalEncFloats * sizeof(float);
+    const VkDeviceSize totalEncFp16Bytes = totalEncFloats * sizeof(uint16_t);
     if (auto st = allocDev(impl->encMasterBuf, totalEncBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->encEmaBuf, totalEncBytes); !st.ok()) return st;
+    if (auto st = allocDev(impl->encFp16Buf, totalEncFp16Bytes); !st.ok()) return st;
+    if (auto st = allocDev(impl->encEmaFp16Buf, totalEncFp16Bytes); !st.ok()) return st;
 
-    // Optimizer buffers (only sized when training enabled)
+    // Optimizer buffers (only allocated when training enabled)
     if (auto st = allocDev(impl->mlpMomentMBuf, info.enableTraining ? totalMlpBytes : 16); !st.ok()) return st;
     if (auto st = allocDev(impl->mlpMomentVBuf, info.enableTraining ? totalMlpBytes : 16); !st.ok()) return st;
     if (auto st = allocDev(impl->mlpGradsBuf, info.enableTraining ? totalMlpBytes : 16); !st.ok()) return st;
@@ -1566,34 +1852,41 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     if (auto st = allocDev(impl->encMomentVBuf, info.enableTraining ? totalEncBytes : 16); !st.ok()) return st;
     if (auto st = allocDev(impl->encGradsBuf, info.enableTraining ? totalEncBytes : 16); !st.ok()) return st;
 
-    // Scratch buffers (only allocate large training activation caches when enableTraining == true)
+    // v0.2 Split batch sizing:
+    // - Training activation caches strictly follow maxTrainBatchSize (NOT maxInferBatchSize!).
+    // - encodedScratchBuf strictly follows maxTrainBatchSize when enableFusedInference == true
+    //   (zero huge 1440p/4K encoded scratch buffer!), or max(infer, train) when unfused!
     const uint32_t actStride = std::max(info.config.mlp.hiddenWidth, impl->outputDim);
     const uint32_t actHalfStride = std::max(info.config.mlp.hiddenWidth, 16u);
-    const VkDeviceSize encodedBytes = static_cast<VkDeviceSize>(impl->maxBatchSize) * impl->encodedDim * sizeof(float);
     const bool useCoopMatTrain = info.enableTraining && (impl->trainBackend == ExecutionBackend::GpuCoopMat);
     const bool useFp16Train = info.enableTraining && !useCoopMatTrain;
 
+    const uint32_t encodedScratchSamples = impl->enableFusedInference
+        ? impl->maxTrainBatchSize
+        : std::max(impl->maxInferBatchSize, impl->maxTrainBatchSize);
+    const VkDeviceSize encodedScratchBytes =
+        static_cast<VkDeviceSize>(encodedScratchSamples) * impl->encodedDim * sizeof(float);
+    const VkDeviceSize trainEncodedBytes =
+        static_cast<VkDeviceSize>(impl->maxTrainBatchSize) * impl->encodedDim * sizeof(float);
+
     const VkDeviceSize actsF32Bytes = useFp16Train
-        ? (static_cast<VkDeviceSize>(impl->numLayers) * impl->maxBatchSize * actStride * sizeof(float))
+        ? (static_cast<VkDeviceSize>(impl->numLayers) * impl->maxTrainBatchSize * actStride * sizeof(float))
         : 16;
     const VkDeviceSize encHalfBytes = useCoopMatTrain
-        ? (static_cast<VkDeviceSize>(impl->coopMaxSamples) * impl->paddedEncodedDim * sizeof(uint16_t))
+        ? (static_cast<VkDeviceSize>(impl->coopMaxTrainSamples) * impl->paddedEncodedDim * sizeof(uint16_t))
         : 16;
     const VkDeviceSize actsHalfBytes = useCoopMatTrain
-        ? (static_cast<VkDeviceSize>(impl->numLayers) * impl->coopMaxSamples * actHalfStride * sizeof(uint16_t))
+        ? (static_cast<VkDeviceSize>(impl->numLayers) * impl->coopMaxTrainSamples * actHalfStride * sizeof(uint16_t))
         : 16;
 
-    // For very large inference-only batches (> 1M) where caller uses recordInferMlpOnly,
-    // cap encodedScratchBuf allocation only if it would exceed 1 GB, otherwise full size
-    const VkDeviceSize allocEncodedBytes = (!info.enableTraining && encodedBytes > (512ull << 20)) ? 16 : encodedBytes;
-    if (auto st = allocDev(impl->encodedScratchBuf, allocEncodedBytes); !st.ok()) return st;
+    if (auto st = allocDev(impl->encodedScratchBuf, encodedScratchBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->preActsBuf, actsF32Bytes); !st.ok()) return st;
     if (auto st = allocDev(impl->postActsBuf, actsF32Bytes); !st.ok()) return st;
     if (auto st = allocDev(impl->encodedHalfBuf, encHalfBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->preActsHalfBuf, actsHalfBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->postActsHalfBuf, actsHalfBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->dPreActsHalfBuf, actsHalfBytes); !st.ok()) return st;
-    if (auto st = allocDev(impl->dEncodedBuf, (info.enableTraining && impl->encParamsPerNet > 0) ? encodedBytes : 16); !st.ok()) return st;
+    if (auto st = allocDev(impl->dEncodedBuf, (info.enableTraining && impl->encParamsPerNet > 0) ? trainEncodedBytes : 16); !st.ok()) return st;
     if (auto st = allocDev(impl->lossAccumBuf, 16); !st.ok()) return st;
     if (auto st = allocDev(impl->indirectCmdBuf, 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT); !st.ok()) return st;
 
@@ -1619,6 +1912,11 @@ void VkNetwork::recordInferMlpOnly(VkCommandBuffer cmd, BufferSlice encodedInBuf
 void VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
                             uint32_t sampleCount, bool useEmaWeights, uint32_t networkId) {
     if (sampleCount == 0u) return;
+    if (impl_->enableFusedInference) {
+        impl_->recordFusedInferInternal(cmd, inBuf, outBuf, sampleCount, false, {},
+                                        sampleCount, useEmaWeights, networkId);
+        return;
+    }
     impl_->recordEncodeInternal(cmd, inBuf, impl_->encodedScratchBuf.slice(), sampleCount, false, {},
                                 sampleCount, useEmaWeights, networkId);
     impl_->ctx->barrierComputeToCompute(cmd);
@@ -1629,10 +1927,16 @@ void VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice 
 void VkNetwork::recordInferIndirect(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
                                     BufferSlice indirectCountBuf, uint32_t maxSamples,
                                     bool useEmaWeights, uint32_t networkId) {
-    const uint32_t capped = std::min(maxSamples, impl_->maxBatchSize);
-    impl_->recordBuildIndirect(cmd, indirectCountBuf, capped, 64u, 0);
-    impl_->recordBuildIndirect(cmd, indirectCountBuf, capped, 32u, 16);
+    const uint32_t capped = std::min(maxSamples, impl_->maxInferBatchSize);
+    impl_->recordBuildIndirect(cmd, indirectCountBuf, capped, 64u, 0, 1u);
+    impl_->recordBuildIndirect(cmd, indirectCountBuf, capped, 32u, 16, 1u);
     impl_->ctx->barrierComputeToIndirectAndCompute(cmd);
+
+    if (impl_->enableFusedInference) {
+        impl_->recordFusedInferInternal(cmd, inBuf, outBuf, capped, true,
+                                        indirectCountBuf, capped, useEmaWeights, networkId);
+        return;
+    }
     impl_->recordEncodeInternal(cmd, inBuf, impl_->encodedScratchBuf.slice(), capped, true,
                                 indirectCountBuf, capped, useEmaWeights, networkId);
     impl_->ctx->barrierComputeToCompute(cmd);
@@ -1688,6 +1992,8 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
     std::vector<float> encEmaPadded(totalEncFloats, 0.0f);
     std::vector<float> encMPadded(totalEncFloats, 0.0f);
     std::vector<float> encVPadded(totalEncFloats, 0.0f);
+    std::vector<uint16_t> encFp16Padded(totalEncFloats, 0u);
+    std::vector<uint16_t> encEmaFp16Padded(totalEncFloats, 0u);
 
     if (impl_->encParamsPerNet > 0) {
         for (uint32_t n = 0; n < netCount; ++n) {
@@ -1709,6 +2015,8 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
                             static_cast<size_t>(impl_->encParamsPerNet) * sizeof(float));
             }
         }
+        floatToHalfBuffer(encMasterPadded, encFp16Padded);
+        floatToHalfBuffer(encEmaPadded, encEmaFp16Padded);
     }
 
     auto uploadBuf = [&](const GpuBuffer& dst, const void* srcData, VkDeviceSize bytes) -> Status {
@@ -1737,13 +2045,14 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
     if (impl_->encParamsPerNet > 0) {
         if (auto st = uploadBuf(impl_->encMasterBuf, encMasterPadded.data(), totalEncFloats * sizeof(float)); !st.ok()) return st;
         if (auto st = uploadBuf(impl_->encEmaBuf, encEmaPadded.data(), totalEncFloats * sizeof(float)); !st.ok()) return st;
+        if (auto st = uploadBuf(impl_->encFp16Buf, encFp16Padded.data(), totalEncFloats * sizeof(uint16_t)); !st.ok()) return st;
+        if (auto st = uploadBuf(impl_->encEmaFp16Buf, encEmaFp16Padded.data(), totalEncFloats * sizeof(uint16_t)); !st.ok()) return st;
         if (impl_->enableTraining) {
             if (auto st = uploadBuf(impl_->encMomentMBuf, encMPadded.data(), totalEncFloats * sizeof(float)); !st.ok()) return st;
             if (auto st = uploadBuf(impl_->encMomentVBuf, encVPadded.data(), totalEncFloats * sizeof(float)); !st.ok()) return st;
         }
     }
 
-    // Sync INT8, CoopMat padded FP16, and CoopVec InferencingOptimal buffers directly on GPU
     return submitOneShot(*impl_->ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
         for (uint32_t n = 0; n < netCount; ++n) {
             impl_->recordQuantizeInt8(cmd, n, false);
@@ -1834,14 +2143,67 @@ Result<float> VkNetwork::readLastLoss(VkQueue queue, VkCommandPool cmdPool) cons
     return lossVal;
 }
 
+// ---------------------------------------------------------------------------
+// Read-only BufferSlice accessors (zero-copy inline Slang integration)
+// ---------------------------------------------------------------------------
+BufferSlice VkNetwork::encodingSlicesBuffer() const noexcept { return impl_->slicesBuf.slice(); }
+BufferSlice VkNetwork::gridLevelsBuffer() const noexcept { return impl_->gridLevelsBuf.slice(); }
+
+BufferSlice VkNetwork::encodingParamsBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->encEmaBuf.slice() : impl_->encMasterBuf.slice();
+}
+
+BufferSlice VkNetwork::encodingParamsHalfBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->encEmaFp16Buf.slice() : impl_->encFp16Buf.slice();
+}
+
+BufferSlice VkNetwork::mlpLayerDescsBuffer() const noexcept { return impl_->layersBuf.slice(); }
+
+BufferSlice VkNetwork::mlpFp16WeightsBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->mlpEmaFp16Buf.slice() : impl_->mlpFp16Buf.slice();
+}
+
+BufferSlice VkNetwork::mlpInt8WeightsBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->mlpEmaInt8WeightsBuf.slice() : impl_->mlpInt8WeightsBuf.slice();
+}
+
+BufferSlice VkNetwork::mlpInt8ScalesBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->mlpEmaInt8ScalesBuf.slice() : impl_->mlpInt8ScalesBuf.slice();
+}
+
+BufferSlice VkNetwork::mlpFloatParamsBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->mlpEmaBuf.slice() : impl_->mlpMasterBuf.slice();
+}
+
+BufferSlice VkNetwork::mlpCoopVecLayerDescsBuffer() const noexcept { return impl_->coopLayersBuf.slice(); }
+
+BufferSlice VkNetwork::mlpCoopVecWeightsBuffer(bool useEma) const noexcept {
+    const bool ema = useEma && impl_->cfg.ema.enabled;
+    if (impl_->useCoopVecOptimalLayout) {
+        return ema ? impl_->mlpEmaCoopVecOptBuf.slice() : impl_->mlpCoopVecOptBuf.slice();
+    }
+    return ema ? impl_->mlpEmaCoopWeightsBuf.slice() : impl_->mlpCoopWeightsBuf.slice();
+}
+
+BufferSlice VkNetwork::mlpCoopVecBiasesBuffer(bool useEma) const noexcept {
+    return (useEma && impl_->cfg.ema.enabled) ? impl_->mlpEmaCoopBiasesBuf.slice() : impl_->mlpCoopBiasesBuf.slice();
+}
+
+// ---------------------------------------------------------------------------
+// Inspection getters
+// ---------------------------------------------------------------------------
 const NetworkConfig& VkNetwork::config() const noexcept { return impl_->cfg; }
 ExecutionBackend VkNetwork::activeInferBackend() const noexcept { return impl_->inferBackend; }
 ExecutionBackend VkNetwork::activeTrainBackend() const noexcept { return impl_->trainBackend; }
 bool VkNetwork::isCoopVecOptimalLayoutActive() const noexcept { return impl_->useCoopVecOptimalLayout; }
+bool VkNetwork::isFusedInferenceActive() const noexcept { return impl_->enableFusedInference; }
 uint32_t VkNetwork::inputDim() const noexcept { return impl_->inputDim; }
 uint32_t VkNetwork::encodedDim() const noexcept { return impl_->encodedDim; }
 uint32_t VkNetwork::outputDim() const noexcept { return impl_->outputDim; }
-uint32_t VkNetwork::maxBatchSize() const noexcept { return impl_->maxBatchSize; }
+uint32_t VkNetwork::maxBatchSize() const noexcept { return std::max(impl_->maxInferBatchSize, impl_->maxTrainBatchSize); }
+uint32_t VkNetwork::maxInferBatchSize() const noexcept { return impl_->maxInferBatchSize; }
+uint32_t VkNetwork::maxTrainBatchSize() const noexcept { return impl_->maxTrainBatchSize; }
+uint64_t VkNetwork::allocatedDeviceMemoryBytes() const noexcept { return impl_->allocatedDeviceBytes; }
 BufferSlice VkNetwork::lossBuffer() const noexcept { return impl_->lossAccumBuf.slice(0, sizeof(float)); }
 
 } // namespace cynnl::vk

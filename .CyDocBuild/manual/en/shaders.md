@@ -5,7 +5,7 @@ description: Import inline encodings and MLP evaluation into host shaders.
 section: Manual
 order: 5
 parent: vulkan
-revision: 1
+revision: 2
 ---
 
 ## Import the public modules {#imports}
@@ -25,6 +25,10 @@ import cynnl_coopvec;
 Inline evaluation uses host-provided buffers and descriptors. Match encoded dimension padding, layer offsets, network IDs, bias settings and activation parameters to the uploaded model. Importing the module does not allocate or upload a network. Consult the public Slang signatures and the Vulkan kernels as integration examples; keep weight layout conversion consistent with the chosen path.
 
 Integrate evaluation into a compute, fragment or ray-tracing shader only when its required operations and device features are available in that stage. CPU configuration objects are not automatically shader descriptors. The host owns descriptor binding, barriers and graphics/compute dependencies.
+
+Version 0.2.0 exposes live `BufferSlice` views through `encodingSlicesBuffer()`, `gridLevelsBuffer()`, `encodingParamsBuffer()`, `encodingParamsHalfBuffer()`, `mlpLayerDescsBuffer()` and the MLP weight accessors. Use the same `useEma` choice for all related slices. Cooperative vector accessors return the appropriate descriptors, weights and biases for the active layout. Treat these views as read-only, keep their owning network alive, and synchronize GPU training before shader reads; requesting a view does not copy data or transfer ownership.
+
+For packed grid tables, use `cynnlEncodeHashGrid3DFp16` or `cynnlEncodeCompositeFp16`. Keep the selected parameter representation consistent with the encoding helper. CMake exposes `CYNNL_PUBLIC_SLANG_DIR` as a cache variable and target property for the public module search path.
 
 ## Select an integration level {#choice}
 

@@ -370,9 +370,182 @@ void runNrcOnlineTrainingBench(const VkTestHarness& h, const VkTimestampProfiler
     }
 }
 
+void runFusedVsUnfusedBench(const VkTestHarness& h, const VkTimestampProfiler& prof) {
+    std::cout << "\n=========================================================================================================\n";
+    std::cout << "4. CYNNL v0.2 END-TO-END INFERENCE: UNFUSED (2-pass FP32) vs FUSED (1-pass FP16 HashGrid/Grid2D + MLP)\n";
+    std::cout << "=========================================================================================================\n";
+
+    struct FusedCase {
+        const char* name;
+        NetworkConfig cfg;
+        std::vector<std::pair<const char*, uint32_t>> batches;
+    };
+
+    auto makeNrcUltra = []() {
+        NetworkConfig cfg;
+        cfg.encoding = EncodingConfig::makeComposite(7, {
+            {0, EncodingConfig::makeHashGrid3D(12, 2, 16, 1.4f, 14)},
+            {3, EncodingConfig::makeSphericalHarmonics(3, true)},
+            {6, EncodingConfig::makeOneBlob(1, 8)}
+        }, true);
+        cfg.mlp.hiddenWidth = 64;
+        cfg.mlp.hiddenLayers = 4;
+        cfg.mlp.outputDim = 3;
+        cfg.mlp.hiddenActivation = Activation::ReLU;
+        cfg.mlp.outputActivation = Activation::SafeExp;
+        cfg.mlp.safeExpMaxLog = 8.0f;
+        cfg.seed = 20261;
+        return cfg;
+    };
+
+    auto makeNrcBalanced = []() {
+        NetworkConfig cfg;
+        cfg.encoding = EncodingConfig::makeComposite(7, {
+            {0, EncodingConfig::makeHashGrid3D(10, 2, 16, 1.4f, 14)},
+            {3, EncodingConfig::makeSphericalHarmonics(3, true)},
+            {6, EncodingConfig::makeOneBlob(1, 8)}
+        }, true);
+        cfg.mlp.hiddenWidth = 64;
+        cfg.mlp.hiddenLayers = 3;
+        cfg.mlp.outputDim = 3;
+        cfg.mlp.hiddenActivation = Activation::ReLU;
+        cfg.mlp.outputActivation = Activation::SafeExp;
+        cfg.mlp.safeExpMaxLog = 8.0f;
+        cfg.seed = 20262;
+        return cfg;
+    };
+
+    auto makeNrcLite = []() {
+        NetworkConfig cfg;
+        cfg.encoding = EncodingConfig::makeComposite(6, {
+            {0, EncodingConfig::makeTriangleWave(3, 6, true)},
+            {3, EncodingConfig::makeSphericalHarmonics(2, true)}
+        }, true);
+        cfg.mlp.hiddenWidth = 32;
+        cfg.mlp.hiddenLayers = 2;
+        cfg.mlp.outputDim = 3;
+        cfg.mlp.hiddenActivation = Activation::ReLU;
+        cfg.mlp.outputActivation = Activation::SafeExp;
+        cfg.mlp.safeExpMaxLog = 8.0f;
+        cfg.seed = 20263;
+        return cfg;
+    };
+
+    auto makeNtc2D = [](uint32_t layers, uint32_t width) {
+        NetworkConfig cfg;
+        cfg.encoding = EncodingConfig::makeGrid2D(8, 2, 16, 1.5f);
+        cfg.mlp.hiddenWidth = width;
+        cfg.mlp.hiddenLayers = layers;
+        cfg.mlp.outputDim = 4;
+        cfg.mlp.hiddenActivation = Activation::ReLU;
+        cfg.mlp.outputActivation = Activation::Sigmoid;
+        cfg.seed = 20264 + layers;
+        return cfg;
+    };
+
+    constexpr uint32_t k1M = 1000000u;
+    constexpr uint32_t k1440p = 3686400u;
+
+    std::vector<FusedCase> cases;
+    cases.push_back({"NRC Ultra (HG12+SH3+OB8 -> 4x64)", makeNrcUltra(),
+                     {{"1.00M", k1M}, {"3.68M (1440p)", k1440p}}});
+    cases.push_back({"NRC Balanced (HG10+SH3+OB8 -> 3x64)", makeNrcBalanced(),
+                     {{"1.00M", k1M}, {"3.68M (1440p)", k1440p}}});
+    cases.push_back({"NRC Lite (TW6+SH2 -> 2x32)", makeNrcLite(),
+                     {{"1.00M", k1M}, {"3.68M (1440p)", k1440p}}});
+    cases.push_back({"NTC 2D (Grid2D 8L -> 2x32)", makeNtc2D(2, 32),
+                     {{"3.68M (1440p)", k1440p}}});
+    cases.push_back({"NTC 2D (Grid2D 8L -> 3x64)", makeNtc2D(3, 64),
+                     {{"3.68M (1440p)", k1440p}}});
+
+    const auto& caps = h.ctx().capabilities();
+    std::vector<ExecutionBackend> backends;
+    if (caps.canUseCoopMat16x16x16) backends.push_back(ExecutionBackend::GpuCoopMat);
+    if (caps.supportsCoopVec) backends.push_back(ExecutionBackend::GpuCoopVec);
+    if (backends.empty()) backends.push_back(ExecutionBackend::GpuFp16);
+
+    auto inBuf = makeDeviceBufferFilled(h, static_cast<size_t>(k1440p) * 7u, 0.05f, 0.95f, 505);
+    auto outBuf = makeDeviceBufferEmpty(h, static_cast<VkDeviceSize>(k1440p) * 4u * sizeof(float));
+
+    std::printf("%-36s | %-13s | %-10s | %10s | %10s | %8s | %13s\n",
+                "Workload", "Samples", "Backend", "Unfused ms", "Fused ms", "Speedup", "VRAM (U -> F)");
+    std::printf("-------------------------------------+---------------+------------+------------+------------+----------+--------------\n");
+
+    for (const auto& fc : cases) {
+        auto cpuRes = CpuNetwork::create(fc.cfg);
+        if (!cpuRes.ok()) continue;
+
+        for (ExecutionBackend b : backends) {
+            // Create Fused network once for max batch (zero encodedScratchBuf!)
+            VkNetworkCreateInfo vciFused;
+            vciFused.config = fc.cfg;
+            vciFused.maxInferBatchSize = k1440p;
+            vciFused.maxTrainBatchSize = 0;
+            vciFused.inferBackend = b;
+            vciFused.trainBackend = ExecutionBackend::GpuFp16;
+            vciFused.enableTraining = false;
+            vciFused.enableFusedInference = true;
+            auto fusRes = VkNetwork::create(h.ctx(), vciFused);
+            if (!fusRes.ok()) continue;
+            auto& netFus = fusRes.value();
+            (void)netFus.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value());
+
+            for (const auto& [bLabel, bCount] : fc.batches) {
+                const VkDeviceSize inBytes = static_cast<VkDeviceSize>(bCount) * netFus.inputDim() * sizeof(float);
+                const VkDeviceSize outBytes = static_cast<VkDeviceSize>(bCount) * netFus.outputDim() * sizeof(float);
+
+                const double msFused = measureGpuMs(h, prof, 3, 7, [&](VkCommandBuffer cmd) {
+                    netFus.recordInfer(cmd, inBuf.slice(0, inBytes), outBuf.slice(0, outBytes), bCount, true, 0);
+                });
+
+                // Unfused network sized for this batch (allocates encodedScratchBuf)
+                VkNetworkCreateInfo vciUnf = vciFused;
+                vciUnf.maxInferBatchSize = bCount;
+                vciUnf.enableFusedInference = false;
+                auto unfRes = VkNetwork::create(h.ctx(), vciUnf);
+
+                double msUnf = 0.0;
+                double unfMb = 0.0;
+                const double fusMb = static_cast<double>(netFus.allocatedDeviceMemoryBytes()) / (1024.0 * 1024.0);
+                if (unfRes.ok()) {
+                    auto& netUnf = unfRes.value();
+                    (void)netUnf.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value());
+                    unfMb = static_cast<double>(netUnf.allocatedDeviceMemoryBytes()) / (1024.0 * 1024.0);
+                    msUnf = measureGpuMs(h, prof, 3, 7, [&](VkCommandBuffer cmd) {
+                        netUnf.recordInfer(cmd, inBuf.slice(0, inBytes), outBuf.slice(0, outBytes), bCount, true, 0);
+                    });
+                }
+
+                char vramStr[32];
+                if (msUnf > 0.0) {
+                    std::snprintf(vramStr, sizeof(vramStr), "%.0f -> %.1f MB", unfMb, fusMb);
+                    const double spd = (msFused > 0.0) ? (msUnf / msFused) : 0.0;
+                    std::printf("%-36s | %-13s | %-10s | %10.3f | %10.3f | %7.2fx | %13s\n",
+                                fc.name, bLabel, backendName(netFus.activeInferBackend()),
+                                msUnf, msFused, spd, vramStr);
+                } else {
+                    std::snprintf(vramStr, sizeof(vramStr), "OOM -> %.1f MB", fusMb);
+                    std::printf("%-36s | %-13s | %-10s | %10s | %10.3f | %8s | %13s\n",
+                                fc.name, bLabel, backendName(netFus.activeInferBackend()),
+                                "OOM", msFused, "N/A", vramStr);
+                }
+            }
+        }
+        std::printf("-------------------------------------+---------------+------------+------------+------------+----------+--------------\n");
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool fusedOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--v02" || arg == "--fused-only") {
+            fusedOnly = true;
+        }
+    }
+
     auto& h = VkTestHarness::shared();
     if (!h.ok()) {
         std::cerr << "Failed to initialize Vulkan harness: " << h.initError() << "\n";
@@ -386,8 +559,11 @@ int main() {
     }
     const auto& prof = profRes.value();
 
-    runPureInferenceBench(h, prof);
-    runEncodingBench(h, prof);
+    if (!fusedOnly) {
+        runPureInferenceBench(h, prof);
+        runEncodingBench(h, prof);
+    }
     runNrcOnlineTrainingBench(h, prof);
+    runFusedVsUnfusedBench(h, prof);
     return 0;
 }

@@ -36,16 +36,16 @@ ConstantBuffer<OptimStepPC> pc;
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint>  gFp16ParamsU32;
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint>  gEmaFp16ParamsU32;
 
-void updateSingleParam(uint localIdx, uint globalIdx, float invBc1, float invBc2, float emaBeta) {
+bool updateSingleParam(uint localIdx, uint globalIdx, float invBc1, float invBc2, float emaBeta) {
     uint rawGrad = gGradsU32[globalIdx];
     // Fast skip for untouched sparse HashGrid entries (100% mathematically identical)
     if (rawGrad == 0u && gMomentM[globalIdx] == 0.0 && pc.weightDecay == 0.0 &&
         (pc.emaEnabled == 0u || gEmaParams[globalIdx] == gMasterParams[globalIdx])) {
-        return;
+        return false;
     }
     float g = asfloat(rawGrad) * pc.invLossScale;
     if (isnan(g) || isinf(g)) {
-        return;
+        return false;
     }
 
     bool applyWd = (pc.weightDecay > 0.0) &&
@@ -79,6 +79,7 @@ void updateSingleParam(uint localIdx, uint globalIdx, float invBc1, float invBc2
         float e = gEmaParams[globalIdx];
         gEmaParams[globalIdx] = emaBeta * e + (1.0 - emaBeta) * p;
     }
+    return true;
 }
 
 [shader("compute")]
@@ -102,16 +103,14 @@ public void mainAdamEmaStep(uint3 tid : SV_DispatchThreadID) {
     }
 
     uint g0 = pc.netParamOffset + idx0;
-    updateSingleParam(idx0, g0, invBc1, invBc2, emaBeta);
+    bool changed0 = updateSingleParam(idx0, g0, invBc1, invBc2, emaBeta);
 
     uint idx1 = idx0 + 1u;
     uint g1 = g0 + 1u;
     bool hasSecond = (idx1 < pc.paramCount);
-    if (hasSecond) {
-        updateSingleParam(idx1, g1, invBc1, invBc2, emaBeta);
-    }
+    bool changed1 = hasSecond ? updateSingleParam(idx1, g1, invBc1, invBc2, emaBeta) : false;
 
-    if (pc.syncFp16 != 0u) {
+    if (pc.syncFp16 != 0u && (changed0 || changed1)) {
         uint wordIdx = g0 >> 1u;
         float v0 = gMasterParams[g0];
         float v1 = hasSecond ? gMasterParams[g1] : 0.0;

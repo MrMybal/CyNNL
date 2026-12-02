@@ -1,0 +1,415 @@
+// Copyright (c) 2026 CyNNL Contributors
+// SPDX-License-Identifier: MIT
+//
+// Single-pass FUSED Encoding (FP16 half2 HashGrid3D/Grid2D) + VK_NV_cooperative_vector MLP.
+// Zero encodedScratchBuf VRAM round-trip, zero intermediate barrier, register-resident evaluation.
+
+module mlp_infer_fused_coopvec;
+
+import cynnl;
+import cynnl_coopvec;
+
+#ifndef CYNNL_FUSED_MAX_W
+#define CYNNL_FUSED_MAX_W 128
+#endif
+
+static const uint kMaxFusedW = uint(CYNNL_FUSED_MAX_W);
+static const uint kSharedStride = kMaxFusedW + 2u; // +2 halves (4 bytes) -> odd bank stride, zero bank conflicts
+
+// Per-thread encoding buffer in groupshared memory (zero local-memory spills, zero barriers needed
+// since each thread exclusively reads/writes its own lane row sEnc[lane][...]).
+groupshared half sEnc[64][kSharedStride];
+
+struct FusedCoopVecPC {
+    uint sampleCount;
+    uint useIndirectCount;
+    uint maxSamples;
+    uint rawInputDim;
+    uint encodedDim;
+    uint paddedInputDim;
+    uint sliceCount;
+    uint netEncBaseOffset;
+    uint hiddenWidth;
+    uint outputDim;
+    uint numLayers;
+    uint netRowMajorWeightHalfOff;
+    uint netOptWeightByteOff;
+    uint netBiasHalfOff;
+    uint useOptimalLayout;
+    uint indirectCountOffsetU32;
+    float leakyAlpha;
+    float softplusBeta;
+    float safeExpMaxLog;
+    uint pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FusedCoopVecPC> pc;
+
+[[vk::binding(0, 0)]] StructuredBuffer<CynnlEncodingSliceDesc> gSlices;
+[[vk::binding(1, 0)]] StructuredBuffer<CynnlGridLevelDesc>     gGridLevels;
+[[vk::binding(2, 0)]] ByteAddressBuffer                        gEncParamsFp16;
+[[vk::binding(3, 0)]] StructuredBuffer<CynnlCoopLayerMeta>     gCoopLayers;
+[[vk::binding(4, 0)]] ByteAddressBuffer                        gWeightBytes;
+[[vk::binding(5, 0)]] ByteAddressBuffer                        gBiasBytes;
+[[vk::binding(6, 0)]] StructuredBuffer<float>                  gInputs;
+[[vk::binding(7, 0)]] RWStructuredBuffer<float>                gOutputs;
+[[vk::binding(8, 0)]] StructuredBuffer<uint>                   gIndirectCount;
+
+void encodeSampleToShared(uint lane, uint sampleInBase) {
+    for (uint i = 0u; i < pc.paddedInputDim; ++i) {
+        sEnc[lane][i] = half(0.0);
+    }
+
+    for (uint slIdx = 0u; slIdx < pc.sliceCount; ++slIdx) {
+        CynnlEncodingSliceDesc sl = gSlices[slIdx];
+        uint inBase = sampleInBase + sl.inputOffset;
+        uint outBase = sl.outOffset;
+
+        switch (sl.type) {
+        case CYNNL_ENC_IDENTITY:
+            for (uint d = 0u; d < sl.inputDim; ++d) {
+                sEnc[lane][outBase + d] = half(gInputs[inBase + d]);
+            }
+            break;
+
+        case CYNNL_ENC_FREQUENCY: {
+            uint o = outBase;
+            if (sl.auxFlagOrFeatures != 0u) {
+                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[lane][o++] = half(gInputs[inBase + d]);
+            }
+            for (uint d = 0u; d < sl.inputDim; ++d) {
+                float x = gInputs[inBase + d];
+                float freq = CYNNL_PI;
+                for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
+                    float phase = x * freq;
+                    sEnc[lane][o++] = half(sin(phase));
+                    sEnc[lane][o++] = half(cos(phase));
+                    freq *= 2.0;
+                }
+            }
+            break;
+        }
+
+        case CYNNL_ENC_TRIANGLE_WAVE: {
+            uint o = outBase;
+            if (sl.auxFlagOrFeatures != 0u) {
+                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[lane][o++] = half(gInputs[inBase + d]);
+            }
+            for (uint d = 0u; d < sl.inputDim; ++d) {
+                float x = gInputs[inBase + d];
+                float scale = 1.0;
+                for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
+                    float p = x * scale;
+                    float u = p - floor(p);
+                    sEnc[lane][o++] = half((u < 0.5) ? (4.0 * u - 1.0) : (3.0 - 4.0 * u));
+                    scale *= 2.0;
+                }
+            }
+            break;
+        }
+
+        case CYNNL_ENC_ONE_BLOB: {
+            uint B = sl.numLevelsOrFreqs;
+            float invB = 1.0 / float(B);
+            float invRadius = 0.5 * float(B);
+            for (uint d = 0u; d < sl.inputDim; ++d) {
+                float x = gInputs[inBase + d];
+                float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
+                for (uint b = 0u; b < B; ++b) {
+                    float curCdf = cynnlQuarticCdf((float(b + 1u) * invB - x) * invRadius);
+                    sEnc[lane][outBase + d * B + b] = half(curCdf - prevCdf);
+                    prevCdf = curCdf;
+                }
+            }
+            break;
+        }
+
+        case CYNNL_ENC_SPHERICAL_HARMONICS: {
+            float x = gInputs[inBase + 0u];
+            float y = gInputs[inBase + 1u];
+            float z = gInputs[inBase + 2u];
+            if (sl.auxFlagOrFeatures != 0u) {
+                float len = sqrt(x * x + y * y + z * z);
+                float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
+                x *= invLen; y *= invLen; z *= invLen;
+            }
+            uint L = sl.numLevelsOrFreqs;
+            sEnc[lane][outBase + 0u] = half(0.28209479177387814);
+            sEnc[lane][outBase + 1u] = half(-0.4886025119029199 * y);
+            sEnc[lane][outBase + 2u] = half( 0.4886025119029199 * z);
+            sEnc[lane][outBase + 3u] = half(-0.4886025119029199 * x);
+            if (L >= 3u) {
+                float xx = x * x, yy = y * y, zz = z * z;
+                float xy = x * y, yz = y * z, xz = x * z;
+                sEnc[lane][outBase + 4u] = half( 1.0925484305920792 * xy);
+                sEnc[lane][outBase + 5u] = half(-1.0925484305920792 * yz);
+                sEnc[lane][outBase + 6u] = half( 0.31539156525252005 * (3.0 * zz - 1.0));
+                sEnc[lane][outBase + 7u] = half(-1.0925484305920792 * xz);
+                sEnc[lane][outBase + 8u] = half( 0.5462742152960396 * (xx - yy));
+                if (L >= 4u) {
+                    sEnc[lane][outBase + 9u]  = half(-0.5900435899266435 * y * (3.0 * xx - yy));
+                    sEnc[lane][outBase + 10u] = half( 2.890611442640554  * xy * z);
+                    sEnc[lane][outBase + 11u] = half(-0.4570457994644658 * y * (5.0 * zz - 1.0));
+                    sEnc[lane][outBase + 12u] = half( 0.3731763325901154 * z * (5.0 * zz - 3.0));
+                    sEnc[lane][outBase + 13u] = half(-0.4570457994644658 * x * (5.0 * zz - 1.0));
+                    sEnc[lane][outBase + 14u] = half( 1.445305721320277  * z * (xx - yy));
+                    sEnc[lane][outBase + 15u] = half(-0.5900435899266435 * x * (xx - 3.0 * yy));
+                }
+            }
+            break;
+        }
+
+        case CYNNL_ENC_GRID_2D: {
+            float u = clamp(gInputs[inBase + 0u], 0.0, 1.0);
+            float v = clamp(gInputs[inBase + 1u], 0.0, 1.0);
+            uint L = sl.numLevelsOrFreqs;
+            uint F = sl.auxFlagOrFeatures;
+            for (uint l = 0u; l < L; ++l) {
+                CynnlGridLevelDesc lvl = gGridLevels[sl.levelOffset + l];
+                uint N = lvl.resolution;
+                uint stride = N + 1u;
+                float px = u * float(N);
+                float py = v * float(N);
+                uint ix = min(uint(floor(px)), N - 1u);
+                uint iy = min(uint(floor(py)), N - 1u);
+                float fx = px - float(ix);
+                float fy = py - float(iy);
+
+                float w00 = (1.0 - fx) * (1.0 - fy);
+                float w10 = fx * (1.0 - fy);
+                float w01 = (1.0 - fx) * fy;
+                float w11 = fx * fy;
+
+                uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
+                uint i00 = base + (iy * stride + ix) * F;
+                uint i10 = base + (iy * stride + (ix + 1u)) * F;
+                uint i01 = base + ((iy + 1u) * stride + ix) * F;
+                uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+
+                if (F == 2u) {
+                    float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00) +
+                                 w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
+                                 w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
+                                 w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
+                    sEnc[lane][outBase + l * 2u + 0u] = half(val.x);
+                    sEnc[lane][outBase + l * 2u + 1u] = half(val.y);
+                } else if ((F & 1u) == 0u) {
+                    for (uint f = 0u; f < F; f += 2u) {
+                        float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
+                                     w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
+                                     w01 * cynnlLoadHalf2At(gEncParamsFp16, i01 + f) +
+                                     w11 * cynnlLoadHalf2At(gEncParamsFp16, i11 + f);
+                        sEnc[lane][outBase + l * F + f + 0u] = half(val.x);
+                        sEnc[lane][outBase + l * F + f + 1u] = half(val.y);
+                    }
+                } else {
+                    for (uint f = 0u; f < F; ++f) {
+                        sEnc[lane][outBase + l * F + f] = half(
+                            w00 * cynnlLoadHalfAsFloat(gEncParamsFp16, i00 + f) +
+                            w10 * cynnlLoadHalfAsFloat(gEncParamsFp16, i10 + f) +
+                            w01 * cynnlLoadHalfAsFloat(gEncParamsFp16, i01 + f) +
+                            w11 * cynnlLoadHalfAsFloat(gEncParamsFp16, i11 + f));
+                    }
+                }
+            }
+            break;
+        }
+
+        case CYNNL_ENC_HASH_GRID_3D: {
+            float x = clamp(gInputs[inBase + 0u], 0.0, 1.0);
+            float y = clamp(gInputs[inBase + 1u], 0.0, 1.0);
+            float z = clamp(gInputs[inBase + 2u], 0.0, 1.0);
+            uint L = sl.numLevelsOrFreqs;
+            uint F = sl.auxFlagOrFeatures;
+            for (uint l = 0u; l < L; ++l) {
+                CynnlGridLevelDesc lvl = gGridLevels[sl.levelOffset + l];
+                uint N = lvl.resolution;
+                float px = x * float(N);
+                float py = y * float(N);
+                float pz = z * float(N);
+                uint ix = min(uint(floor(px)), N - 1u);
+                uint iy = min(uint(floor(py)), N - 1u);
+                uint iz = min(uint(floor(pz)), N - 1u);
+                float fx = px - float(ix);
+                float fy = py - float(iy);
+                float fz = pz - float(iz);
+
+                float wx0 = 1.0 - fx, wx1 = fx;
+                float wy0 = 1.0 - fy, wy1 = fy;
+                float wz0 = 1.0 - fz, wz1 = fz;
+
+                uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
+                uint c000, c100, c010, c110, c001, c101, c011, c111;
+                if (lvl.isDense != 0u) {
+                    uint st = N + 1u;
+                    uint st2 = st * st;
+                    uint p000 = ix + iy * st + iz * st2;
+                    c000 = base + p000 * F;
+                    c100 = base + (p000 + 1u) * F;
+                    c010 = base + (p000 + st) * F;
+                    c110 = base + (p000 + st + 1u) * F;
+                    c001 = base + (p000 + st2) * F;
+                    c101 = base + (p000 + st2 + 1u) * F;
+                    c011 = base + (p000 + st2 + st) * F;
+                    c111 = base + (p000 + st2 + st + 1u) * F;
+                } else {
+                    uint mask = lvl.entryCount - 1u;
+                    c000 = base + cynnlHashGrid3DCoords(ix,      iy,      iz,      mask) * F;
+                    c100 = base + cynnlHashGrid3DCoords(ix + 1u, iy,      iz,      mask) * F;
+                    c010 = base + cynnlHashGrid3DCoords(ix,      iy + 1u, iz,      mask) * F;
+                    c110 = base + cynnlHashGrid3DCoords(ix + 1u, iy + 1u, iz,      mask) * F;
+                    c001 = base + cynnlHashGrid3DCoords(ix,      iy,      iz + 1u, mask) * F;
+                    c101 = base + cynnlHashGrid3DCoords(ix + 1u, iy,      iz + 1u, mask) * F;
+                    c011 = base + cynnlHashGrid3DCoords(ix,      iy + 1u, iz + 1u, mask) * F;
+                    c111 = base + cynnlHashGrid3DCoords(ix + 1u, iy + 1u, iz + 1u, mask) * F;
+                }
+
+                float w000 = wx0 * wy0 * wz0, w100 = wx1 * wy0 * wz0;
+                float w010 = wx0 * wy1 * wz0, w110 = wx1 * wy1 * wz0;
+                float w001 = wx0 * wy0 * wz1, w101 = wx1 * wy0 * wz1;
+                float w011 = wx0 * wy1 * wz1, w111 = wx1 * wy1 * wz1;
+
+                if (F == 2u) {
+                    float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000) +
+                                 w100 * cynnlLoadHalf2At(gEncParamsFp16, c100) +
+                                 w010 * cynnlLoadHalf2At(gEncParamsFp16, c010) +
+                                 w110 * cynnlLoadHalf2At(gEncParamsFp16, c110) +
+                                 w001 * cynnlLoadHalf2At(gEncParamsFp16, c001) +
+                                 w101 * cynnlLoadHalf2At(gEncParamsFp16, c101) +
+                                 w011 * cynnlLoadHalf2At(gEncParamsFp16, c011) +
+                                 w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
+                    sEnc[lane][outBase + l * 2u + 0u] = half(val.x);
+                    sEnc[lane][outBase + l * 2u + 1u] = half(val.y);
+                } else if ((F & 1u) == 0u) {
+                    for (uint f = 0u; f < F; f += 2u) {
+                        float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
+                                     w100 * cynnlLoadHalf2At(gEncParamsFp16, c100 + f) +
+                                     w010 * cynnlLoadHalf2At(gEncParamsFp16, c010 + f) +
+                                     w110 * cynnlLoadHalf2At(gEncParamsFp16, c110 + f) +
+                                     w001 * cynnlLoadHalf2At(gEncParamsFp16, c001 + f) +
+                                     w101 * cynnlLoadHalf2At(gEncParamsFp16, c101 + f) +
+                                     w011 * cynnlLoadHalf2At(gEncParamsFp16, c011 + f) +
+                                     w111 * cynnlLoadHalf2At(gEncParamsFp16, c111 + f);
+                        sEnc[lane][outBase + l * F + f + 0u] = half(val.x);
+                        sEnc[lane][outBase + l * F + f + 1u] = half(val.y);
+                    }
+                } else {
+                    for (uint f = 0u; f < F; ++f) {
+                        sEnc[lane][outBase + l * F + f] = half(
+                            w000 * cynnlLoadHalfAsFloat(gEncParamsFp16, c000 + f) +
+                            w100 * cynnlLoadHalfAsFloat(gEncParamsFp16, c100 + f) +
+                            w010 * cynnlLoadHalfAsFloat(gEncParamsFp16, c010 + f) +
+                            w110 * cynnlLoadHalfAsFloat(gEncParamsFp16, c110 + f) +
+                            w001 * cynnlLoadHalfAsFloat(gEncParamsFp16, c001 + f) +
+                            w101 * cynnlLoadHalfAsFloat(gEncParamsFp16, c101 + f) +
+                            w011 * cynnlLoadHalfAsFloat(gEncParamsFp16, c011 + f) +
+                            w111 * cynnlLoadHalfAsFloat(gEncParamsFp16, c111 + f));
+                    }
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+}
+
+CoopVec<half, N> packSharedToCoopVec<int N>(uint lane) {
+    CoopVec<half, N> x;
+    [ForceUnroll]
+    for (int i = 0; i < N; ++i) {
+        x[i] = sEnc[lane][uint(i)];
+    }
+    return x;
+}
+
+CoopVec<half, 16> evalFusedCoopVec<int HidN>(uint lane, CynnlActivationParams ap) {
+    bool opt = (pc.useOptimalLayout != 0u);
+    CynnlCoopLayerMeta l0 = gCoopLayers[0u];
+    uint wOff0 = opt
+        ? (pc.netOptWeightByteOff + l0.optWeightByteOff)
+        : ((pc.netRowMajorWeightHalfOff + l0.dstWeightHalfOff) * 2u);
+    uint bOff0 = (pc.netBiasHalfOff + l0.dstBiasHalfOff) * 2u;
+
+    CoopVec<half, HidN> h;
+    if (pc.paddedInputDim == 16u) {
+        h = cynnlCoopVecLinear<16, HidN>(packSharedToCoopVec<16>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else if (pc.paddedInputDim == 32u) {
+        h = cynnlCoopVecLinear<32, HidN>(packSharedToCoopVec<32>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else if (pc.paddedInputDim == 48u) {
+        h = cynnlCoopVecLinear<48, HidN>(packSharedToCoopVec<48>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else if (pc.paddedInputDim == 64u) {
+        h = cynnlCoopVecLinear<64, HidN>(packSharedToCoopVec<64>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+#if CYNNL_FUSED_MAX_W > 64
+    } else if (pc.paddedInputDim == 80u) {
+        h = cynnlCoopVecLinear<80, HidN>(packSharedToCoopVec<80>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else if (pc.paddedInputDim == 96u) {
+        h = cynnlCoopVecLinear<96, HidN>(packSharedToCoopVec<96>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else if (pc.paddedInputDim == 112u) {
+        h = cynnlCoopVecLinear<112, HidN>(packSharedToCoopVec<112>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+    } else {
+        h = cynnlCoopVecLinear<128, HidN>(packSharedToCoopVec<128>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+#else
+    } else {
+        h = cynnlCoopVecLinear<64, HidN>(packSharedToCoopVec<64>(lane), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
+#endif
+    }
+    h = cynnlCoopVecActivate<HidN>(h, l0.activation, ap);
+
+    for (uint l = 1u; l + 1u < pc.numLayers; ++l) {
+        CynnlCoopLayerMeta lm = gCoopLayers[l];
+        uint wOff = opt
+            ? (pc.netOptWeightByteOff + lm.optWeightByteOff)
+            : ((pc.netRowMajorWeightHalfOff + lm.dstWeightHalfOff) * 2u);
+        uint bOff = (pc.netBiasHalfOff + lm.dstBiasHalfOff) * 2u;
+        h = cynnlCoopVecLinear<HidN, HidN>(h, gWeightBytes, wOff, gBiasBytes, bOff, opt);
+        h = cynnlCoopVecActivate<HidN>(h, lm.activation, ap);
+    }
+
+    CynnlCoopLayerMeta lo = gCoopLayers[pc.numLayers - 1u];
+    uint wOffOut = opt
+        ? (pc.netOptWeightByteOff + lo.optWeightByteOff)
+        : ((pc.netRowMajorWeightHalfOff + lo.dstWeightHalfOff) * 2u);
+    uint bOffOut = (pc.netBiasHalfOff + lo.dstBiasHalfOff) * 2u;
+    CoopVec<half, 16> outV = cynnlCoopVecLinear<HidN, 16>(
+        h, gWeightBytes, wOffOut, gBiasBytes, bOffOut, opt);
+    return cynnlCoopVecActivate<16>(outV, lo.activation, ap);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+public void mainInferFusedCoopVec(uint3 tid : SV_DispatchThreadID, uint3 ltid : SV_GroupThreadID) {
+    uint count = (pc.useIndirectCount != 0u)
+        ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
+        : pc.sampleCount;
+    uint s = tid.x;
+    if (s >= count) {
+        return;
+    }
+
+    uint lane = ltid.x;
+    encodeSampleToShared(lane, s * pc.rawInputDim);
+
+    CynnlActivationParams ap;
+    ap.leakyAlpha = pc.leakyAlpha;
+    ap.softplusBeta = pc.softplusBeta;
+    ap.safeExpMaxLog = pc.safeExpMaxLog;
+
+    CoopVec<half, 16> outVec;
+    if (pc.hiddenWidth == 16u)      outVec = evalFusedCoopVec<16>(lane, ap);
+    else if (pc.hiddenWidth == 32u) outVec = evalFusedCoopVec<32>(lane, ap);
+#if CYNNL_FUSED_MAX_W > 64
+    else if (pc.hiddenWidth == 64u) outVec = evalFusedCoopVec<64>(lane, ap);
+    else                            outVec = evalFusedCoopVec<128>(lane, ap);
+#else
+    else                            outVec = evalFusedCoopVec<64>(lane, ap);
+#endif
+
+    uint outBase = s * pc.outputDim;
+    for (uint o = 0u; o < pc.outputDim; ++o) {
+        gOutputs[outBase + o] = float(outVec[int(o)]);
+    }
+}
