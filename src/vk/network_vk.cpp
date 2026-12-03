@@ -1632,8 +1632,10 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     impl->maxFramesInFlight = arenaDesc.frameSlots;
 
     auto build = [&](ComputeKernel& dst, std::span<const uint32_t> spv, const char* entry,
-                     uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u) -> Status {
+                     uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
+                     std::span<const uint32_t> spec = {}) -> Status {
         ComputeKernelDesc kd{};
+        kd.specializationConstants = spec;
         kd.spirv = spv;
         kd.entryPoint = entry;
         kd.storageBufferCount = bufferCount;
@@ -1651,10 +1653,20 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
                     "mainBuildIndirectDispatch", 2, sizeof(IndirectDispatchPC)));
     CYNNL_TRY(build(impl->pipeEncodeFwd, shaders::getEncodeForwardSpv(),
                     "mainEncodeForward", 6, sizeof(EncodePC)));
+    // FP16/DP4a inference: the hidden width is a specialization constant (constant_id 0), so each
+    // pipeline keeps only the fixed-width evaluator of this network.
+    // Measured on an RTX 3090 (cynnl-bench, fused and unfused): specializing the FP16 kernels is
+    // up to 2x faster at widths 16-32 (the fused NRC Lite kernel no longer pays for the 128-wide
+    // variant's registers) but about 2x slower from width 48 up, where the unspecialized dispatch
+    // is kept; the DP4a kernels are as fast or faster at every width (1.7x at 128).
+    const std::array<uint32_t, 1> widthSpecArr = {hiddenW};
+    const std::span<const uint32_t> dp4aWidthSpec(widthSpecArr);
+    const std::span<const uint32_t> fp16WidthSpec =
+        (hiddenW <= 32u) ? std::span<const uint32_t>(widthSpecArr) : std::span<const uint32_t>{};
     CYNNL_TRY(build(impl->pipeInferFp16, shaders::getMlpInferFp16Spv(),
-                    "mainInferFp16", 5, sizeof(MlpInferPC)));
+                    "mainInferFp16", 5, sizeof(MlpInferPC), 0u, fp16WidthSpec));
     CYNNL_TRY(build(impl->pipeInferFusedFp16, shaders::getMlpInferFusedFp16Spv(),
-                    "mainInferFusedFp16", 8, sizeof(FusedUniversalPC)));
+                    "mainInferFusedFp16", 8, sizeof(FusedUniversalPC), 0u, fp16WidthSpec));
     CYNNL_TRY(build(impl->pipeQuantizeInt8, shaders::getQuantizeInt8Spv(),
                     "mainQuantizeInt8", 4, sizeof(QuantizeInt8PC)));
     if (info.enableTraining) {
@@ -1684,14 +1696,16 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
 
     // Optional kernels: a failure (driver bug, missing feature) only disables that backend.
     auto optional = [&](ComputeKernel& dst, std::span<const uint32_t> spv, const char* entry,
-                        uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u) {
-        if (!build(dst, spv, entry, bufferCount, pcBytes, subgroupSize).ok()) dst = ComputeKernel{};
+                        uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
+                        std::span<const uint32_t> spec = {}) {
+        if (!build(dst, spv, entry, bufferCount, pcBytes, subgroupSize, spec).ok()) dst = ComputeKernel{};
     };
 
     if (caps.supportsDp4a) {
-        optional(impl->pipeInferDp4a, shaders::getMlpInferDp4aSpv(), "mainInferDp4a", 8, sizeof(MlpInferPC));
+        optional(impl->pipeInferDp4a, shaders::getMlpInferDp4aSpv(), "mainInferDp4a", 8, sizeof(MlpInferPC),
+                 0u, dp4aWidthSpec);
         optional(impl->pipeInferFusedDp4a, shaders::getMlpInferFusedDp4aSpv(),
-                 "mainInferFusedDp4a", 11, sizeof(FusedUniversalPC));
+                 "mainInferFusedDp4a", 11, sizeof(FusedUniversalPC), 0u, dp4aWidthSpec);
     }
 
     const bool useW64 = (hiddenW <= 64u) && (impl->paddedEncodedDim <= 64u) && (paddedOut <= 64u);

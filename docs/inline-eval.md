@@ -200,9 +200,19 @@ On an RTX 3090 (median of 3 runs, `cynnl-bench --sections=infer,fused --backends
 | NRC Lite (TriangleWave + SH -> 2x32) | 8.85 -> 10.2 ms (0.87x) | 5.77 -> 4.40 ms (1.3x) |
 | NTC 2D (Grid2D -> 3x64) | 79.2 -> 22.3 ms (3.6x) | 21.7 -> 11.2 ms (1.9x) |
 
-The two slowdowns come from the register allocation described above: the DP4a 128-wide network
-keeps the dynamic evaluator but shares the kernel with the variants up to 64, and the fused FP16
-kernel of a small ALU-bound network (NRC Lite) loses occupancy to the 128-wide variant.
+The two slowdowns came from the register allocation described above: the DP4a 128-wide network
+kept the dynamic evaluator but shared the kernel with the variants up to 64, and the fused FP16
+kernel of a small ALU-bound network (NRC Lite) lost occupancy to the 128-wide variant.
+`VkNetwork` now removes both: its batch kernels read the hidden width from specialization
+constant 0 (`ComputeKernelDesc::specializationConstants`), so the driver folds the `switch` to
+one variant and sizes the registers for it. The DP4a kernels are always specialized and then
+switch over every width (`cynnlMlpEvalDp4aAutoUpTo(hiddenWidth, maxAutoWidth, ...)`, the bounded
+form of `cynnlMlpEvalDp4aAuto`); the FP16 kernels are specialized up to width 32 only, because a
+specialized FP16 kernel ran about 2x slower from width 48 up on the RTX 3090. Measured against the
+unspecialized kernels in the same conditions (GPU under external load, so absolute times are
+higher than above): DP4a 3x128 1.7x, FP16 3x16 4.5x, NRC Lite fused FP16 10.2 -> 5.3 ms, and no
+width slower. Do the same in your own kernels with `[vk::constant_id(N)] const uint` when one
+pipeline serves one network.
 
 ## 2. Compatibility query (I8)
 

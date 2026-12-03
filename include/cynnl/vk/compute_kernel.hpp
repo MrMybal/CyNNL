@@ -78,6 +78,9 @@ struct ComputeKernelDesc {
     uint32_t requiredSubgroupSize = 0;  // 0 = driver choice; honoured only with subgroupSizeControl
     bool requireFullSubgroups = false;  // honoured only with computeFullSubgroups
     bool allowPushDescriptors = true;
+    // 32-bit specialization constants: element i sets the constant declared with constant_id i
+    // ([vk::constant_id(i)] in Slang). Empty = no specialization.
+    std::span<const uint32_t> specializationConstants{};
     VkPipelineCache pipelineCache = VK_NULL_HANDLE; // VK_NULL_HANDLE = ExternalVkContext::pipelineCache
 };
 

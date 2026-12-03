@@ -443,6 +443,41 @@ public void cynnlMlpEvalFp16Auto(
     cynnlMlpEvalFp16(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA);
 }
 
+// cynnlMlpEvalDp4aAuto with an explicit bound on the widths it switches over (up to 128). Use a
+// bound above CYNNL_MLP_DP4A_AUTO_MAX_WIDTH only when hiddenWidth is a compile-time or
+// specialization constant, so that the driver keeps a single variant (VkNetwork's DP4a kernels
+// do this).
+public void cynnlMlpEvalDp4aAutoUpTo(
+    uint hiddenWidth,
+    uint maxAutoWidth,
+    uint numLayers,
+    uint netQuantWeightByteOffset,
+    uint netQuantScaleOffset,
+    uint netBiasFloatOffset,
+    StructuredBuffer<CynnlLayerDesc> gLayers,
+    ByteAddressBuffer gInt8Weights,
+    StructuredBuffer<float> gInt8Scales,
+    StructuredBuffer<float> gMlpFloatParams,
+    CynnlActivationParams actParams,
+    inout float bufA[CYNNL_MAX_HIDDEN])
+{
+    if ((hiddenWidth <= maxAutoWidth) && cynnlMlpDp4aFixedWidthOk(hiddenWidth, numLayers, gLayers)) {
+        switch (hiddenWidth) {
+        case 16u:  cynnlMlpEvalDp4aW<16>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 32u:  cynnlMlpEvalDp4aW<32>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 48u:  cynnlMlpEvalDp4aW<48>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 64u:  cynnlMlpEvalDp4aW<64>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 80u:  cynnlMlpEvalDp4aW<80>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 96u:  cynnlMlpEvalDp4aW<96>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 112u: cynnlMlpEvalDp4aW<112>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        case 128u: cynnlMlpEvalDp4aW<128>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
+        default: break;
+        }
+    }
+    cynnlMlpEvalDp4a(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset,
+                     gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA);
+}
+
 public void cynnlMlpEvalDp4aAuto(
     uint hiddenWidth,
     uint numLayers,
@@ -456,16 +491,7 @@ public void cynnlMlpEvalDp4aAuto(
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
-    if ((hiddenWidth <= CYNNL_MLP_DP4A_AUTO_MAX_WIDTH) &&
-        cynnlMlpDp4aFixedWidthOk(hiddenWidth, numLayers, gLayers)) {
-        switch (hiddenWidth) {
-        case 16u:  cynnlMlpEvalDp4aW<16>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 32u:  cynnlMlpEvalDp4aW<32>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 48u:  cynnlMlpEvalDp4aW<48>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 64u:  cynnlMlpEvalDp4aW<64>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        default: break;
-        }
-    }
-    cynnlMlpEvalDp4a(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset,
-                     gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA);
+    cynnlMlpEvalDp4aAutoUpTo(hiddenWidth, CYNNL_MLP_DP4A_AUTO_MAX_WIDTH, numLayers, netQuantWeightByteOffset,
+                             netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales,
+                             gMlpFloatParams, actParams, bufA);
 }

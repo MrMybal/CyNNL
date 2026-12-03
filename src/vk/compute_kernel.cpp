@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 #include <utility>
 
 namespace cynnl::vk {
@@ -284,6 +285,18 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     }
     if (desc.requireFullSubgroups && caps.supportsComputeFullSubgroups) {
         stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
+    std::vector<VkSpecializationMapEntry> specEntries(desc.specializationConstants.size());
+    for (uint32_t i = 0; i < specEntries.size(); ++i) {
+        specEntries[i] = VkSpecializationMapEntry{i, i * static_cast<uint32_t>(sizeof(uint32_t)), sizeof(uint32_t)};
+    }
+    VkSpecializationInfo specInfo{};
+    if (!specEntries.empty()) {
+        specInfo.mapEntryCount = static_cast<uint32_t>(specEntries.size());
+        specInfo.pMapEntries = specEntries.data();
+        specInfo.dataSize = desc.specializationConstants.size_bytes();
+        specInfo.pData = desc.specializationConstants.data();
+        stage.pSpecializationInfo = &specInfo;
     }
 
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

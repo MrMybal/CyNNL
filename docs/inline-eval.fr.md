@@ -206,10 +206,21 @@ Sur une RTX 3090 (médiane de 3 exécutions, `cynnl-bench --sections=infer,fused
 | NRC Lite (TriangleWave + SH -> 2x32) | 8,85 -> 10,2 ms (0,87x) | 5,77 -> 4,40 ms (1,3x) |
 | NTC 2D (Grid2D -> 3x64) | 79,2 -> 22,3 ms (3,6x) | 21,7 -> 11,2 ms (1,9x) |
 
-Les deux ralentissements viennent de l'allocation de registres décrite plus haut : le réseau DP4a
-de largeur 128 garde l'évaluateur dynamique mais partage le kernel avec les variantes jusqu'à 64,
-et le kernel FP16 fusionné d'un petit réseau limité par l'ALU (NRC Lite) perd de l'occupation à
-cause de la variante de largeur 128.
+Les deux ralentissements venaient de l'allocation de registres décrite plus haut : le réseau DP4a
+de largeur 128 gardait l'évaluateur dynamique mais partageait le kernel avec les variantes jusqu'à
+64, et le kernel FP16 fusionné d'un petit réseau limité par l'ALU (NRC Lite) perdait de
+l'occupation à cause de la variante de largeur 128. `VkNetwork` les supprime désormais : ses
+kernels batch lisent la largeur cachée dans la constante de spécialisation 0
+(`ComputeKernelDesc::specializationConstants`), si bien que le pilote réduit le `switch` à une
+seule variante et dimensionne les registres pour elle. Les kernels DP4a sont toujours spécialisés
+et aiguillent alors sur toutes les largeurs (`cynnlMlpEvalDp4aAutoUpTo(hiddenWidth, maxAutoWidth,
+...)`, la forme bornée de `cynnlMlpEvalDp4aAuto`) ; les kernels FP16 ne sont spécialisés que
+jusqu'à la largeur 32, car un kernel FP16 spécialisé était environ 2 fois plus lent à partir de la
+largeur 48 sur la RTX 3090. Mesuré face aux kernels non spécialisés dans les mêmes conditions (GPU
+chargé par un autre processus, donc des temps absolus plus élevés que ci-dessus) : DP4a 3x128
+1,7x, FP16 3x16 4,5x, NRC Lite FP16 fusionné 10,2 -> 5,3 ms, et aucune largeur plus lente. Faites
+de même dans vos kernels avec `[vk::constant_id(N)] const uint` quand un pipeline sert un seul
+réseau.
 
 ## 2. Requête de compatibilité (I8)
 
