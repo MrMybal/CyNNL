@@ -665,3 +665,94 @@ TEST_CASE("Vulkan v0.3: validateInfer / validateTrainStep and queryRequirements"
     CHECK_FALSE(net.validateTrainStep(io.slice(0, 129 * 8), io.slice(2048, 129 * 12), 129).ok()); // > max train
     CHECK_FALSE(net.validateTrainStep(io.slice(0, 128 * 8), io.slice(1024, 128 * 12), 128, 5).ok()); // bad id
 }
+
+TEST_CASE("Vulkan v0.3: K train steps with distinct batches in one command buffer match one submit per step") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    const NetworkConfig cfg = makeGridConfig();
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+
+    constexpr uint32_t N = 512;
+    constexpr uint32_t K = 16;
+    const ExecutionBackend trainBackends[] = {ExecutionBackend::GpuFp16, ExecutionBackend::GpuCoopMat};
+    for (ExecutionBackend backend : trainBackends) {
+        if (backend == ExecutionBackend::GpuCoopMat && !h.ctx().capabilities().supportsCoopMat) continue;
+        CAPTURE(static_cast<int>(backend));
+        VkNetworkCreateInfo vci{cfg, N, backend, backend};
+        auto batchedRes = VkNetwork::create(h.ctx(), vci);
+        auto syncRes = VkNetwork::create(h.ctx(), vci);
+        REQUIRE(batchedRes.ok());
+        REQUIRE(syncRes.ok());
+        auto& batched = batchedRes.value();
+        auto& sync = syncRes.value();
+        REQUIRE(batched.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+        REQUIRE(sync.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+
+        // K distinct batches packed in one buffer pair.
+        std::vector<float> allIn, allTgt;
+        for (uint32_t k = 0; k < K; ++k) {
+            std::vector<float> in, tgt;
+            makeData(N, 3, in, tgt, 100 + k);
+            allIn.insert(allIn.end(), in.begin(), in.end());
+            allTgt.insert(allTgt.end(), tgt.begin(), tgt.end());
+        }
+        auto inBuf = h.makeHostStorageBuffer(allIn);
+        auto tgtBuf = h.makeHostStorageBuffer(allTgt);
+        const VkDeviceSize inBytes = VkDeviceSize{N} * 2 * sizeof(float);
+        const VkDeviceSize tgtBytes = VkDeviceSize{N} * 3 * sizeof(float);
+        auto lossDst = h.makeEmptyHostStorageBuffer(K * 16);
+
+        // Batched: K steps + K asynchronous loss readbacks in ONE command buffer.
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            for (uint32_t k = 0; k < K; ++k) {
+                CHECK(batched.recordTrainStep(cmd, inBuf.slice(k * inBytes, inBytes),
+                                              tgtBuf.slice(k * tgtBytes, tgtBytes), N).ok());
+                CHECK(batched.recordLossReadback(cmd, lossDst.slice(k * 16, 4)).ok());
+            }
+            h.ctx().barrierToHost(cmd);
+        }).ok());
+
+        // Reference: one submit + blocking loss read per step.
+        std::vector<float> syncLoss(K);
+        for (uint32_t k = 0; k < K; ++k) {
+            REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+                CHECK(sync.recordTrainStep(cmd, inBuf.slice(k * inBytes, inBytes),
+                                           tgtBuf.slice(k * tgtBytes, tgtBytes), N).ok());
+            }).ok());
+            auto l = sync.readLastLoss(h.queue(), h.commandPool());
+            REQUIRE(l.ok());
+            syncLoss[k] = l.value();
+        }
+
+        std::vector<float> batchedLoss(K);
+        std::vector<float> raw(static_cast<size_t>(K) * 4);
+        REQUIRE(lossDst.downloadHost(raw.data(), raw.size() * sizeof(float)).ok());
+        for (uint32_t k = 0; k < K; ++k) batchedLoss[k] = raw[static_cast<size_t>(k) * 4];
+
+        // Float atomics make the order of the gradient sums run-dependent: compare relatively.
+        for (uint32_t k = 0; k < K; ++k) {
+            CAPTURE(k);
+            CHECK(std::isfinite(batchedLoss[k]));
+            CHECK(std::fabs(batchedLoss[k] - syncLoss[k]) <= 1e-3f * std::max(1.0f, std::fabs(syncLoss[k])) + 1e-5f);
+        }
+        CHECK(batchedLoss[K - 1] < batchedLoss[0]); // it actually trains
+
+        auto sb = batched.readStepCount(h.queue(), h.commandPool());
+        auto ss = sync.readStepCount(h.queue(), h.commandPool());
+        REQUIRE(sb.ok());
+        REQUIRE(ss.ok());
+        CHECK(sb.value() == K);
+        CHECK(ss.value() == K);
+
+        auto a = CpuNetwork::create(cfg);
+        auto b = CpuNetwork::create(cfg);
+        REQUIRE(a.ok());
+        REQUIRE(b.ok());
+        REQUIRE(batched.downloadToCpu(h.queue(), h.commandPool(), a.value()).ok());
+        REQUIRE(sync.downloadToCpu(h.queue(), h.commandPool(), b.value()).ok());
+        CHECK(maxAbsDiff(a.value().mlpMasterParams(), b.value().mlpMasterParams()) < 1e-3f);
+        CHECK(maxAbsDiff(a.value().encMasterParams(), b.value().encMasterParams()) < 1e-3f);
+    }
+}
