@@ -79,7 +79,7 @@ TEST_CASE("Vulkan v0.3: GPU step state, zero-sample steps are bit-exact no-ops")
 
     const NetworkConfig cfg = makeGridConfig();
     auto cpuRes = CpuNetwork::create(cfg);
-    REQUIRE(cpuRes.ok());
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
     auto& cpuNet = cpuRes.value();
 
     constexpr uint32_t N = 256;
@@ -176,7 +176,7 @@ TEST_CASE("Vulkan v0.3: indirect count at an unaligned offset and dispatch foldi
 
     const NetworkConfig cfg = makeGridConfig(32, 3);
     auto cpuRes = CpuNetwork::create(cfg);
-    REQUIRE(cpuRes.ok());
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
     auto& cpuNet = cpuRes.value();
 
     constexpr uint32_t N = 4096;
@@ -247,7 +247,7 @@ TEST_CASE("Vulkan v0.3: descriptor arena without push descriptors (1000+ distinc
 
     const NetworkConfig cfg = makeGridConfig(32, 3);
     auto cpuRes = CpuNetwork::create(cfg);
-    REQUIRE(cpuRes.ok());
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
     auto& cpuNet = cpuRes.value();
 
     constexpr uint32_t kCalls = 1200;
@@ -308,7 +308,7 @@ TEST_CASE("Vulkan v0.3: CoopMat training with outputDim > hiddenWidth") {
     NetworkConfig cfg = makeGridConfig(16, 32); // align16(out) = 32 > hidden = 16
     cfg.optimizer.learningRate = 1e-2f;
     auto cpuRes = CpuNetwork::create(cfg);
-    REQUIRE(cpuRes.ok());
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
     auto& cpuNet = cpuRes.value();
 
     constexpr uint32_t N = 512;
@@ -388,7 +388,7 @@ TEST_CASE("Vulkan v0.3: split train API with an external L2 gradient matches rec
         CAPTURE(static_cast<int>(backend));
         const NetworkConfig cfg = makeGridConfig(32, 3);
         auto cpuRes = CpuNetwork::create(cfg);
-        REQUIRE(cpuRes.ok());
+        REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
 
         constexpr uint32_t N = 256;
         VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, backend};
