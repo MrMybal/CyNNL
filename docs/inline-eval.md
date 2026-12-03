@@ -110,8 +110,8 @@ float3 shadeWithNetwork(float3 pos, float3 dir, uint networkId) {
 | `cynnlEvalInlineCoopVec(desc, networkId, slices, levels, encFp16, coopLayers, coopW, coopB, in, out)` | `cynnl_inline_eval_coopvec` | capability `spvCooperativeVectorNV`, `VK_NV_cooperative_vector` |
 | `cynnlInlineEncodeFp16(desc, networkId, slices, levels, encFp16, in, enc)` | `cynnl_inline_eval` | encoding only |
 
-They call the existing public functions (`cynnlEncodeCompositeFp16`, `cynnlMlpEvalFp16`,
-`cynnlMlpEvalDp4a`, `cynnlMlpEvalCoopVec`) with the offsets from the descriptor, so they run
+They call the existing public functions (`cynnlEncodeCompositeFp16`, `cynnlMlpEvalFp16Auto`,
+`cynnlMlpEvalDp4aAuto`, `cynnlMlpEvalCoopVec`) with the offsets from the descriptor, so they run
 exactly the arithmetic of the fused batch kernels.
 
 ### Freshness and barriers
@@ -143,6 +143,65 @@ ctx.memoryBarrier(cmd,
 after GPU training recorded in the same command buffer. Tolerance, as
 `max |a - b| / max(1, |a|, |b|)`: 1e-4 for FP16 and CoopVec, 1e-3 for DP4a (one ulp can flip an
 INT8 rounding). On an RTX 3090 the results are bit-identical.
+
+### Fixed hidden width evaluators (P1)
+
+`cynnl_mlp_inline` also has variants of the FP16 and DP4a evaluators specialized for a hidden
+width known at compile time, and dispatchers that pick one from a runtime width:
+
+| Function | Role |
+|---|---|
+| `cynnlMlpEvalFp16W<W>(numLayers, mlpOffset, layers, mlpFp16, act, buf)` | FP16, hidden width `W` |
+| `cynnlMlpEvalDp4aW<W>(numLayers, int8WOffset, int8SOffset, biasOffset, layers, int8W, int8S, mlpFp32, act, buf)` | DP4a, hidden width `W` |
+| `cynnlMlpEvalFp16Auto(hiddenWidth, ...)` / `cynnlMlpEvalDp4aAuto(hiddenWidth, ...)` | `switch` on `hiddenWidth` up to `CYNNL_MLP_FP16_AUTO_MAX_WIDTH` (128) / `CYNNL_MLP_DP4A_AUTO_MAX_WIDTH` (64), dynamic evaluator otherwise |
+| `cynnlMlpFp16FixedWidthOk(hiddenWidth, numLayers, mlpOffset, layers)` / `cynnlMlpDp4aFixedWidthOk(hiddenWidth, numLayers, layers)` | preconditions of the variants |
+| `cynnlMlpIsFixedWidth(hiddenWidth)` | `hiddenWidth` is a valid `W` |
+
+`W` is one of 16, 32, 48, 64, 80, 96, 112, 128 (every width `VkNetwork` accepts). The hidden
+activations live in `float[W]` arrays indexed by constants only, so they stay in registers, and
+the loops over a hidden vector are unrolled; the first layer (runtime input width) and the output
+layer (runtime output width) keep a runtime loop on that side. The operations are those of
+`cynnlMlpEvalFp16` / `cynnlMlpEvalDp4a`, in the same order: the outputs are bit-identical
+(`tests/vulkan/test_v03_mlp_fixed_width.cpp` checks it for every width). Only `buf[0, outputDim)`
+is defined on return.
+
+A variant may run only when the layer descriptors match `W` (`numLayers >= 2`, hidden layers
+`W -> W`, FP16 rows starting on an even half, INT8 row stride `W`); the `Auto` dispatchers check
+it with `cynnlMlp*FixedWidthOk` and fall back to the dynamic evaluators, which keep their
+signature. Every `VkNetwork` matches. The inference kernels of the `GpuFp16` and `GpuDp4a`
+backends (fused and unfused) and `cynnlEvalInlineFp16` / `cynnlEvalInlineDp4a` use the
+dispatchers (`desc.hiddenWidth`, or `layers[0].outDim` in the batch kernels).
+
+Cost: a shader that calls a dispatcher contains every variant of its `switch` (about 230 KB of
+SPIR-V for FP16 and 170 KB for DP4a instead of 10-15 KB; slangc takes 1-2 s instead of 0.3 s;
+on an RTX 3090 the driver compiles the four FP16 / DP4a batch kernels in about 2.6 s instead of
+0.5 s when the first `VkNetwork` is created, then serves them from its shader cache),
+and the driver allocates registers for the most demanding variant, which lowers the occupancy of
+every width. With the 80-128 variants, the DP4a kernels ran widths 16 and 32 10-30 % slower than
+the dynamic evaluator, hence the 64 limit of the DP4a dispatcher; the FP16 kernels gain at every
+width. Call `cynnlMlpEvalFp16W<W>` / `cynnlMlpEvalDp4aW<W>` directly when the width is fixed in
+your shader: only that variant is compiled.
+
+On an RTX 3090 (median of 3 runs, `cynnl-bench --sections=infer,fused --backends=fp16,dp4a`):
+
+| MLP only (`recordInferMlpOnly`, 3.68M samples) | FP16 | DP4a |
+|---|---|---|
+| 3x16 | 2.87 -> 2.35 ms (1.2x) | 3.26 -> 2.80 ms (1.2x) |
+| 2x32 | 9.23 -> 6.95 ms (1.3x) | 7.52 -> 5.69 ms (1.3x) |
+| 3x48 | 35.7 -> 16.8 ms (2.1x) | 17.1 -> 11.7 ms (1.5x) |
+| 3x64 | 96.7 -> 30.8 ms (3.1x) | 25.9 -> 18.1 ms (1.4x) |
+| 4x64 | 134 -> 44.2 ms (3.0x) | 39.8 -> 21.1 ms (1.9x) |
+| 3x128 | 705 -> 101 ms (7.0x) | 56.0 -> 95.9 ms (0.6x, dynamic evaluator) |
+
+| Fused `recordInfer` (3.68M samples) | FP16 | DP4a |
+|---|---|---|
+| NRC Ultra (HashGrid + SH + OneBlob -> 4x64) | 137 -> 53.2 ms (2.6x) | 36.8 -> 18.0 ms (2.0x) |
+| NRC Lite (TriangleWave + SH -> 2x32) | 8.85 -> 10.2 ms (0.87x) | 5.77 -> 4.40 ms (1.3x) |
+| NTC 2D (Grid2D -> 3x64) | 79.2 -> 22.3 ms (3.6x) | 21.7 -> 11.2 ms (1.9x) |
+
+The two slowdowns come from the register allocation described above: the DP4a 128-wide network
+keeps the dynamic evaluator but shares the kernel with the variants up to 64, and the fused FP16
+kernel of a small ALU-bound network (NRC Lite) loses occupancy to the 128-wide variant.
 
 ## 2. Compatibility query (I8)
 
