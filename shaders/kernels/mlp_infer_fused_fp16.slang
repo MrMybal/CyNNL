@@ -43,6 +43,13 @@ ConstantBuffer<FusedUniversalPC> pc;
 [[vk::binding(9, 0)]] StructuredBuffer<float>                  gInt8Scales;
 [[vk::binding(10, 0)]] StructuredBuffer<float>                 gMlpFloatParams;
 
+// Hidden width of the bound network: layer 0 maps the encoded input to the hidden width whenever
+// there is a hidden layer (numLayers >= 2); otherwise the dispatchers fall back to the dynamic
+// evaluators whatever this returns.
+uint hiddenWidthFromLayers() {
+    return gLayers[0].outDim;
+}
+
 void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HIDDEN]) {
     for (uint i = 0u; i < pc.encodedDim; ++i) {
         buf[i] = 0.0;
@@ -181,7 +188,7 @@ public void mainInferFusedFp16(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalFp16(pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
+    cynnlMlpEvalFp16Auto(hiddenWidthFromLayers(), pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {
@@ -209,9 +216,9 @@ public void mainInferFusedDp4a(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalDp4a(pc.numLayers, pc.netQuantWeightByteOffset, pc.netQuantScaleOffset,
-                     pc.netMlpParamOffset, gLayers, gInt8Weights, gInt8Scales,
-                     gMlpFloatParams, ap, buf);
+    cynnlMlpEvalDp4aAuto(hiddenWidthFromLayers(), pc.numLayers, pc.netQuantWeightByteOffset,
+                         pc.netQuantScaleOffset, pc.netMlpParamOffset, gLayers, gInt8Weights,
+                         gInt8Scales, gMlpFloatParams, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {
