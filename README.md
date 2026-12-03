@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.2.0</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.3.0</strong></a></p>
       <p><sub>Distribution</sub><br>Source build</p>
     </td>
   </tr>
@@ -18,9 +18,9 @@
 
 CyNNL is a C++20, Slang and Vulkan library for developers integrating small neural networks into a renderer. It combines differentiable graphical encodings, fused single-pass tiny MLP inference and online training, and a multithreaded CPU reference backend. It has no Python or CUDA dependency and does not depend on a particular engine.
 
-> **0.2.0 · Source distribution**
+> **0.3.0 · Source distribution**
 >
-> Build from source and validate the selected backend on your target device. Read the [version notes and limitations](VERSION.md). A stable/alpha/beta designation has not been established.
+> Build from source and validate the selected backend on your target device. Read the [version notes and limitations](VERSION.md) and, when upgrading from 0.2, the [migration guide](docs/migration-0.3.md). A stable/alpha/beta designation has not been established.
 
 ## What you can build
 
@@ -31,11 +31,11 @@ The [bilingual manual](Documentation/Documentation.html#/en/overview) covers CPU
 ## Features
 
 - **Eight encoding types:** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D, MultiResHashGrid3D and Composite, with forward and backward paths.
-- **Tiny MLPs:** 16, 32, 64 or 128 hidden neurons, 1–6 hidden layers, eight activations and multiple networks of the same topology.
+- **Tiny MLPs:** any multiple of 16 from 16 to 128 hidden neurons, 1–6 hidden layers, eight activations and multiple networks of the same topology.
 - **CPU reference:** FP32, emulated FP16 and emulated INT8 inference; training and numerical gradient checks.
 - **Vulkan backends:** fused single-pass Encoding + MLP inference (with packed `half2` FP16 `HashGrid3D`/`Grid2D` tables synced after Adam/EMA), FP16 compute, INT8 DP4a inference, cross-vendor `VK_KHR_cooperative_matrix` inference/training and NVIDIA `VK_NV_cooperative_vector` (`InferencingOptimal`) inference. Selection depends on hardware and network shape; inspect the active backend after creation.
-- **Training:** five losses, Adam or momentum SGD, trainable grids, EMA inference weights and quantization-aware training.
-- **Integration:** non-owning Vulkan context, separate `maxInferBatchSize` / `maxTrainBatchSize` VRAM sizing, direct/indirect recording, read-only zero-copy `BufferSlice` accessors for inline Slang modules (`import cynnl;` / `import cynnl_coopvec;`), native `add_subdirectory()` (`CYNNL_PUBLIC_SLANG_DIR`) and versioned `.cynnl` persistence with CRC32.
+- **Training:** five losses plus host-computed output gradients (split forward/backward API), Adam or momentum SGD, trainable grids, EMA inference weights, quantization-aware training (CPU), dynamic loss scaling with GPU-side skipping of empty or non-finite steps.
+- **Integration:** non-owning Vulkan context with `queryDeviceRequirements` and host-enabled feature intersection, `queryRequirements` / `validateInfer` before recording, `Status`-returning `record*` calls with entry barriers, push descriptors or a per-frame `DescriptorArena`, public `ComputeKernel`, non-blocking weight/loss readback, separate `maxInferBatchSize` / `maxTrainBatchSize` VRAM sizing, direct/indirect recording, read-only zero-copy `BufferSlice` accessors for inline Slang modules (`import cynnl;` / `import cynnl_coopvec;`), `find_package(CyNNL)` or native `add_subdirectory()` (`CYNNL_PUBLIC_SLANG_DIR`) and versioned `.cynnl` persistence with CRC32.
 
 ---
 
@@ -64,7 +64,9 @@ ctest --test-dir build/vk-release --output-on-failure
 
 Pass `-DCYNNL_SLANGC_PATH=/path/to/slangc` during configuration to select your compiler. `CYNNL_VK_DEVICE=AMD` or `NVIDIA` filters devices in tests and benchmarks; it does not select the library's host-owned device.
 
-To embed the source via `add_subdirectory`, link `cynnl::core` or `cynnl::vk` (tests and benchmarks automatically default `OFF` when CyNNL is not the top-level project, and `CYNNL_PUBLIC_SLANG_DIR` is exposed as both a cache variable and target property):
+After `cmake --install`, consume the package with `find_package(CyNNL 0.3 CONFIG REQUIRED)` and link `cynnl::core` or `cynnl::vk`; `cynnl_add_slang_shader` is available to compile your own Slang kernels against the public modules.
+
+To embed the source via `add_subdirectory` instead, link `cynnl::core` or `cynnl::vk` (tests and benchmarks automatically default `OFF` when CyNNL is not the top-level project, and `CYNNL_PUBLIC_SLANG_DIR` is exposed as both a cache variable and target property):
 
 ```cmake
 add_subdirectory(external/CyNNL)
