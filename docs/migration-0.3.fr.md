@@ -33,7 +33,7 @@ Utilisez `validateInfer` / `validateTrainStep` pour vérifier les arguments une 
 
 ### Synchronisation
 
-Chaque `record*` commence par une barrière d’entrée compute/transfer : des appels CyNNL successifs dans un même command buffer n’ont pas besoin de barrière hôte entre eux. La barrière entre **vos** écritures et l’appel CyNNL qui les lit (et inversement) reste à votre charge quand elles utilisent d’autres stages ; voir les commentaires de `<cynnl/vk/network.hpp>`.
+Chaque `record*` commence par une barrière d’entrée compute/transfer : des appels CyNNL successifs dans un même command buffer n’ont pas besoin de barrière hôte entre eux. La barrière entre **vos** écritures et l’appel CyNNL qui les lit (et inversement) reste à votre charge quand elles utilisent d’autres stages ; voir les commentaires de `<cynnl/vk/network.hpp>`. `net.setSyncScope(scope)` permet de restreindre la barrière d’entrée (par exemple à `COMPUTE_SHADER` / `SHADER_WRITE` quand vos entrées viennent de passes compute, pour ne pas bloquer le travail graphique) et d’ajouter une barrière de sortie vers votre passe suivante.
 
 Sans `VK_KHR_push_descriptor`, renseignez `VkNetworkCreateInfo::maxFramesInFlight` et appelez `net.beginFrame(frameIndex)` une fois par frame, après la fin de la frame qui utilisait ce slot. Sinon, le comportement 0.2 (anneau implicite borné) est conservé.
 

@@ -16,7 +16,7 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 
 ### Vulkan correctness
 
-- Every `record*` call returns `Status`, validates its arguments and starts with an entry barrier, so calls in the same command buffer need no extra host barrier.
+- Every `record*` call returns `Status`, validates its arguments and starts with an entry barrier, so calls in the same command buffer need no extra host barrier. `setSyncScope` narrows the entry barrier's source scope and can add an exit barrier towards the next host pass.
 - The optimizer step state lives on the GPU (64 words per network): a step with zero samples or non-finite gradients is skipped entirely (weights, moments and step counters untouched), the loss scale backs off, and `readTrainState` / `trainStateBuffer` / `readStepCount` expose it.
 - Indirect counts may sit at any 4-byte offset; large dispatches are folded over the device's `maxComputeWorkGroupCount[0]`; unfused inference is chunked internally.
 - `DescriptorArena` with explicit `beginFrame(slot)` replaces the implicit descriptor ring when `VK_KHR_push_descriptor` is not enabled (`VkNetworkCreateInfo::maxFramesInFlight`).

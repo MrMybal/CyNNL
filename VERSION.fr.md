@@ -16,7 +16,7 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 
 ### Correction Vulkan
 
-- Chaque appel `record*` renvoie un `Status`, valide ses arguments et commence par une barrière d’entrée : des appels successifs dans le même command buffer n’ont pas besoin de barrière supplémentaire côté hôte.
+- Chaque appel `record*` renvoie un `Status`, valide ses arguments et commence par une barrière d’entrée : des appels successifs dans le même command buffer n’ont pas besoin de barrière supplémentaire côté hôte. `setSyncScope` restreint la portée source de cette barrière et peut ajouter une barrière de sortie vers la passe suivante de l’hôte.
 - L’état du pas d’optimiseur vit sur le GPU (64 mots par réseau) : un pas sans échantillon ou avec des gradients non finis est entièrement sauté (poids, moments et compteurs inchangés), le loss scale recule, et `readTrainState` / `trainStateBuffer` / `readStepCount` l’exposent.
 - Les compteurs indirects peuvent se trouver à n’importe quel offset multiple de 4 ; les grands dispatchs sont repliés sous `maxComputeWorkGroupCount[0]` ; l’inférence non fusionnée est découpée en interne.
 - `DescriptorArena`, avec `beginFrame(slot)` explicite, remplace l’anneau implicite de descripteurs quand `VK_KHR_push_descriptor` n’est pas activé (`VkNetworkCreateInfo::maxFramesInFlight`).

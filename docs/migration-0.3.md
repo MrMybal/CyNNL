@@ -33,7 +33,7 @@ Use `validateInfer` / `validateTrainStep` to check arguments once, outside the f
 
 ### Synchronization
 
-Each `record*` starts with a compute/transfer entry barrier, so successive CyNNL calls in one command buffer need no host barrier between them. You still own the barrier between **your** writes and the CyNNL call that reads them (and vice versa) when they use other stages; see the comments in `<cynnl/vk/network.hpp>`.
+Each `record*` starts with a compute/transfer entry barrier, so successive CyNNL calls in one command buffer need no host barrier between them. You still own the barrier between **your** writes and the CyNNL call that reads them (and vice versa) when they use other stages; see the comments in `<cynnl/vk/network.hpp>`. `net.setSyncScope(scope)` lets you narrow the entry barrier (for example to `COMPUTE_SHADER` / `SHADER_WRITE` when your inputs come from compute passes, so graphics work is not stalled) and add an exit barrier towards your next pass.
 
 Without `VK_KHR_push_descriptor`, set `VkNetworkCreateInfo::maxFramesInFlight` and call `net.beginFrame(frameIndex)` once per frame, after the frame that last used that slot has completed. Without it, the 0.2 behaviour (a bounded implicit ring) is kept.
 
