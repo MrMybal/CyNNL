@@ -974,3 +974,81 @@ TEST_CASE("Vulkan v0.3: GPU quantization-aware training matches the CPU QAT refe
         CHECK(maxAbsDiff(snap.value().mlpMasterParams(), cpuNet.mlpMasterParams()) < 2e-2f);
     }
 }
+
+TEST_CASE("Vulkan v0.3: device without float atomics, CoopMat, CoopVec and DP4a falls back to FP16 + CAS") {
+    HeadlessHostOptions opt{};
+    opt.features.floatAtomics = false;
+    opt.features.coopMat = false;
+    opt.features.coopVec = false;
+    opt.features.dp4a = false;
+    auto hostRes = HeadlessHost::create(opt);
+    REQUIRE_MESSAGE(hostRes.ok(), hostRes.status().message);
+    auto& host = *hostRes.value();
+    const HardwareCapabilities& caps = host.ctx().capabilities();
+    CHECK_FALSE(caps.supportsFloat32AtomicAdd);
+    CHECK_FALSE(caps.supportsCoopMat);
+    CHECK_FALSE(caps.supportsCoopVec);
+    CHECK_FALSE(caps.supportsDp4a);
+
+    constexpr uint32_t N = 512;
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 77);
+    auto makeBuf = [&](const std::vector<float>& d) {
+        auto r = GpuBuffer::create(host.ctx(), d.size() * sizeof(float),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        REQUIRE(r.ok());
+        auto b = std::move(r.value());
+        REQUIRE(b.uploadHost(d.data(), d.size() * sizeof(float)).ok());
+        return b;
+    };
+    auto inBuf = makeBuf(inputs);
+    auto tgtBuf = makeBuf(targets);
+    auto outBuf = makeBuf(std::vector<float>(static_cast<size_t>(N) * 3, 0.0f));
+
+    for (bool deterministic : {false, true}) {
+        for (ExecutionBackend inferReq : {ExecutionBackend::GpuCoopVec, ExecutionBackend::GpuDp4a}) {
+            CAPTURE(deterministic);
+            CAPTURE(static_cast<int>(inferReq));
+            const NetworkConfig cfg = makeGridConfig(32, 3);
+            auto cpuRes = CpuNetwork::create(cfg);
+            REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+            auto& cpuNet = cpuRes.value();
+
+            VkNetworkCreateInfo vci{cfg, N, inferReq, ExecutionBackend::GpuCoopMat};
+            vci.deterministicReductions = deterministic;
+            auto vkRes = VkNetwork::create(host.ctx(), vci);
+            REQUIRE_MESSAGE(vkRes.ok(), vkRes.status().message);
+            auto& vkNet = vkRes.value();
+            CHECK(vkNet.activeInferBackend() == ExecutionBackend::GpuFp16);
+            CHECK(vkNet.activeTrainBackend() == ExecutionBackend::GpuFp16);
+            REQUIRE(vkNet.uploadFromCpu(host.queue(), host.commandPool(), cpuNet).ok());
+
+            // Grid and MLP gradients go through the CAS float-add loops here.
+            float maxLossDiff = 0.0f;
+            for (int k = 0; k < 6; ++k) {
+                REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+                    CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+                }).ok());
+                const float cpuLoss = cpuNet.trainStep(inputs, targets, N);
+                auto gl = vkNet.readLastLoss(host.queue(), host.commandPool());
+                REQUIRE(gl.ok());
+                maxLossDiff = std::max(maxLossDiff, std::fabs(gl.value() - cpuLoss) / std::max(cpuLoss, 1e-3f));
+            }
+            INFO("relative loss diff GPU (CAS) / CPU = " << maxLossDiff);
+            CHECK(maxLossDiff < 1e-3f);
+
+            REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+                CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), N).ok());
+                host.ctx().barrierToHost(cmd);
+            }).ok());
+            auto snap = CpuNetwork::create(cfg);
+            REQUIRE(snap.ok());
+            REQUIRE(vkNet.downloadToCpu(host.queue(), host.commandPool(), snap.value()).ok());
+            std::vector<float> cpuOut(static_cast<size_t>(N) * 3);
+            snap.value().infer(inputs, cpuOut, N, true);
+            CHECK(maxAbsDiff(cpuOut, readFloats(outBuf, static_cast<size_t>(N) * 3)) < 2e-2f);
+        }
+    }
+    CHECK(host.validationErrorCount() == 0u);
+}
