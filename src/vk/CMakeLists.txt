@@ -384,6 +384,7 @@ add_library(cynnl_vk STATIC
     compute_kernel.cpp
     submit.cpp
     staging.cpp
+    allocator.cpp
     network_vk.cpp
     ${CYNNL_GENERATED_SHADER_HEADERS}
 )
