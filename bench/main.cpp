@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: MIT
 //
 // cynnl-bench: Vulkan Timestamp Query benchmark suite for CyNNL
-//   1. Pure MLP inference (1M, 1440p 3.68M, 4K 8.29M) across 2x32, 3x64, 4x64
+//   1. Pure MLP inference (1M, 1440p 3.68M, 4K 8.29M) across 3x16, 2x32, 3x48, 3x64, 4x64, 3x128
 //      on GpuFp16, GpuDp4a, GpuCoopMat, GpuCoopVec.
 //   2. Graphical encoding throughput (HashGrid3D 16L, Grid2D, SH L=3, OneBlob, Composite NRC).
 //   3. Online NRC training target (1 & 4 steps on 16,384 & 32,768 samples:
 //      Composite(HashGrid3D + SH + OneBlob) -> MLP 4x64 -> RelativeL2 -> CoopMat + Adam + EMA).
+//   4. End-to-end unfused vs fused inference.
+// Options: --backends=fp16,dp4a,coopmat,coopvec restricts sections 1 and 4 to those backends
+// (section 4 defaults to CoopMat / CoopVec); --sections=infer,encoding,training,fused selects the
+// sections; --fused-only (alias --v02) skips sections 1 and 2.
 
 #include "cynnl/core/network.hpp"
 #include "cynnl/vk/network.hpp"
@@ -26,6 +30,76 @@ using namespace cynnl::vk;
 using namespace cynnl::vk::test;
 
 namespace {
+
+// Command-line selection (empty = everything the device supports).
+struct BenchOptions {
+    std::vector<ExecutionBackend> backends; // --backends=fp16,dp4a,coopmat,coopvec
+    bool infer = true;                      // --sections=infer,encoding,training,fused
+    bool encoding = true;
+    bool training = true;
+    bool fused = true;
+    std::string error;
+};
+
+std::vector<std::string> splitCommaList(const std::string& s) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= s.size()) {
+        const size_t end = s.find(',', start);
+        const std::string tok = s.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
+        if (!tok.empty()) out.push_back(tok);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return out;
+}
+
+BenchOptions parseBenchOptions(int argc, char** argv) {
+    BenchOptions o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--v02" || arg == "--fused-only") {
+            o.infer = false;
+            o.encoding = false;
+        } else if (arg.rfind("--backends=", 0) == 0) {
+            for (const auto& tok : splitCommaList(arg.substr(11))) {
+                if (tok == "fp16") o.backends.push_back(ExecutionBackend::GpuFp16);
+                else if (tok == "dp4a") o.backends.push_back(ExecutionBackend::GpuDp4a);
+                else if (tok == "coopmat") o.backends.push_back(ExecutionBackend::GpuCoopMat);
+                else if (tok == "coopvec") o.backends.push_back(ExecutionBackend::GpuCoopVec);
+                else o.error = "unknown backend '" + tok + "'";
+            }
+        } else if (arg.rfind("--sections=", 0) == 0) {
+            o.infer = o.encoding = o.training = o.fused = false;
+            for (const auto& tok : splitCommaList(arg.substr(11))) {
+                if (tok == "infer") o.infer = true;
+                else if (tok == "encoding") o.encoding = true;
+                else if (tok == "training") o.training = true;
+                else if (tok == "fused") o.fused = true;
+                else o.error = "unknown section '" + tok + "'";
+            }
+        } else {
+            o.error = "unknown argument '" + arg + "'";
+        }
+    }
+    return o;
+}
+
+// Keeps the backends of `defaults` (in that order) when no --backends filter is given, otherwise
+// the requested ones the device supports.
+std::vector<ExecutionBackend> selectBackends(const BenchOptions& opt, const HardwareCapabilities& caps,
+                                             const std::vector<ExecutionBackend>& defaults) {
+    if (opt.backends.empty()) return defaults;
+    std::vector<ExecutionBackend> out;
+    for (ExecutionBackend b : opt.backends) {
+        const bool ok = (b == ExecutionBackend::GpuFp16) ||
+                        (b == ExecutionBackend::GpuDp4a && caps.supportsDp4a) ||
+                        (b == ExecutionBackend::GpuCoopMat && caps.canUseCoopMat16x16x16) ||
+                        (b == ExecutionBackend::GpuCoopVec && caps.supportsCoopVec);
+        if (ok && std::find(out.begin(), out.end(), b) == out.end()) out.push_back(b);
+    }
+    return out;
+}
 
 const char* backendName(ExecutionBackend b) {
     switch (b) {
@@ -116,16 +190,19 @@ double measureGpuMs(const VkTestHarness& h, const VkTimestampProfiler& prof,
     return samplesMs[samplesMs.size() / 2];
 }
 
-void runPureInferenceBench(const VkTestHarness& h, const VkTimestampProfiler& prof) {
+void runPureInferenceBench(const VkTestHarness& h, const VkTimestampProfiler& prof, const BenchOptions& opt) {
     std::cout << "\n=========================================================================================\n";
     std::cout << "1. PURE MLP INFERENCE BENCHMARK (DEVICE_LOCAL VRAM, Vulkan Timestamp Queries)\n";
     std::cout << "=========================================================================================\n";
 
     struct MlpSpec { const char* name; uint32_t inDim; uint32_t layers; uint32_t width; };
     const MlpSpec specs[] = {
+        {"3x16", 16, 3, 16},
         {"2x32", 32, 2, 32},
+        {"3x48", 48, 3, 48},
         {"3x64", 64, 3, 64},
-        {"4x64", 64, 4, 64}
+        {"4x64", 64, 4, 64},
+        {"3x128", 64, 3, 128}
     };
 
     struct BatchSpec { const char* label; uint32_t count; };
@@ -140,6 +217,7 @@ void runPureInferenceBench(const VkTestHarness& h, const VkTimestampProfiler& pr
     if (caps.supportsDp4a) backends.push_back(ExecutionBackend::GpuDp4a);
     if (caps.canUseCoopMat16x16x16) backends.push_back(ExecutionBackend::GpuCoopMat);
     if (caps.supportsCoopVec) backends.push_back(ExecutionBackend::GpuCoopVec);
+    backends = selectBackends(opt, caps, backends);
 
     // Pre-allocate max DEVICE_LOCAL input (8.29M x 64) and output (8.29M x 3) once
     constexpr uint32_t kMaxSamples = 8294400u;
@@ -370,7 +448,7 @@ void runNrcOnlineTrainingBench(const VkTestHarness& h, const VkTimestampProfiler
     }
 }
 
-void runFusedVsUnfusedBench(const VkTestHarness& h, const VkTimestampProfiler& prof) {
+void runFusedVsUnfusedBench(const VkTestHarness& h, const VkTimestampProfiler& prof, const BenchOptions& opt) {
     std::cout << "\n=========================================================================================================\n";
     std::cout << "4. CYNNL v0.2 END-TO-END INFERENCE: UNFUSED (2-pass FP32) vs FUSED (1-pass FP16 HashGrid/Grid2D + MLP)\n";
     std::cout << "=========================================================================================================\n";
@@ -463,6 +541,7 @@ void runFusedVsUnfusedBench(const VkTestHarness& h, const VkTimestampProfiler& p
     if (caps.canUseCoopMat16x16x16) backends.push_back(ExecutionBackend::GpuCoopMat);
     if (caps.supportsCoopVec) backends.push_back(ExecutionBackend::GpuCoopVec);
     if (backends.empty()) backends.push_back(ExecutionBackend::GpuFp16);
+    backends = selectBackends(opt, caps, backends);
 
     auto inBuf = makeDeviceBufferFilled(h, static_cast<size_t>(k1440p) * 7u, 0.05f, 0.95f, 505);
     auto outBuf = makeDeviceBufferEmpty(h, static_cast<VkDeviceSize>(k1440p) * 4u * sizeof(float));
@@ -538,12 +617,12 @@ void runFusedVsUnfusedBench(const VkTestHarness& h, const VkTimestampProfiler& p
 } // namespace
 
 int main(int argc, char** argv) {
-    bool fusedOnly = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--v02" || arg == "--fused-only") {
-            fusedOnly = true;
-        }
+    const BenchOptions opt = parseBenchOptions(argc, argv);
+    if (!opt.error.empty()) {
+        std::cerr << "cynnl-bench: " << opt.error << "\n"
+                  << "usage: cynnl-bench [--fused-only] [--backends=fp16,dp4a,coopmat,coopvec]\n"
+                  << "                   [--sections=infer,encoding,training,fused]\n";
+        return 2;
     }
 
     auto& h = VkTestHarness::shared();
@@ -559,11 +638,9 @@ int main(int argc, char** argv) {
     }
     const auto& prof = profRes.value();
 
-    if (!fusedOnly) {
-        runPureInferenceBench(h, prof);
-        runEncodingBench(h, prof);
-    }
-    runNrcOnlineTrainingBench(h, prof);
-    runFusedVsUnfusedBench(h, prof);
+    if (opt.infer) runPureInferenceBench(h, prof, opt);
+    if (opt.encoding) runEncodingBench(h, prof);
+    if (opt.training) runNrcOnlineTrainingBench(h, prof);
+    if (opt.fused) runFusedVsUnfusedBench(h, prof, opt);
     return 0;
 }
