@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -474,6 +475,8 @@ float CpuNetwork::trainStep(std::span<const float> inputs,
         return std::numeric_limits<float>::quiet_NaN();
     }
     assert(networkId < networkCount());
+    assert(inputs.size() / inputDim() >= sampleCount && "trainStep: inputs span too small");
+    assert(targets.size() / outputDim() >= sampleCount && "trainStep: targets span too small");
 
     trainForwardInternal(inputs, sampleCount, networkId);
 
@@ -487,6 +490,195 @@ float CpuNetwork::trainStep(std::span<const float> inputs,
 
     (void)trainBackwardAndUpdate(inputs, sampleCount, networkId, lp.lossScale);
     return lossValue;
+}
+
+// ---------------------------------------------------------------------------
+// Checked API
+// ---------------------------------------------------------------------------
+namespace {
+
+[[nodiscard]] bool spanHolds(size_t spanSize, uint32_t count, uint32_t dim) noexcept {
+    return static_cast<uint64_t>(spanSize) >= static_cast<uint64_t>(count) * dim;
+}
+
+[[nodiscard]] Status outOfMemory(const char* where) {
+    return Status::error(StatusCode::OutOfRange, std::string("Out of memory in ") + where);
+}
+
+} // namespace
+
+Status CpuNetwork::tryInfer(std::span<const float> inputs,
+                            std::span<float> outputs,
+                            uint32_t sampleCount,
+                            bool useEmaWeights,
+                            CpuPrecisionMode mode,
+                            uint32_t networkId) const {
+    if (sampleCount == 0u) {
+        return Status::success();
+    }
+    try {
+        auto wsRes = CpuInferWorkspace::create(*this, std::min(sampleCount, kLegacyInferChunk));
+        if (!wsRes.ok()) {
+            return wsRes.status();
+        }
+        return infer(inputs, outputs, sampleCount, wsRes.value(), useEmaWeights, networkId, mode);
+    } catch (const std::bad_alloc&) {
+        return outOfMemory("tryInfer");
+    }
+}
+
+Status CpuNetwork::tryInferMultiNetwork(std::span<const float> inputs,
+                                        std::span<const uint32_t> networkIds,
+                                        std::span<float> outputs,
+                                        uint32_t sampleCount,
+                                        bool useEmaWeights,
+                                        CpuPrecisionMode mode) const {
+    if (sampleCount == 0u) {
+        return Status::success();
+    }
+    try {
+        auto wsRes = CpuInferWorkspace::create(*this, std::min(sampleCount, kLegacyInferChunk));
+        if (!wsRes.ok()) {
+            return wsRes.status();
+        }
+        return inferMultiNetwork(inputs, networkIds, outputs, sampleCount, wsRes.value(), useEmaWeights, mode);
+    } catch (const std::bad_alloc&) {
+        return outOfMemory("tryInferMultiNetwork");
+    }
+}
+
+Status CpuNetwork::checkTrainArgs(std::span<const float> inputs, uint32_t n, uint32_t networkId) const {
+    if (networkId >= networkCount()) {
+        return Status::error(StatusCode::OutOfRange, "networkId out of range");
+    }
+    if (!spanHolds(inputs.size(), n, inputDim())) {
+        return Status::error(StatusCode::InvalidArgument, "inputs span is smaller than sampleCount * inputDim");
+    }
+    return Status::success();
+}
+
+Result<float> CpuNetwork::finishCheckedStep(std::span<const float> inputs, uint32_t n, uint32_t networkId,
+                                            float lossScale, float loss) {
+    if (!trainBackwardAndUpdate(inputs, n, networkId, lossScale)) {
+        std::string msg = "Non-finite gradients: update skipped";
+        if (cfg_.optimizer.dynamicLossScale) {
+            msg += ", loss scale reduced to " + std::to_string(mlpOptim_[networkId].currentLossScale);
+        }
+        return Status::error(StatusCode::OutOfRange, std::move(msg));
+    }
+    return loss;
+}
+
+Result<float> CpuNetwork::tryTrainStep(std::span<const float> inputs,
+                                       std::span<const float> targets,
+                                       uint32_t sampleCount,
+                                       uint32_t networkId) {
+    if (cfg_.loss == LossType::External) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "LossType::External: use trainStepFromOutputGrad");
+    }
+    if (auto st = checkTrainArgs(inputs, sampleCount, networkId); !st.ok()) {
+        return st;
+    }
+    if (!spanHolds(targets.size(), sampleCount, outputDim())) {
+        return Status::error(StatusCode::InvalidArgument, "targets span is smaller than sampleCount * outputDim");
+    }
+    if (sampleCount == 0u) {
+        return 0.0f;
+    }
+    try {
+        trainForwardInternal(inputs, sampleCount, networkId);
+        LossParams lp;
+        lp.type = cfg_.loss;
+        lp.epsilon = cfg_.lossEpsilon;
+        lp.huberDelta = cfg_.huberDelta;
+        lp.lossScale = mlpOptim_[networkId].currentLossScale;
+        const float loss = computeLossAndGrad(scratchPred_, targets, scratchDPred_, sampleCount, outputDim(), lp);
+        if (!std::isfinite(loss)) {
+            return Status::error(StatusCode::InvalidArgument, "Non-finite loss: update skipped");
+        }
+        return finishCheckedStep(inputs, sampleCount, networkId, lp.lossScale, loss);
+    } catch (const std::bad_alloc&) {
+        return outOfMemory("tryTrainStep");
+    }
+}
+
+Result<float> CpuNetwork::trainStepFromOutputGrad(std::span<const float> inputs,
+                                                  std::span<const float> dLdOut,
+                                                  uint32_t sampleCount,
+                                                  uint32_t networkId,
+                                                  float gradScale,
+                                                  float lossValueForLogging) {
+    if (auto st = checkTrainArgs(inputs, sampleCount, networkId); !st.ok()) {
+        return st;
+    }
+    const uint32_t outD = outputDim();
+    if (!spanHolds(dLdOut.size(), sampleCount, outD)) {
+        return Status::error(StatusCode::InvalidArgument, "dLdOut span is smaller than sampleCount * outputDim");
+    }
+    if (!std::isfinite(gradScale)) {
+        return Status::error(StatusCode::InvalidArgument, "gradScale must be finite");
+    }
+    const size_t total = static_cast<size_t>(sampleCount) * outD;
+    if (!allFinite(dLdOut.first(total))) {
+        return Status::error(StatusCode::InvalidArgument, "Non-finite dLdOut: update skipped");
+    }
+    if (sampleCount == 0u) {
+        return lossValueForLogging;
+    }
+    try {
+        trainForwardInternal(inputs, sampleCount, networkId);
+        const float lossScale = mlpOptim_[networkId].currentLossScale;
+        const float scale = gradScale * lossScale;
+        for (size_t i = 0; i < total; ++i) {
+            scratchDPred_[i] = dLdOut[i] * scale;
+        }
+        return finishCheckedStep(inputs, sampleCount, networkId, lossScale, lossValueForLogging);
+    } catch (const std::bad_alloc&) {
+        return outOfMemory("trainStepFromOutputGrad");
+    }
+}
+
+Result<float> CpuNetwork::trainStepGather(std::span<const float> poolInputs,
+                                          std::span<const float> poolTargets,
+                                          uint32_t poolCount,
+                                          uint32_t batchSize,
+                                          uint64_t seed,
+                                          bool sequentialIfFits,
+                                          uint32_t networkId) {
+    if (cfg_.loss == LossType::External) {
+        return Status::error(StatusCode::InvalidArgument, "LossType::External: use trainStepFromOutputGrad");
+    }
+    if (auto st = checkTrainArgs(poolInputs, poolCount, networkId); !st.ok()) {
+        return st;
+    }
+    const uint32_t inD = inputDim();
+    const uint32_t outD = outputDim();
+    if (!spanHolds(poolTargets.size(), poolCount, outD)) {
+        return Status::error(StatusCode::InvalidArgument, "poolTargets span is smaller than poolCount * outputDim");
+    }
+    if (poolCount == 0u || batchSize == 0u) {
+        return 0.0f;
+    }
+    if (sequentialIfFits && poolCount <= batchSize) {
+        return tryTrainStep(poolInputs, poolTargets, poolCount, networkId);
+    }
+    try {
+        scratchGatherIn_.resize(static_cast<size_t>(batchSize) * inD);
+        scratchGatherTgt_.resize(static_cast<size_t>(batchSize) * outD);
+        parallelFor(batchSize, [&](uint32_t begin, uint32_t end, uint32_t) {
+            for (uint32_t i = begin; i < end; ++i) {
+                const size_t src = gatherIndex(seed, i, poolCount);
+                std::memcpy(scratchGatherIn_.data() + static_cast<size_t>(i) * inD,
+                            poolInputs.data() + src * inD, inD * sizeof(float));
+                std::memcpy(scratchGatherTgt_.data() + static_cast<size_t>(i) * outD,
+                            poolTargets.data() + src * outD, outD * sizeof(float));
+            }
+        });
+    } catch (const std::bad_alloc&) {
+        return outOfMemory("trainStepGather");
+    }
+    return tryTrainStep(scratchGatherIn_, scratchGatherTgt_, batchSize, networkId);
 }
 
 Status CpuNetwork::save(const std::filesystem::path& path, SaveFlags flags) const {

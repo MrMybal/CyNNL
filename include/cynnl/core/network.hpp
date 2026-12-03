@@ -5,6 +5,7 @@
 
 #include "cynnl/core/config.hpp"
 #include "cynnl/core/encoding.hpp"
+#include "cynnl/core/gather.hpp"
 #include "cynnl/core/loss.hpp"
 #include "cynnl/core/mlp.hpp"
 #include "cynnl/core/optimizer.hpp"
@@ -161,10 +162,64 @@ public:
     // mlpOptimStates()[id], mirrored into encOptimStates()[id]). If any gradient is non-finite
     // nothing is updated (parameters, moments, EMA, step counts) and, with dynamicLossScale,
     // the shared loss scale backs off. Returns the loss (computed before the update).
+    // Legacy entry point: arguments are only checked by asserts (Debug).
     float trainStep(std::span<const float> inputs,
                     std::span<const float> targets,
                     uint32_t sampleCount,
                     uint32_t networkId = 0);
+
+    // ---- Checked API (S5): never crashes on bad arguments, never applies a non-finite update.
+    // Errors: InvalidArgument (span too small, invalid mode / config, LossType::External for
+    // tryTrainStep, non-finite loss / dLdOut / gradScale), OutOfRange (networkId, out of memory,
+    // non-finite gradients). On any error, parameters, optimizer moments, step counts and EMA are
+    // unchanged; the only exception is a non-finite *gradient* with dynamicLossScale enabled,
+    // which halves the shared loss scale (that is what the scale is for) and returns OutOfRange.
+    // sampleCount == 0 is a successful no-op (loss 0).
+
+    // Same as infer() / inferMultiNetwork() with validation (scratch allocated per call, reentrant).
+    [[nodiscard]] Status tryInfer(std::span<const float> inputs,
+                                  std::span<float> outputs,
+                                  uint32_t sampleCount,
+                                  bool useEmaWeights = true,
+                                  CpuPrecisionMode mode = CpuPrecisionMode::Fp32,
+                                  uint32_t networkId = 0) const;
+    [[nodiscard]] Status tryInferMultiNetwork(std::span<const float> inputs,
+                                              std::span<const uint32_t> networkIds,
+                                              std::span<float> outputs,
+                                              uint32_t sampleCount,
+                                              bool useEmaWeights = true,
+                                              CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
+
+    // Same as trainStep() with validation; returns the loss of the batch (before the update).
+    [[nodiscard]] Result<float> tryTrainStep(std::span<const float> inputs,
+                                             std::span<const float> targets,
+                                             uint32_t sampleCount,
+                                             uint32_t networkId = 0);
+
+    // Training from an externally computed output gradient (I1), e.g. a loss evaluated after a
+    // renderer: the gradient applied to the network outputs is exactly dLdOut[i] * gradScale
+    // (no hidden 1/N or 1/(N*D)); loss scaling is internal. Any LossType is accepted (cfg.loss
+    // is ignored, LossType::External is meant for this). Returns lossValueForLogging.
+    // With dLdOut = 2 * (y - t) and gradScale = gradScaleMeanPerOutput(N, outputDim()) this is
+    // bit-identical to trainStep() with LossType::L2.
+    [[nodiscard]] Result<float> trainStepFromOutputGrad(std::span<const float> inputs,
+                                                        std::span<const float> dLdOut,
+                                                        uint32_t sampleCount,
+                                                        uint32_t networkId,
+                                                        float gradScale,
+                                                        float lossValueForLogging = 0.0f);
+
+    // Reservoir training (I13): trains on batchSize samples of a pool of poolCount samples,
+    // sample i of the batch being poolInputs/poolTargets[gatherIndex(seed, i, poolCount)]
+    // (see gather.hpp). If sequentialIfFits && poolCount <= batchSize, the whole pool is used
+    // once in order (batch = poolCount). Otherwise like tryTrainStep (same checks and errors).
+    [[nodiscard]] Result<float> trainStepGather(std::span<const float> poolInputs,
+                                                std::span<const float> poolTargets,
+                                                uint32_t poolCount,
+                                                uint32_t batchSize,
+                                                uint64_t seed,
+                                                bool sequentialIfFits,
+                                                uint32_t networkId = 0);
 
     // Synchronize derived FP16 & INT8 inference buffers of ALL networks from FP32 master & EMA
     // weights. Call it after modifying mlpMasterParams() / mlpEmaParams() directly.
@@ -228,6 +283,10 @@ private:
     void trainForwardInternal(std::span<const float> inputs, uint32_t n, uint32_t networkId);
     bool trainBackwardAndUpdate(std::span<const float> inputs, uint32_t n, uint32_t networkId,
                                 float lossScale);
+    [[nodiscard]] Status checkTrainArgs(std::span<const float> inputs, uint32_t n, uint32_t networkId) const;
+    // Backward + update after scratchDPred_ is filled; turns a skipped update into an error.
+    [[nodiscard]] Result<float> finishCheckedStep(std::span<const float> inputs, uint32_t n,
+                                                  uint32_t networkId, float lossScale, float loss);
 
     NetworkConfig cfg_{};
     std::unique_ptr<IEncoding> encoding_;
@@ -258,6 +317,8 @@ private:
     std::vector<float> scratchDEnc_;
     std::vector<float> scratchEncWork_; // IEncoding::*WithScratch buffer
     MlpForwardCache scratchCache_;
+    std::vector<float> scratchGatherIn_;
+    std::vector<float> scratchGatherTgt_;
 };
 
 } // namespace cynnl
