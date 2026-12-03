@@ -37,7 +37,19 @@ include(FetchDeps)
 # cynnl_add_slang_shader() & co. are global functions: also usable by an add_subdirectory()
 # consumer (slangc is only resolved on first use).
 include(SlangCompile)
+
+# Public Slang modules (import cynnl; / import cynnl_coopvec;): exported as the cache variables
+# CYNNL_PUBLIC_SLANG_DIR / CYNNL_PUBLIC_SLANG_DEPS, as global properties of the same names, as
+# properties of cynnl_core / cynnl_vk, and (as a subproject) to the parent scope.
+file(GLOB CYNNL_PUBLIC_SLANG_DEPS CONFIGURE_DEPENDS "${CYNNL_PUBLIC_SLANG_DIR}/*.slang")
+list(SORT CYNNL_PUBLIC_SLANG_DEPS)
+set(CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}" CACHE INTERNAL "CyNNL public Slang modules")
 set_property(GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}")
+set_property(GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}")
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set(CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}" PARENT_SCOPE)
+    set(CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}" PARENT_SCOPE)
+endif()
 
 # ---------------------------------------------------------------------------
 # Sanitizers (GCC/Clang only)
@@ -107,7 +119,10 @@ target_compile_features(cynnl_core PUBLIC cxx_std_20)
 
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)
-set_target_properties(cynnl_core PROPERTIES CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public")
+set_target_properties(cynnl_core PROPERTIES
+    CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
+    CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}"
+)
 cynnl_configure_target(cynnl_core)
 
 # ---------------------------------------------------------------------------

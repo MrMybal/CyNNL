@@ -3,21 +3,36 @@ cynnl_resolve_slangc()
 
 # Internal kernels may import helpers from shaders/kernels (CyNNL's public dir is always added).
 set(CYNNL_SLANG_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/shaders/kernels")
+# CYNNL_WARNINGS_AS_ERRORS also makes slangc warnings (e.g. E41012) fatal for CyNNL's shaders.
+set(CYNNL_SLANG_WARNINGS_AS_ERRORS ${CYNNL_WARNINGS_AS_ERRORS})
 
 set(CYNNL_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${CYNNL_SHADER_GEN_DIR}")
 
-set(CYNNL_PUBLIC_SLANG_DEPS
-    "${PROJECT_SOURCE_DIR}/shaders/public/cynnl.slang"
-    "${PROJECT_SOURCE_DIR}/shaders/public/cynnl_common.slang"
-    "${PROJECT_SOURCE_DIR}/shaders/public/cynnl_encodings.slang"
-    "${PROJECT_SOURCE_DIR}/shaders/public/cynnl_mlp_inline.slang"
-)
+# CYNNL_PUBLIC_SLANG_DEPS (every module of shaders/public, cynnl_coopvec included) comes from the
+# top-level CMakeLists.txt; it is also a property of cynnl_core / cynnl_vk.
+set(CYNNL_COOPVEC_SLANG_DEPS ${CYNNL_PUBLIC_SLANG_DEPS})
 
-set(CYNNL_COOPVEC_SLANG_DEPS
-    ${CYNNL_PUBLIC_SLANG_DEPS}
-    "${PROJECT_SOURCE_DIR}/shaders/public/cynnl_coopvec.slang"
-)
+# ---------------------------------------------------------------------------
+# SPIR-V profile & capabilities (slangc 2026.23)
+# ---------------------------------------------------------------------------
+# Every kernel targets Vulkan 1.3 (SPIR-V <= 1.6). Pass the capabilities below so slangc never has
+# to upgrade the profile implicitly (warning E41012, fatal with CYNNL_WARNINGS_AS_ERRORS):
+#
+#   public module / function                      profile     -capability
+#   cynnl (common, encodings, FP16 MLP inline)    spirv_1_5   (none)
+#   cynnl :: cynnlMlpEvalDp4a (dot4add_i8packed)  spirv_1_6   sm_6_4
+#   cynnl_coopvec                                 spirv_1_6   spvCooperativeVectorNV
+#   (internal) CoopMat kernels                    spirv_1_6   spvCooperativeMatrixKHR
+#   (internal) WaveActiveSum in CoopMat bwd dX    spirv_1_6   spvGroupNonUniformArithmetic
+#   (internal) CYNNL_USE_HW_FLOAT_ATOMIC=1        spirv_1_6   spvAtomicFloat32AddEXT
+#
+# sm_6_4 is the capability Slang's core module attaches to dot4add_i8packed; on SPIR-V it only
+# emits OpSDot with DotProduct + DotProductInput4x8BitPacked (SPV_KHR_integer_dot_product, core in
+# Vulkan 1.3 / SPIR-V 1.6). Declaring it leaves the SPIR-V unchanged and silences E41012.
+# The device side matching each capability: shaderIntegerDotProduct (DP4a),
+# VK_NV_cooperative_vector, VK_KHR_cooperative_matrix, subgroup arithmetic
+# (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT), shaderBufferFloat32AtomicAdd.
 
 # ---------------------------------------------------------------------------
 # Phase 2, Phase 3 & v0.2 Slang Compute Kernels -> Embedded SPIR-V headers
@@ -79,6 +94,7 @@ cynnl_add_slang_shader(
     ENTRY mainInferDp4a
     STAGE compute
     PROFILE spirv_1_6
+    CAPABILITIES sm_6_4
     OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
@@ -188,7 +204,7 @@ cynnl_add_slang_shader(
     ENTRY mainTrainBackwardDxCoopMat
     STAGE compute
     PROFILE spirv_1_6
-    CAPABILITIES spvCooperativeMatrixKHR
+    CAPABILITIES spvCooperativeMatrixKHR spvGroupNonUniformArithmetic
     DEFINES CYNNL_COOP_MAX_W=128
     OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
@@ -200,7 +216,7 @@ cynnl_add_slang_shader(
     ENTRY mainTrainBackwardDxCoopMat
     STAGE compute
     PROFILE spirv_1_6
-    CAPABILITIES spvCooperativeMatrixKHR
+    CAPABILITIES spvCooperativeMatrixKHR spvGroupNonUniformArithmetic
     DEFINES CYNNL_COOP_MAX_W=64
     OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
@@ -257,6 +273,7 @@ cynnl_add_slang_shader(
     ENTRY mainInferFusedDp4a
     STAGE compute
     PROFILE spirv_1_6
+    CAPABILITIES sm_6_4
     OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
@@ -363,7 +380,8 @@ target_link_libraries(cynnl_vk
 target_compile_features(cynnl_vk PUBLIC cxx_std_20)
 
 set_target_properties(cynnl_vk PROPERTIES
-    CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public"
+    CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
+    CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}"
     CYNNL_SLANGC "${CYNNL_SLANGC}"
     CYNNL_SLANG_VERSION "${CYNNL_SLANG_VERSION}"
 )
