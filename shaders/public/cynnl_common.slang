@@ -17,6 +17,18 @@ public static const uint CYNNL_ACT_SOFTPLUS   = 6u;
 public static const uint CYNNL_ACT_SAFE_EXP   = 7u;
 
 // Loss IDs (match cynnl::LossType enum)
+// Non-finite encoding inputs (NaN, +-Inf) become 0 before any arithmetic (cynnl::sanitizeInput).
+public float cynnlSanitizeInput(float x) {
+    return isfinite(x) ? x : 0.0;
+}
+
+// Frequency encoding, exact argument reduction (cynnl::frequencyReduceTurns): for octave k,
+// t = x * 2^(k-1), r = |t| < 2^24 ? t - floor(t) : 0, phase = CYNNL_FREQ_TWO_PI * r.
+public static const float CYNNL_FREQ_TWO_PI = 6.28318530717958647692;
+public float cynnlFrequencyReduceTurns(float t) {
+    return (abs(t) < 16777216.0) ? (t - floor(t)) : 0.0;
+}
+
 public static const uint CYNNL_LOSS_L2          = 0u;
 public static const uint CYNNL_LOSS_RELATIVE_L2 = 1u;
 public static const uint CYNNL_LOSS_L1          = 2u;
@@ -149,12 +161,18 @@ public void cynnlAtomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float de
 // INT8 symmetric quantization helpers for DP4a.
 // Rounding is half-away-from-zero, bit-identical to std::round on the CPU reference (SPIR-V
 // Round leaves the .5 direction implementation-defined, so it is not used).
+// Exact std::round: v - trunc(v) is exact, unlike floor(abs(v) + 0.5) which rounds 0.49999997 up.
 public float cynnlRoundHalfAwayFromZero(float v) {
-    return sign(v) * floor(abs(v) + 0.5);
+    float t = trunc(v);
+    if (abs(v - t) >= 0.5) t += sign(v);
+    return t;
 }
 
+// Same rule as cynnl::quantizeToInt8: NaN -> 0, round half away from zero, clamp to [-127, 127].
 public int cynnlQuantizeInt8(float val, float invScale) {
-    return clamp(int(cynnlRoundHalfAwayFromZero(val * invScale)), -127, 127);
+    float v = val * invScale;
+    if (isnan(v)) return 0;
+    return int(clamp(cynnlRoundHalfAwayFromZero(v), -127.0, 127.0));
 }
 
 public uint cynnlPackInt8x4(int q0, int q1, int q2, int q3) {

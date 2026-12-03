@@ -69,8 +69,8 @@ public void mainEncodeBackward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV
         uint outBase = sampleOutBase + sl.outOffset;
 
         if (sl.type == CYNNL_ENC_GRID_2D) {
-            float u = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float v = clamp(gInputs[inBase + 1u], 0.0, 1.0);
+            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
             uint F = sl.auxFlagOrFeatures;
             CynnlGridLevelDesc lvl = gGridLevels[sl.levelOffset + l];
             uint N = lvl.resolution;
@@ -101,9 +101,9 @@ public void mainEncodeBackward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV
                 addGrad(i11 + f, w11 * g);
             }
         } else if (sl.type == CYNNL_ENC_HASH_GRID_3D) {
-            float x = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float y = clamp(gInputs[inBase + 1u], 0.0, 1.0);
-            float z = clamp(gInputs[inBase + 2u], 0.0, 1.0);
+            float x = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float y = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float z = clamp(cynnlSanitizeInput(gInputs[inBase + 2u]), 0.0, 1.0);
             uint F = sl.auxFlagOrFeatures;
             CynnlGridLevelDesc lvl = gGridLevels[sl.levelOffset + l];
             uint N = lvl.resolution;

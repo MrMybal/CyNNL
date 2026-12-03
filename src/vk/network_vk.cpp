@@ -1940,6 +1940,10 @@ Status VkNetwork::recordTrainStep(VkCommandBuffer cmd, BufferSlice trainInBuf, B
     if (!impl_->enableTraining) {
         return Status::error(StatusCode::InvalidArgument, "recordTrainStep: network created with enableTraining = false");
     }
+    if (impl_->cfg.loss == LossType::External) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "recordTrainStep: LossType::External needs recordTrainForward/recordTrainBackward");
+    }
     impl_->ctx->barrierAllComputeTransfer(cmd);
     // A zero-sample step is still recorded: the GPU step decision turns it into a no-op (no step,
     // no weight change), exactly like the CPU reference.
@@ -1952,6 +1956,10 @@ Status VkNetwork::recordTrainStepIndirect(VkCommandBuffer cmd, BufferSlice train
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (!impl_->enableTraining) {
         return Status::error(StatusCode::InvalidArgument, "recordTrainStepIndirect: network created with enableTraining = false");
+    }
+    if (impl_->cfg.loss == LossType::External) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "recordTrainStepIndirect: LossType::External needs the split train API");
     }
     CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
     impl_->ctx->barrierAllComputeTransfer(cmd);

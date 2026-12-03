@@ -101,23 +101,23 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         switch (sl.type) {
         case CYNNL_ENC_IDENTITY:
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                writeSharedEnc(rowBase, outBase + d, gInputs[inBase + d]);
+                writeSharedEnc(rowBase, outBase + d, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             break;
 
         case CYNNL_ENC_FREQUENCY: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, gInputs[inBase + d]);
+                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
-                float freq = CYNNL_PI;
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float halfScale = 0.5; // 2^(k-1), exact
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
-                    float phase = x * freq;
+                    float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
                     writeSharedEnc(rowBase, o++, sin(phase));
                     writeSharedEnc(rowBase, o++, cos(phase));
-                    freq *= 2.0;
+                    halfScale *= 2.0;
                 }
             }
             break;
@@ -126,10 +126,10 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         case CYNNL_ENC_TRIANGLE_WAVE: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, gInputs[inBase + d]);
+                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -146,7 +146,7 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
             float invB = 1.0 / float(B);
             float invRadius = 0.5 * float(B);
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
                 for (uint b = 0u; b < B; ++b) {
                     float curCdf = cynnlQuarticCdf((float(b + 1u) * invB - x) * invRadius);
@@ -158,9 +158,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_SPHERICAL_HARMONICS: {
-            float x = gInputs[inBase + 0u];
-            float y = gInputs[inBase + 1u];
-            float z = gInputs[inBase + 2u];
+            float x = cynnlSanitizeInput(gInputs[inBase + 0u]);
+            float y = cynnlSanitizeInput(gInputs[inBase + 1u]);
+            float z = cynnlSanitizeInput(gInputs[inBase + 2u]);
             if (sl.auxFlagOrFeatures != 0u) {
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
@@ -193,8 +193,8 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float v = clamp(gInputs[inBase + 1u], 0.0, 1.0);
+            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -249,9 +249,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_HASH_GRID_3D: {
-            float x = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float y = clamp(gInputs[inBase + 1u], 0.0, 1.0);
-            float z = clamp(gInputs[inBase + 2u], 0.0, 1.0);
+            float x = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float y = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float z = clamp(cynnlSanitizeInput(gInputs[inBase + 2u]), 0.0, 1.0);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {

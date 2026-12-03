@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace cynnl;
@@ -446,4 +447,97 @@ TEST_CASE("Vulkan v0.3: split train API with an external L2 gradient matches rec
         CHECK(sa.value() == 4u);
         CHECK(sb.value() == 4u);
     }
+}
+
+namespace {
+float maxRelDiff(const std::vector<float>& a, const std::vector<float>& b) {
+    float m = 0.0f;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]) / std::max({1.0f, std::fabs(a[i]), std::fabs(b[i])}));
+    }
+    return m;
+}
+
+void runBackendSweep(const NetworkConfig& cfg, const std::vector<float>& inputs, uint32_t n, const char* what) {
+    auto& h = VkTestHarness::shared();
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+    auto& cpuNet = cpuRes.value();
+    const uint32_t outDim = cfg.mlp.outputDim;
+    std::vector<float> cpuFp16(static_cast<size_t>(n) * outDim);
+    std::vector<float> cpuInt8(static_cast<size_t>(n) * outDim);
+    cpuNet.infer(inputs, cpuFp16, n, false, CpuPrecisionMode::Fp16Emulated);
+    cpuNet.infer(inputs, cpuInt8, n, false, CpuPrecisionMode::Int8Dp4aEmulated);
+    for (float v : cpuFp16) REQUIRE(std::isfinite(v));
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+
+    for (ExecutionBackend backend : {ExecutionBackend::GpuFp16, ExecutionBackend::GpuDp4a,
+                                     ExecutionBackend::GpuCoopMat, ExecutionBackend::GpuCoopVec}) {
+        for (bool fused : {true, false}) {
+            VkNetworkCreateInfo vci{cfg, n, backend, ExecutionBackend::GpuFp16};
+            vci.enableTraining = false;
+            vci.enableFusedInference = fused;
+            auto vkRes = VkNetwork::create(h.ctx(), vci);
+            REQUIRE_MESSAGE(vkRes.ok(), vkRes.status().message);
+            auto& vkNet = vkRes.value();
+            REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+            auto outBuf = h.makeEmptyHostStorageBuffer(static_cast<VkDeviceSize>(n) * outDim * sizeof(float));
+            REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+                CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), n, false).ok());
+                h.ctx().barrierToHost(cmd);
+            }).ok());
+            const auto gpu = readFloats(outBuf, static_cast<size_t>(n) * outDim);
+            bool finite = true;
+            for (float v : gpu) finite = finite && std::isfinite(v);
+            const ExecutionBackend active = vkNet.activeInferBackend();
+            // Reference per backend, as in cynnl/core/parity.hpp: DP4a vs the INT8 emulation.
+            const bool dp4a = (active == ExecutionBackend::GpuDp4a);
+            const float tol = dp4a ? 1e-1f : 5e-2f;
+            const float err = maxRelDiff(dp4a ? cpuInt8 : cpuFp16, gpu);
+            INFO(std::string(what) << " backend=" << static_cast<int>(backend) << " active=" << static_cast<int>(active)
+                      << " fused=" << fused << " relErr=" << err);
+            CHECK(finite);
+            CHECK(err < tol);
+        }
+    }
+}
+} // namespace
+
+TEST_CASE("Vulkan v0.3: hidden width 48 on every backend") {
+    REQUIRE(VkTestHarness::shared().ok());
+    NetworkConfig cfg = makeGridConfig(48, 3);
+    cfg.ema.enabled = false;
+    std::vector<float> in, tgt;
+    makeData(512, 3, in, tgt, 8);
+    runBackendSweep(cfg, in, 512, "width48");
+}
+
+TEST_CASE("Vulkan v0.3: non-finite inputs and exact Frequency reduction on every backend") {
+    REQUIRE(VkTestHarness::shared().ok());
+    // Composite: Frequency (16 octaves, |x| up to 300) on dims 0..1 + Grid2D on dims 2..3.
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeComposite(
+        4, {EncodingSlice{0, EncodingConfig::makeFrequency(2, 16, true)},
+            EncodingSlice{2, EncodingConfig::makeGrid2D(4, 2, 4, 1.8f)}});
+    cfg.mlp.hiddenWidth = 32;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 3;
+    cfg.mlp.hiddenActivation = Activation::ReLU;
+    cfg.mlp.outputActivation = Activation::None;
+    cfg.ema.enabled = false;
+    cfg.seed = 3;
+
+    constexpr uint32_t N = 512;
+    std::vector<float> inputs(N * 4);
+    Rng rng(77);
+    for (uint32_t i = 0; i < N; ++i) {
+        inputs[i * 4 + 0] = rng.nextUniform(-300.0f, 300.0f);
+        inputs[i * 4 + 1] = rng.nextUniform(-1.0f, 1.0f);
+        inputs[i * 4 + 2] = rng.nextUniform(0.0f, 1.0f);
+        inputs[i * 4 + 3] = rng.nextUniform(0.0f, 1.0f);
+    }
+    runBackendSweep(cfg, inputs, N, "frequency");
+    const float bad[] = {std::nanf(""), INFINITY, -INFINITY};
+    for (uint32_t i = 0; i < N; i += 7) inputs[i * 4 + (i % 4)] = bad[i % 3];
+    runBackendSweep(cfg, inputs, N, "nonfinite");
 }

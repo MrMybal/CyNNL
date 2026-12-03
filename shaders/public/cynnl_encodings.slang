@@ -62,7 +62,7 @@ public void cynnlEncodeSlice(
     switch (sl.type) {
     case CYNNL_ENC_IDENTITY:
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            outVec[outBase + d] = inVec[inBase + d];
+            outVec[outBase + d] = cynnlSanitizeInput(inVec[inBase + d]);
         }
         break;
 
@@ -70,17 +70,17 @@ public void cynnlEncodeSlice(
         uint o = outBase;
         if (sl.auxFlagOrFeatures != 0u) {
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                outVec[o++] = inVec[inBase + d];
+                outVec[o++] = cynnlSanitizeInput(inVec[inBase + d]);
             }
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
-            float freq = CYNNL_PI;
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
+            float halfScale = 0.5; // 2^(k-1), exact
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
-                float phase = x * freq;
+                float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
                 outVec[o++] = sin(phase);
                 outVec[o++] = cos(phase);
-                freq *= 2.0;
+                halfScale *= 2.0;
             }
         }
         break;
@@ -90,11 +90,11 @@ public void cynnlEncodeSlice(
         uint o = outBase;
         if (sl.auxFlagOrFeatures != 0u) {
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                outVec[o++] = inVec[inBase + d];
+                outVec[o++] = cynnlSanitizeInput(inVec[inBase + d]);
             }
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
             float scale = 1.0;
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                 float p = x * scale;
@@ -111,7 +111,7 @@ public void cynnlEncodeSlice(
         float invB = 1.0 / float(B);
         float invRadius = 0.5 * float(B); // radius = 2 / B
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
             float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
             for (uint b = 0u; b < B; ++b) {
                 float edgeR = float(b + 1u) * invB;
@@ -124,9 +124,9 @@ public void cynnlEncodeSlice(
     }
 
     case CYNNL_ENC_SPHERICAL_HARMONICS: {
-        float x = inVec[inBase + 0u];
-        float y = inVec[inBase + 1u];
-        float z = inVec[inBase + 2u];
+        float x = cynnlSanitizeInput(inVec[inBase + 0u]);
+        float y = cynnlSanitizeInput(inVec[inBase + 1u]);
+        float z = cynnlSanitizeInput(inVec[inBase + 2u]);
         if (sl.auxFlagOrFeatures != 0u) {
             float len = sqrt(x * x + y * y + z * z);
             float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
@@ -161,8 +161,8 @@ public void cynnlEncodeSlice(
     }
 
     case CYNNL_ENC_GRID_2D: {
-        float u = clamp(inVec[inBase + 0u], 0.0, 1.0);
-        float v = clamp(inVec[inBase + 1u], 0.0, 1.0);
+        float u = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
+        float v = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -199,9 +199,9 @@ public void cynnlEncodeSlice(
     }
 
     case CYNNL_ENC_HASH_GRID_3D: {
-        float x = clamp(inVec[inBase + 0u], 0.0, 1.0);
-        float y = clamp(inVec[inBase + 1u], 0.0, 1.0);
-        float z = clamp(inVec[inBase + 2u], 0.0, 1.0);
+        float x = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
+        float y = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
+        float z = clamp(cynnlSanitizeInput(inVec[inBase + 2u]), 0.0, 1.0);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -259,8 +259,8 @@ public void cynnlEncodeSliceBackwardParams(
     uint outBase = sl.outOffset;
 
     if (sl.type == CYNNL_ENC_GRID_2D) {
-        float u = clamp(inVec[inBase + 0u], 0.0, 1.0);
-        float v = clamp(inVec[inBase + 1u], 0.0, 1.0);
+        float u = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
+        float v = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -294,9 +294,9 @@ public void cynnlEncodeSliceBackwardParams(
             }
         }
     } else if (sl.type == CYNNL_ENC_HASH_GRID_3D) {
-        float x = clamp(inVec[inBase + 0u], 0.0, 1.0);
-        float y = clamp(inVec[inBase + 1u], 0.0, 1.0);
-        float z = clamp(inVec[inBase + 2u], 0.0, 1.0);
+        float x = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
+        float y = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
+        float z = clamp(cynnlSanitizeInput(inVec[inBase + 2u]), 0.0, 1.0);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -369,8 +369,8 @@ public void cynnlEncodeGrid2DFp16(
     float2 uvIn,
     inout float outVec[CYNNL_MAX_HIDDEN])
 {
-    float u = clamp(uvIn.x, 0.0, 1.0);
-    float v = clamp(uvIn.y, 0.0, 1.0);
+    float u = clamp(cynnlSanitizeInput(uvIn.x), 0.0, 1.0);
+    float v = clamp(cynnlSanitizeInput(uvIn.y), 0.0, 1.0);
     uint L = sl.numLevelsOrFreqs;
     uint F = sl.auxFlagOrFeatures;
     uint outBase = sl.outOffset;
@@ -433,9 +433,9 @@ public void cynnlEncodeHashGrid3DFp16(
     float3 posIn,
     inout float outVec[CYNNL_MAX_HIDDEN])
 {
-    float x = clamp(posIn.x, 0.0, 1.0);
-    float y = clamp(posIn.y, 0.0, 1.0);
-    float z = clamp(posIn.z, 0.0, 1.0);
+    float x = clamp(cynnlSanitizeInput(posIn.x), 0.0, 1.0);
+    float y = clamp(cynnlSanitizeInput(posIn.y), 0.0, 1.0);
+    float z = clamp(cynnlSanitizeInput(posIn.z), 0.0, 1.0);
     uint L = sl.numLevelsOrFreqs;
     uint F = sl.auxFlagOrFeatures;
     uint outBase = sl.outOffset;
@@ -542,23 +542,23 @@ public void cynnlEncodeSliceFp16(
     switch (sl.type) {
     case CYNNL_ENC_IDENTITY:
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            outVec[outBase + d] = inVec[inBase + d];
+            outVec[outBase + d] = cynnlSanitizeInput(inVec[inBase + d]);
         }
         break;
 
     case CYNNL_ENC_FREQUENCY: {
         uint o = outBase;
         if (sl.auxFlagOrFeatures != 0u) {
-            for (uint d = 0u; d < sl.inputDim; ++d) outVec[o++] = inVec[inBase + d];
+            for (uint d = 0u; d < sl.inputDim; ++d) outVec[o++] = cynnlSanitizeInput(inVec[inBase + d]);
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
-            float freq = CYNNL_PI;
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
+            float halfScale = 0.5; // 2^(k-1), exact
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
-                float phase = x * freq;
+                float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
                 outVec[o++] = sin(phase);
                 outVec[o++] = cos(phase);
-                freq *= 2.0;
+                halfScale *= 2.0;
             }
         }
         break;
@@ -567,10 +567,10 @@ public void cynnlEncodeSliceFp16(
     case CYNNL_ENC_TRIANGLE_WAVE: {
         uint o = outBase;
         if (sl.auxFlagOrFeatures != 0u) {
-            for (uint d = 0u; d < sl.inputDim; ++d) outVec[o++] = inVec[inBase + d];
+            for (uint d = 0u; d < sl.inputDim; ++d) outVec[o++] = cynnlSanitizeInput(inVec[inBase + d]);
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
             float scale = 1.0;
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                 float p = x * scale;
@@ -587,7 +587,7 @@ public void cynnlEncodeSliceFp16(
         float invB = 1.0 / float(B);
         float invRadius = 0.5 * float(B);
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = inVec[inBase + d];
+            float x = cynnlSanitizeInput(inVec[inBase + d]);
             float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
             for (uint b = 0u; b < B; ++b) {
                 float edgeR = float(b + 1u) * invB;
@@ -600,9 +600,9 @@ public void cynnlEncodeSliceFp16(
     }
 
     case CYNNL_ENC_SPHERICAL_HARMONICS: {
-        float x = inVec[inBase + 0u];
-        float y = inVec[inBase + 1u];
-        float z = inVec[inBase + 2u];
+        float x = cynnlSanitizeInput(inVec[inBase + 0u]);
+        float y = cynnlSanitizeInput(inVec[inBase + 1u]);
+        float z = cynnlSanitizeInput(inVec[inBase + 2u]);
         if (sl.auxFlagOrFeatures != 0u) {
             float len = sqrt(x * x + y * y + z * z);
             float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
@@ -636,12 +636,12 @@ public void cynnlEncodeSliceFp16(
 
     case CYNNL_ENC_GRID_2D:
         cynnlEncodeGrid2DFp16(sl, gGridLevels, gEncParamsFp16, netEncBaseOffset,
-                              float2(inVec[inBase + 0u], inVec[inBase + 1u]), outVec);
+                              float2(cynnlSanitizeInput(inVec[inBase + 0u]), cynnlSanitizeInput(inVec[inBase + 1u])), outVec);
         break;
 
     case CYNNL_ENC_HASH_GRID_3D:
         cynnlEncodeHashGrid3DFp16(sl, gGridLevels, gEncParamsFp16, netEncBaseOffset,
-                                  float3(inVec[inBase + 0u], inVec[inBase + 1u], inVec[inBase + 2u]), outVec);
+                                  float3(cynnlSanitizeInput(inVec[inBase + 0u]), cynnlSanitizeInput(inVec[inBase + 1u]), cynnlSanitizeInput(inVec[inBase + 2u])), outVec);
         break;
 
     default:
