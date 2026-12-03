@@ -1,4 +1,5 @@
 include(SlangCompile)
+cynnl_resolve_slangc()
 
 set(CYNNL_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${CYNNL_SHADER_GEN_DIR}")
@@ -354,12 +355,14 @@ target_include_directories(cynnl_vk
 target_link_libraries(cynnl_vk
     PUBLIC
         cynnl::core
-        volk
+        cynnl::volk
 )
 target_compile_features(cynnl_vk PUBLIC cxx_std_20)
 
 set_target_properties(cynnl_vk PROPERTIES
     CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public"
+    CYNNL_SLANGC "${CYNNL_SLANGC}"
+    CYNNL_SLANG_VERSION "${CYNNL_SLANG_VERSION}"
 )
 
 cynnl_configure_target(cynnl_vk)
