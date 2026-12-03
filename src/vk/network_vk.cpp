@@ -641,7 +641,15 @@ struct VkNetwork::Impl {
             infos[l] = ci;
         }
 
+        // The conversion runs in its own pipeline stage (CONVERT_COOPERATIVE_VECTOR_MATRIX_NV): order it
+        // after the compute writes of the row-major copy and before any later reader, whatever stage.
+        ctx->memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
         ctx->table().vkCmdConvertCooperativeVectorMatrixNV(cmd, numLayers, infos.data());
+        ctx->memoryBarrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 #else
         (void)cmd; (void)networkId; (void)forEma;
 #endif
