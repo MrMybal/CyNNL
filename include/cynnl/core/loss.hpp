@@ -19,6 +19,10 @@ struct LossParams {
 
 // Computes mean scalar loss over (sampleCount * outputDim) elements.
 // If dPred is non-empty, writes d(loss)/d(pred) * lossScale into dPred.
+// Normalization: every loss is a mean over all N*D elements, e.g. L2 writes
+// dPred = 2 * (pred - target) * (1 / (N*D)) * lossScale with 1/(N*D) computed in double
+// and rounded to float once (see gradScaleMeanPerOutput in network.hpp).
+// LossType::External is rejected: returns NaN and zeroes dPred.
 [[nodiscard]] float computeLossAndGrad(std::span<const float> pred,
                                        std::span<const float> target,
                                        std::span<float> dPred,

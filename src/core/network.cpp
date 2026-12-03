@@ -5,7 +5,9 @@
 #include "cynnl/core/serializer.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
+#include <limits>
 
 namespace cynnl {
 
@@ -145,6 +147,10 @@ float CpuNetwork::trainStep(std::span<const float> inputs,
                             uint32_t networkId) {
     if (sampleCount == 0u) {
         return 0.0f;
+    }
+    if (cfg_.loss == LossType::External) {
+        assert(false && "LossType::External requires trainStepFromOutputGrad");
+        return std::numeric_limits<float>::quiet_NaN();
     }
 
     const uint32_t encOut = encodedDim();

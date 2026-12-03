@@ -128,14 +128,14 @@ float activateBackward(Activation act, float preAct, float dOut,
 // CpuMlp
 // ===========================================================================
 Result<CpuMlp> CpuMlp::create(uint32_t inputDim, const MlpConfig& cfg, uint32_t networkCount) {
-    if (inputDim == 0u) {
-        return Status::error(StatusCode::InvalidArgument, "CpuMlp inputDim must be > 0");
+    if (inputDim == 0u || inputDim > kMaxEncodedDim) {
+        return Status::error(StatusCode::InvalidArgument, "CpuMlp inputDim must be in [1, 128]");
     }
     if (auto st = validateMlpConfig(cfg); !st.ok()) {
         return st;
     }
-    if (networkCount == 0u) {
-        return Status::error(StatusCode::InvalidArgument, "CpuMlp networkCount must be >= 1");
+    if (networkCount == 0u || networkCount > kMaxNetworkCount) {
+        return Status::error(StatusCode::InvalidArgument, "CpuMlp networkCount must be in [1, 4096]");
     }
 
     CpuMlp mlp;
@@ -195,6 +195,12 @@ void CpuMlp::initParams(std::span<float> allParams, uint64_t seed) const {
             const uint32_t wCount = lay.outDim * lay.inDim;
             for (uint32_t i = 0; i < wCount; ++i) {
                 w[i] = rng.nextUniform(-limit, limit);
+            }
+            // Output layer: optional extra scale (same RNG sequence; 1.0 is bit-identical to 0.2)
+            if (&lay == &layers_.back() && cfg_.outputLayerInitScale != 1.0f) {
+                for (uint32_t i = 0; i < wCount; ++i) {
+                    w[i] *= cfg_.outputLayerInitScale;
+                }
             }
             if (cfg_.useBias) {
                 float* b = base + lay.biasOffset;
