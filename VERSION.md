@@ -32,7 +32,16 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 - `queryDeviceRequirements` lists the extensions and feature chain to enable; `ExternalVkContext::enabledFeatureChain` / `enabledExtensionNames` intersect the detected capabilities with what the host actually enabled.
 - `ComputeKernel` (pipeline + layout + push constants + push-descriptor or arena binding) is public for consumer kernels; `VkNetworkCreateInfo::pipelineCache` is honoured.
 - Submission and memory utilities ([guide](docs/vk-utilities.md)): `SubmitContext` (ticketed asynchronous submission over a host queue), `StagingRing` (persistently mapped upload/download ring reclaimed by tickets), `DeviceAllocator` + `GpuBuffer::createSuballocated` (block sub-allocator, no VMA) and `RetireQueue` (deferred destruction of resources still in flight).
+- Inline inference contract ([guide](docs/inline-eval.md)): `InlineEvalDesc` / `InlineEvalDescBuffer`, `inlineInferBindings` and the Slang evaluators `cynnlEvalInlineFp16`, `cynnlEvalInlineDp4a` and `cynnlEvalInlineCoopVec` reproduce `recordInfer` inside your own shaders; `queryInlineCompatibility` / `supportsInlineBackend` say which path a configuration can use and why not.
+- Public Slang optimizer module `cynnl_optim.slang` (Adam/SGD/EMA step per parameter, the arithmetic of the GPU optimizer) and `GatherKernel` (GPU reservoir sampling with the CPU `gatherIndex` rule) for `recordTrainStepIndirect`.
 - `HeadlessHost` (opt-in helper library) creates an instance/device with validation layers for tests; CyNNL itself still never creates or destroys `VkInstance`, `VkDevice` or `VkQueue`.
+
+### Training and inference kernels
+
+- **GPU quantization-aware training:** `cfg.qat.enabled` now trains on the GPU with the reference scheme (per-row fake-quantized weights, optional per-sample fake-quantized layer inputs, straight-through estimator), on the FP16 training kernels; the Slang helpers `cynnlFakeQuant` & co. expose it.
+- **`VkNetworkCreateInfo::deterministicReductions`:** the loss and MLP gradients are summed from per-workgroup / per-split partials in a fixed order, so identical inputs give bit-identical MLP updates.
+- **Cooperative vector inference up to 64 outputs** (`cynnlMlpEvalCoopVecOut<HidN, OutN>`, fused, unfused and inline).
+- FP16 backward split into a per-sample pass and a split-K dW pass (about 1.6x faster training steps at 16K-32K samples on an RTX 3090), cooperative-matrix shared memory padded against bank conflicts (fused CoopMat inference up to 1.4x faster), and the fused CoopVec encoding buffer fits the 16 KB Vulkan minimum.
 
 ### CPU reference and numeric parity
 
@@ -51,7 +60,7 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 ## Breaking changes
 
 1. **Stricter validation.** Configurations that corrupted memory in 0.2 are refused (dimension and parameter caps, `encodedDim <= 128`, invalid enums, NaN hyper-parameters).
-2. **`VkNetwork::create` refuses `qat.enabled`** with `Unsupported`. GPU QAT was silently ignored in 0.2; use the CPU reference for QAT.
+2. **GPU QAT is applied.** It was silently ignored in 0.2; a QAT network now trains with fake-quantized weights on the GPU, with the FP16 training kernels even when CoopMat is requested.
 3. **`record*` return `Status`** instead of `void`, and refuse invalid arguments (including `sampleCount > maxTrainBatchSize`) without recording anything.
 4. **Empty or non-finite steps are skipped:** the optimizer step counter no longer advances on an empty batch or on overflowing gradients.
 5. **`lossBuffer(networkId)` is per network**, and `readLastLoss` returns the loss of the last trained network.
@@ -59,6 +68,7 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 7. **`save` refuses** `SaveFlags` without FP32 or FP16 MLP weights; **`load` refuses** a file without encoding parameters when the encoding has trainable parameters.
 8. **`HardwareCapabilities`:** when the host passes `enabledFeatureChain`, backends whose features were not enabled are disabled. Without it, 0.2 behaviour is kept.
 9. **CPU `trainStep`** updates only the trained network, and a gradient overflow skips the MLP and the encoding update together.
+10. **CoopVec selection:** the cooperative vector backend is chosen only for hidden widths 16, 32, 64 and 128 (other widths were evaluated with the wrong instantiation) and now also for up to 64 outputs.
 
 `.cynnl` files written by 0.2 remain readable.
 
@@ -71,9 +81,9 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 ## Known limitations
 
 - The host creates the Vulkan device, enables the required features (see `queryDeviceRequirements`), and manages submission, synchronization and device lifetime.
-- GPU quantization-aware training is not implemented; `VkNetwork::create` refuses it.
-- GPU gradient reductions use hardware float atomics: results are not bit-reproducible between runs. The CPU reference is deterministic.
-- Cooperative backends require compatible hardware and dimensions; requests can fall back. Cooperative vector inference supports up to 16 outputs. Cooperative vector and INT8 are inference paths, not separate training engines.
+- GPU QAT uses the FP16 training kernels (no cooperative-matrix QAT).
+- By default GPU gradient reductions use float atomics and are not bit-reproducible between runs. `deterministicReductions` makes the loss and the MLP gradients reproducible; gradients of trainable encodings (grids) still use atomics. The CPU reference is deterministic.
+- Cooperative backends require compatible hardware and dimensions; requests can fall back. Cooperative vector inference supports hidden widths 16, 32, 64 and 128 and up to 64 outputs. Cooperative vector and INT8 are inference paths, not separate training engines.
 - CPU FP16 and INT8 modes emulate inference precision without GPU hardware.
 - CI targets Windows and Linux. Validate other platforms/devices directly. Benchmark values describe one configuration and do not predict performance elsewhere.
 

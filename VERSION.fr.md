@@ -32,7 +32,16 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 - `queryDeviceRequirements` liste les extensions et la chaîne de features à activer ; `ExternalVkContext::enabledFeatureChain` / `enabledExtensionNames` restreignent les capacités détectées à ce que l’hôte a réellement activé.
 - `ComputeKernel` (pipeline, layout, push constants, liaison par push descriptors ou arena) est public pour les kernels des consommateurs ; `VkNetworkCreateInfo::pipelineCache` est utilisé.
 - Utilitaires de soumission et de mémoire ([guide](docs/vk-utilities.fr.md)) : `SubmitContext` (soumission asynchrone par tickets sur une queue de l’hôte), `StagingRing` (anneau de staging mappé en permanence, recyclé par tickets), `DeviceAllocator` + `GpuBuffer::createSuballocated` (sous-allocateur par blocs, sans VMA) et `RetireQueue` (destruction différée des ressources encore en vol).
+- Contrat d’inférence inline ([guide](docs/inline-eval.fr.md)) : `InlineEvalDesc` / `InlineEvalDescBuffer`, `inlineInferBindings` et les évaluateurs Slang `cynnlEvalInlineFp16`, `cynnlEvalInlineDp4a` et `cynnlEvalInlineCoopVec` reproduisent `recordInfer` dans vos propres shaders ; `queryInlineCompatibility` / `supportsInlineBackend` indiquent quel chemin une configuration peut utiliser, et pourquoi pas.
+- Module Slang public d’optimiseur `cynnl_optim.slang` (pas Adam/SGD/EMA par paramètre, l’arithmétique de l’optimiseur GPU) et `GatherKernel` (échantillonnage de réservoir sur GPU avec la règle CPU `gatherIndex`) pour `recordTrainStepIndirect`.
 - `HeadlessHost` (bibliothèque d’aide optionnelle) crée une instance et un device avec les couches de validation pour les tests ; CyNNL lui-même ne crée ni ne détruit jamais `VkInstance`, `VkDevice` ou `VkQueue`.
+
+### Kernels d’entraînement et d’inférence
+
+- **QAT sur GPU :** `cfg.qat.enabled` s’entraîne désormais sur GPU avec le schéma de référence (poids fake-quantifiés par ligne, entrées de couche fake-quantifiées par échantillon en option, estimateur straight-through), sur les kernels d’entraînement FP16 ; les helpers Slang `cynnlFakeQuant` et associés l’exposent.
+- **`VkNetworkCreateInfo::deterministicReductions` :** la perte et les gradients MLP sont sommés dans un ordre fixe à partir de partiels par workgroup et par tranche split-K : des entrées identiques donnent des mises à jour MLP identiques au bit près.
+- **Inférence par vecteurs coopératifs jusqu’à 64 sorties** (`cynnlMlpEvalCoopVecOut<HidN, OutN>`, fusionnée, non fusionnée et inline).
+- Backward FP16 séparé en une passe par échantillon et une passe dW split-K (pas d’entraînement environ 1,6 fois plus rapides à 16K-32K échantillons sur RTX 3090), mémoire partagée des matrices coopératives décalée contre les conflits de banques (inférence CoopMat fusionnée jusqu’à 1,4 fois plus rapide), et buffer d’encodage CoopVec fusionné tenant dans le minimum Vulkan de 16 Ko.
 
 ### Référence CPU et parité numérique
 
@@ -51,7 +60,7 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 ## Ruptures
 
 1. **Validation plus stricte.** Les configurations qui corrompaient la mémoire en 0.2 sont refusées (plafonds de dimensions et de paramètres, `encodedDim <= 128`, enums invalides, hyperparamètres NaN).
-2. **`VkNetwork::create` refuse `qat.enabled`** avec `Unsupported`. La QAT GPU était ignorée en silence en 0.2 ; utilisez la référence CPU pour la QAT.
+2. **La QAT GPU est appliquée.** Elle était ignorée en silence en 0.2 ; un réseau QAT s’entraîne désormais sur GPU avec des poids fake-quantifiés, sur les kernels d’entraînement FP16 même si CoopMat est demandé.
 3. **Les `record*` renvoient un `Status`** au lieu de `void`, et refusent les arguments invalides (y compris `sampleCount > maxTrainBatchSize`) sans rien enregistrer.
 4. **Les pas vides ou non finis sont sautés :** le compteur de pas de l’optimiseur n’avance plus sur un lot vide ni sur des gradients en dépassement.
 5. **`lossBuffer(networkId)` est propre à chaque réseau**, et `readLastLoss` renvoie la perte du dernier réseau entraîné.
@@ -59,6 +68,7 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 7. **`save` refuse** des `SaveFlags` sans poids MLP FP32 ni FP16 ; **`load` refuse** un fichier sans paramètres d’encodage quand l’encodage a des paramètres entraînables.
 8. **`HardwareCapabilities` :** quand l’hôte fournit `enabledFeatureChain`, les backends dont les features n’ont pas été activées sont désactivés. Sans elle, le comportement 0.2 est conservé.
 9. **`trainStep` CPU** ne met à jour que le réseau entraîné, et un dépassement de gradient saute ensemble la mise à jour du MLP et celle de l’encodage.
+10. **Choix de CoopVec :** le backend par vecteurs coopératifs n’est retenu que pour les largeurs cachées 16, 32, 64 et 128 (les autres largeurs étaient évaluées avec la mauvaise instanciation), et désormais jusqu’à 64 sorties.
 
 Les fichiers `.cynnl` écrits par la 0.2 restent lisibles.
 
@@ -71,9 +81,9 @@ Les fichiers `.cynnl` écrits par la 0.2 restent lisibles.
 ## Limites connues
 
 - L’hôte crée le périphérique Vulkan, active les fonctionnalités requises (voir `queryDeviceRequirements`) et gère la soumission, la synchronisation et la durée de vie du périphérique.
-- La QAT sur GPU n’est pas implémentée ; `VkNetwork::create` la refuse.
-- Les réductions de gradients GPU utilisent des atomiques flottants matériels : les résultats ne sont pas reproductibles au bit près d’une exécution à l’autre. La référence CPU est déterministe.
-- Les backends coopératifs exigent du matériel et des dimensions compatibles ; une demande peut utiliser un backend de repli. L’inférence par vecteurs coopératifs accepte jusqu’à 16 sorties. Les vecteurs coopératifs et INT8 servent à l’inférence, sans moteur d’entraînement distinct.
+- La QAT GPU utilise les kernels d’entraînement FP16 (pas de QAT par matrices coopératives).
+- Par défaut, les réductions de gradients GPU utilisent des atomiques flottants et ne sont pas reproductibles au bit près d’une exécution à l’autre. `deterministicReductions` rend la perte et les gradients MLP reproductibles ; les gradients des encodages entraînables (grilles) restent atomiques. La référence CPU est déterministe.
+- Les backends coopératifs exigent du matériel et des dimensions compatibles ; une demande peut utiliser un backend de repli. L’inférence par vecteurs coopératifs accepte les largeurs cachées 16, 32, 64 et 128 et jusqu’à 64 sorties. Les vecteurs coopératifs et INT8 servent à l’inférence, sans moteur d’entraînement distinct.
 - Les modes CPU FP16 et INT8 émulent la précision d’inférence sans matériel GPU.
 - La CI cible Windows et Linux. Validez directement les autres plateformes et périphériques. Les benchmarks décrivent une configuration et ne prédisent pas les performances sur d’autres machines.
 

@@ -22,7 +22,13 @@ Use `validateInfer` / `validateTrainStep` to check arguments once, outside the f
 
 `validateNetworkConfig` (called by `CpuNetwork::create` and `VkNetwork::create`) now rejects configurations that overflowed buffers in 0.2: oversized dimensions, levels or resolutions, more parameters than the per-network cap, `encodedDim > 128`, invalid enum values and non-finite hyper-parameters. Hidden widths must be a multiple of 16 in [16, 128] (48, 80, 96 and 112 are new). If creation fails, read `Status::message`: it names the first offending field.
 
-`VkNetwork::create` refuses `qat.enabled = true` (`Unsupported`). Train with QAT on the CPU reference (`<cynnl/core/qat.hpp>`) and upload the weights, or disable QAT for GPU networks.
+### GPU QAT and backend selection
+
+`qat.enabled = true` was silently ignored by `VkNetwork` in 0.2. It now applies on the GPU: weights are fake-quantized per row (and layer inputs per sample when `qat.quantizeHiddenActivations` is set) with the scheme of `<cynnl/core/qat.hpp>`, and training uses the FP16 kernels even when CoopMat is requested (`activeTrainBackend()` reports it). A network that trained without QAT in 0.2 trains differently with it in 0.3; disable QAT if you relied on the old behaviour.
+
+The cooperative vector inference backend is chosen only for hidden widths 16, 32, 64 and 128, and now for up to 64 outputs (16 in 0.2). Other widths fall back to CoopMat or FP16.
+
+Set `VkNetworkCreateInfo::deterministicReductions = true` when you need bit-reproducible GPU training (the loss and MLP gradients are reduced in a fixed order; gradients of trainable grid encodings remain atomic). It costs an extra buffer and two small passes per step.
 
 ### Training step semantics
 
@@ -66,6 +72,7 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Use `cynnlLinearGroupIndex` / `cynnlLinearThreadIndex` from `import cynnl;` for folded dispatches.
 - Use `queryRequirements` to size buffers before creation.
 - Use `RetireQueue` for hot-swapping networks: retire the old `VkNetwork` with the frame index and call `collectGarbage(completedFrame)`.
+- Evaluate networks inside your own shaders with the inline contract ([inline-eval](inline-eval.md)): `makeInlineEvalDesc`, `inlineInferBindings` and `cynnlEvalInlineFp16` / `cynnlEvalInlineCoopVec`.
 
 ### CyNAC
 
@@ -89,6 +96,7 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Record K train steps per command buffer and read the losses with `recordLossReadback` (one float per step and network).
 - Pass a count slice at any 4-byte offset to the indirect calls.
 - Handle `StatusCode::DeviceError`.
+- Set `deterministicReductions` for reproducible training runs.
 
 ### CyNPG
 
@@ -96,6 +104,8 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Remove the host-side empty-batch guard: empty steps are skipped on the GPU.
 - Use `uploadMlpLayer` to update one layer and `VkNetworkCreateInfo::pipelineCache` for pipeline caching.
 - `#include <cynnl/version.hpp>` for version checks.
+- Cooperative vector inference now covers up to 64 outputs: networks with 17 to 64 outputs no longer fall back to CoopMat or FP16.
+- Evaluate the network inside your own shaders with the inline contract ([inline-eval](inline-eval.md)) instead of a separate `recordInfer` pass.
 
 ### CyNRC
 
@@ -103,12 +113,15 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Replace the host step counter with `readStepCount` or `readTrainState`.
 - Use `MlpConfig::outputLayerInitScale` and `reinitialize(seed)` to reset networks.
 - Pass large indirect counts directly: dispatches are folded automatically.
-- Use `trainStepGather` (CPU) and `<cynnl/core/gather.hpp>` instead of `prepare_train_batch`.
+- Use `trainStepGather` (CPU) and `<cynnl/core/gather.hpp>` instead of `prepare_train_batch`; on the GPU, `GatherKernel` (`<cynnl/vk/gather_kernel.hpp>`) fills the training batch and its indirect count with the same selection rule.
+- Evaluate the radiance cache in the shading pass with the inline contract ([inline-eval](inline-eval.md)).
 
 ### CyNTC
 
 - Use the persistent thread pool (`<cynnl/core/thread_pool.hpp>`) and chunked inference (`inferChunked`).
 - Use `find_package(CyNNL)` instead of the `execute_process` build.
-- Use the reference QAT fake quantization in `<cynnl/core/qat.hpp>` (CPU/DP4a scheme).
+- Use the reference QAT fake quantization in `<cynnl/core/qat.hpp>` (CPU/DP4a scheme). GPU networks now train with QAT too (FP16 kernels); the Slang helpers `cynnlFakeQuant` / `cynnlInt8SymmetricScale` are public.
+- Replace `cyntc_adam.slang` with `import cynnl_optim;` (`cynnlAdamStep`, the same arithmetic as the GPU optimizer).
+- Decode textures with `cynnlEvalInlineDp4a` / `cynnlEvalInlineFp16` in your own shaders ([inline-eval](inline-eval.md)).
 - Hidden width 48 is now valid.
 - Use `DeviceAllocator` and `SubmitContext` instead of one allocation and one blocking submit per buffer.

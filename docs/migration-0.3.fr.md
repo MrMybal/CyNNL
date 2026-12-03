@@ -22,7 +22,13 @@ Utilisez `validateInfer` / `validateTrainStep` pour vérifier les arguments une 
 
 `validateNetworkConfig` (appelée par `CpuNetwork::create` et `VkNetwork::create`) refuse désormais les configurations qui débordaient des buffers en 0.2 : dimensions, niveaux ou résolutions trop grands, plus de paramètres que le plafond par réseau, `encodedDim > 128`, valeurs d’enum invalides et hyperparamètres non finis. La largeur cachée doit être un multiple de 16 dans [16, 128] (48, 80, 96 et 112 sont nouvelles). Si la création échoue, lisez `Status::message` : il nomme le premier champ fautif.
 
-`VkNetwork::create` refuse `qat.enabled = true` (`Unsupported`). Entraînez avec QAT sur la référence CPU (`<cynnl/core/qat.hpp>`) puis envoyez les poids, ou désactivez la QAT pour les réseaux GPU.
+### QAT GPU et choix des backends
+
+`qat.enabled = true` était ignoré en silence par `VkNetwork` en 0.2. Il s’applique désormais sur GPU : les poids sont fake-quantifiés par ligne (et les entrées de couche par échantillon si `qat.quantizeHiddenActivations` est activé) selon le schéma de `<cynnl/core/qat.hpp>`, et l’entraînement utilise les kernels FP16 même si CoopMat est demandé (`activeTrainBackend()` l’indique). Un réseau qui s’entraînait sans QAT en 0.2 s’entraîne différemment avec en 0.3 ; désactivez la QAT si vous dépendiez de l’ancien comportement.
+
+Le backend d’inférence par vecteurs coopératifs n’est retenu que pour les largeurs cachées 16, 32, 64 et 128, et désormais jusqu’à 64 sorties (16 en 0.2). Les autres largeurs se replient sur CoopMat ou FP16.
+
+Renseignez `VkNetworkCreateInfo::deterministicReductions = true` si vous avez besoin d’un entraînement GPU reproductible au bit près (la perte et les gradients MLP sont réduits dans un ordre fixe ; les gradients des encodages de grille entraînables restent atomiques). Cela coûte un buffer supplémentaire et deux petites passes par pas.
 
 ### Sémantique du pas d’entraînement
 
@@ -66,6 +72,7 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Utilisez `cynnlLinearGroupIndex` / `cynnlLinearThreadIndex` de `import cynnl;` pour les dispatchs repliés.
 - Utilisez `queryRequirements` pour dimensionner les buffers avant la création.
 - Utilisez `RetireQueue` pour le remplacement à chaud des réseaux : retirez l’ancien `VkNetwork` avec l’index de frame et appelez `collectGarbage(completedFrame)`.
+- Évaluez les réseaux dans vos propres shaders avec le contrat inline ([inline-eval](inline-eval.fr.md)) : `makeInlineEvalDesc`, `inlineInferBindings` et `cynnlEvalInlineFp16` / `cynnlEvalInlineCoopVec`.
 
 ### CyNAC
 
@@ -89,6 +96,7 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Enregistrez K pas d’entraînement par command buffer et lisez les pertes avec `recordLossReadback` (un float par pas et par réseau).
 - Passez aux appels indirects une slice de compteur à n’importe quel offset multiple de 4.
 - Gérez `StatusCode::DeviceError`.
+- Activez `deterministicReductions` pour des entraînements reproductibles.
 
 ### CyNPG
 
@@ -96,6 +104,8 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Supprimez la garde hôte contre les lots vides : les pas vides sont sautés sur GPU.
 - Utilisez `uploadMlpLayer` pour mettre à jour une couche et `VkNetworkCreateInfo::pipelineCache` pour le cache de pipelines.
 - `#include <cynnl/version.hpp>` pour les vérifications de version.
+- L’inférence par vecteurs coopératifs couvre désormais jusqu’à 64 sorties : les réseaux de 17 à 64 sorties ne se replient plus sur CoopMat ou FP16.
+- Évaluez le réseau dans vos propres shaders avec le contrat inline ([inline-eval](inline-eval.fr.md)) au lieu d’une passe `recordInfer` séparée.
 
 ### CyNRC
 
@@ -103,12 +113,15 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Remplacez le compteur de pas hôte par `readStepCount` ou `readTrainState`.
 - Utilisez `MlpConfig::outputLayerInitScale` et `reinitialize(seed)` pour réinitialiser les réseaux.
 - Passez directement les grands compteurs indirects : les dispatchs sont repliés automatiquement.
-- Utilisez `trainStepGather` (CPU) et `<cynnl/core/gather.hpp>` au lieu de `prepare_train_batch`.
+- Utilisez `trainStepGather` (CPU) et `<cynnl/core/gather.hpp>` au lieu de `prepare_train_batch` ; sur GPU, `GatherKernel` (`<cynnl/vk/gather_kernel.hpp>`) remplit le lot d’entraînement et son compteur indirect avec la même règle de sélection.
+- Évaluez le cache de radiance dans la passe d’ombrage avec le contrat inline ([inline-eval](inline-eval.fr.md)).
 
 ### CyNTC
 
 - Utilisez le pool de threads persistant (`<cynnl/core/thread_pool.hpp>`) et l’inférence découpée (`inferChunked`).
 - Utilisez `find_package(CyNNL)` au lieu du build par `execute_process`.
-- Utilisez la fake-quantization QAT de référence de `<cynnl/core/qat.hpp>` (schéma CPU/DP4a).
+- Utilisez la fake-quantization QAT de référence de `<cynnl/core/qat.hpp>` (schéma CPU/DP4a). Les réseaux GPU s’entraînent aussi avec QAT (kernels FP16) ; les helpers Slang `cynnlFakeQuant` / `cynnlInt8SymmetricScale` sont publics.
+- Remplacez `cyntc_adam.slang` par `import cynnl_optim;` (`cynnlAdamStep`, la même arithmétique que l’optimiseur GPU).
+- Décodez les textures avec `cynnlEvalInlineDp4a` / `cynnlEvalInlineFp16` dans vos propres shaders ([inline-eval](inline-eval.fr.md)).
 - La largeur cachée 48 est désormais valide.
 - Utilisez `DeviceAllocator` et `SubmitContext` au lieu d’une allocation et d’une soumission bloquante par buffer.
