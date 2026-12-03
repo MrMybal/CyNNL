@@ -1,7 +1,7 @@
 // Copyright (c) 2026 CyNNL Contributors
 // SPDX-License-Identifier: MIT
 //
-// Zero-spill, 2D level-parallel (tid.x = sample, tid.y = grid level) encoding backward
+// Zero-spill, 2D level-parallel (folded x/y = sample, z = grid level) encoding backward
 // kernel for Grid2D & HashGrid3D. Supports hardware float32 InterlockedAdd
 // (VK_EXT_shader_atomic_float) when CYNNL_USE_HW_FLOAT_ATOMIC=1, with universal CAS fallback.
 
@@ -45,7 +45,9 @@ void addGrad(uint idx, float delta) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainEncodeBackward(uint3 tid : SV_DispatchThreadID) {
+public void mainEncodeBackward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    // x/y: folded linear sample groups, z: grid level
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;

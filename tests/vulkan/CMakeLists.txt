@@ -26,6 +26,7 @@ add_executable(cynnl-tests-vulkan
     test_parity_training.cpp
     test_parity_coop.cpp
     test_v02_fused_inline.cpp
+    test_v03_contract.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
 )
 

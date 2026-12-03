@@ -53,7 +53,7 @@ struct FusedCoopMatPC {
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
-    uint pad0;
+    uint actStride; // halves per sample row: max(hidden, align16(outputDim), 16)
 };
 
 [[vk::push_constant]]
@@ -408,13 +408,13 @@ public void mainInferFusedCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupT
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
 
     uint lane = ltid.x;
-    uint stride = max(pc.paddedInputDim, max(pc.hiddenWidth, 16u));
+    uint stride = max(pc.paddedInputDim, pc.actStride);
 
     // Step 1: Each lane encodes its own sample directly into groupshared half (ZERO VRAM scratch!)
     encodeLaneDirectToShared(baseSample + lane, count, lane * stride, pc.paddedInputDim);

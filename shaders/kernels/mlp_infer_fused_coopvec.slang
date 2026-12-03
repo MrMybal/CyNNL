@@ -381,7 +381,8 @@ CoopVec<half, 16> evalFusedCoopVec<int HidN>(uint lane, CynnlActivationParams ap
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFusedCoopVec(uint3 tid : SV_DispatchThreadID, uint3 ltid : SV_GroupThreadID) {
+public void mainInferFusedCoopVec(uint3 cynnlGid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, ltid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;

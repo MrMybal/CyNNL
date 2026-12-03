@@ -110,6 +110,26 @@ cynnl_add_slang_shader(
 )
 
 cynnl_add_slang_shader(
+    NAME optim_scan_nonfinite
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_step.slang"
+    ENTRY mainScanNonFinite
+    STAGE compute
+    PROFILE spirv_1_6
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
+    NAME optim_begin_step
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_step.slang"
+    ENTRY mainBeginStep
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
     NAME quantize_int8
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/quantize_int8.slang"
     ENTRY mainQuantizeInt8
@@ -315,6 +335,8 @@ set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/mlp_train_fwd_fp16_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_train_bwd_fp16_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_adam_ema_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/optim_scan_nonfinite_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/optim_begin_step_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/quantize_int8_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/sync_coop_weights_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_coopmat_spv.hpp"
@@ -338,6 +360,7 @@ add_library(cynnl_vk STATIC
     context.cpp
     buffer.cpp
     profiler.cpp
+    compute_kernel.cpp
     network_vk.cpp
     ${CYNNL_GENERATED_SHADER_HEADERS}
 )

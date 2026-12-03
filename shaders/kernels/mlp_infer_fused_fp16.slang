@@ -163,7 +163,8 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFusedFp16(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFusedFp16(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -190,7 +191,8 @@ public void mainInferFusedFp16(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFusedDp4a(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFusedDp4a(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;

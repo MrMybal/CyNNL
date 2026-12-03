@@ -22,7 +22,8 @@ ConstantBuffer<QuantizeInt8PC> pc;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainQuantizeInt8(uint3 tid : SV_DispatchThreadID) {
+public void mainQuantizeInt8(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint globalNeuron = tid.x;
     uint accum = 0u;
     for (uint l = 0u; l < pc.numLayers; ++l) {

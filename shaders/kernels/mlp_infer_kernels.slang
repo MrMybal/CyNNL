@@ -34,7 +34,8 @@ ConstantBuffer<MlpInferPC> pc;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFp16(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -69,7 +70,8 @@ public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferDp4a(uint3 tid : SV_DispatchThreadID) {
+public void mainInferDp4a(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;

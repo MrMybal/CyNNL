@@ -31,7 +31,8 @@ ConstantBuffer<EncodePC> pc;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainEncodeForward(uint3 tid : SV_DispatchThreadID) {
+public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;

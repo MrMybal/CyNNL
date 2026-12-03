@@ -51,7 +51,8 @@ uint actLayerStride() {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainTrainForward(uint3 tid : SV_DispatchThreadID) {
+public void mainTrainForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -109,7 +110,7 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
     uint lane = ltid.x;
-    uint s = gid.x * 16u + lane;
+    uint s = cynnlLinearGroupIndex(gid) * 16u + lane;
     bool active = (s < count);
 
     CynnlActivationParams ap;
@@ -129,7 +130,7 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
 
     if (active && count > 0u) {
         float invN = 1.0 / float(count * pc.outputDim);
-        float gradNorm = invN * pc.lossScale;
+        float gradNorm = invN * asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
         uint lastCacheBase = (pc.numLayers - 1u) * layerPlane + s * stride;
         uint tgtBase = s * pc.outputDim;
 
@@ -193,7 +194,7 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
         for (uint k = 0u; k < 16u; ++k) {
             sumL += sIn[k][0];
         }
-        cynnlAtomicAddFloat(gLossAccumU32, 0u, sumL);
+        cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, sumL);
     }
     GroupMemoryBarrierWithGroupSync();
 

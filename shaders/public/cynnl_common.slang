@@ -35,6 +35,20 @@ public static const uint CYNNL_ENC_COMPOSITE           = 7u;
 
 public static const float CYNNL_PI = 3.14159265358979323846;
 
+// Per-network GPU train state (v0.3): uint32 words, 256-byte stride per network, exposed by
+// VkNetwork::trainStateBuffer(networkId). Float values are stored as raw bits (asfloat()).
+public static const uint CYNNL_TRAIN_STATE_LOSS       = 0u; // loss of the last recorded step
+public static const uint CYNNL_TRAIN_STATE_LOSS_SCALE = 1u; // scale the loss kernels apply
+public static const uint CYNNL_TRAIN_STATE_GOOD_STEPS = 2u;
+public static const uint CYNNL_TRAIN_STATE_MLP_STEP   = 3u;
+public static const uint CYNNL_TRAIN_STATE_ENC_STEP   = 4u;
+public static const uint CYNNL_TRAIN_STATE_NON_FINITE = 5u;
+public static const uint CYNNL_TRAIN_STATE_ACTIVE     = 6u;
+public static const uint CYNNL_TRAIN_STATE_INV_SCALE  = 7u;
+public static const uint CYNNL_TRAIN_STATE_SAMPLES    = 8u;
+public static const uint CYNNL_TRAIN_STATE_SKIPPED    = 9u;
+public static const uint CYNNL_TRAIN_STATE_STRIDE_U32 = 64u;
+
 public struct CynnlActivationParams {
     public float leakyAlpha;
     public float softplusBeta;
@@ -129,9 +143,15 @@ public void cynnlAtomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float de
     }
 }
 
-// INT8 symmetric quantization helpers for DP4a
+// INT8 symmetric quantization helpers for DP4a.
+// Rounding is half-away-from-zero, bit-identical to std::round on the CPU reference (SPIR-V
+// Round leaves the .5 direction implementation-defined, so it is not used).
+public float cynnlRoundHalfAwayFromZero(float v) {
+    return sign(v) * floor(abs(v) + 0.5);
+}
+
 public int cynnlQuantizeInt8(float val, float invScale) {
-    return clamp(int(round(val * invScale)), -127, 127);
+    return clamp(int(cynnlRoundHalfAwayFromZero(val * invScale)), -127, 127);
 }
 
 public uint cynnlPackInt8x4(int q0, int q1, int q2, int q3) {
@@ -148,7 +168,28 @@ public float cynnlLoadHalfAsFloat(ByteAddressBuffer buf, uint halfElemIdx) {
     return f16tof32(h16);
 }
 
-public float2 cynnlLoadHalf2AsFloat2(ByteAddressBuffer buf, uint alignedHalfIdx) {
-    uint word = buf.Load(alignedHalfIdx * 2u);
+// Loads two consecutive halves. Fast path when the index is even (one aligned 32-bit load);
+// odd indices (e.g. parameter blocks written by 0.2 with an odd paramOffset) fall back to two
+// scalar loads instead of an unaligned ByteAddressBuffer access.
+public float2 cynnlLoadHalf2AsFloat2(ByteAddressBuffer buf, uint halfIdx) {
+    if ((halfIdx & 1u) != 0u) {
+        return float2(cynnlLoadHalfAsFloat(buf, halfIdx), cynnlLoadHalfAsFloat(buf, halfIdx + 1u));
+    }
+    uint word = buf.Load(halfIdx * 2u);
     return float2(f16tof32(word & 0xFFFFu), f16tof32(word >> 16u));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linear dispatch indexing (v0.3). Host-side cynnl::vk::dispatchLinear() folds a 1D group count
+// that may exceed maxComputeWorkGroupCount[0] (65535 on many GPUs) into (x, y); Z stays free for a
+// kernel-specific dimension (grid level, layer, ...). Groups past the real count must be rejected
+// by the kernel's own bounds check (sample < count).
+// ---------------------------------------------------------------------------------------------
+public uint cynnlLinearGroupIndex(uint3 groupId) {
+    uint3 n = WorkgroupCount();
+    return groupId.y * n.x + groupId.x;
+}
+
+public uint cynnlLinearThreadIndex(uint3 groupId, uint3 groupThreadId, uint groupSize) {
+    return cynnlLinearGroupIndex(groupId) * groupSize + groupThreadId.x;
 }

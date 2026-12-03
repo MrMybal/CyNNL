@@ -21,6 +21,13 @@ struct VkNetworkCreateInfo {
     uint32_t maxInferBatchSize = 0;    // 0 => fallback to maxBatchSize (backward compatible)
     uint32_t maxTrainBatchSize = 0;    // 0 => fallback to maxBatchSize (backward compatible)
     bool enableFusedInference = true;  // Single-pass Encoding+MLP (zero encodedScratchBuf VRAM round-trip)
+
+    // v0.3: frames the host keeps in flight. 0 = no explicit frames: descriptor sets are recycled
+    // implicitly (0.2 behaviour). With N > 0 the host calls beginFrame(slot) once per frame after
+    // waiting for the command buffers recorded N frames earlier (only needed without push descriptors).
+    uint32_t maxFramesInFlight = 0;
+    // v0.3: pipeline cache for this network's kernels (VK_NULL_HANDLE = ExternalVkContext::pipelineCache).
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 };
 
 class VkNetwork {
@@ -35,10 +42,33 @@ public:
 
     static Result<VkNetwork> create(const VkContext& ctx, const VkNetworkCreateInfo& info);
 
+    // Train state of one network, kept on the GPU (v0.3). Step counters and the dynamic loss scale
+    // advance on the GPU, so command buffers can be re-submitted and indirect counts of 0 are no-ops.
+    struct TrainState {
+        float loss = 0.0f;            // loss of the last recorded step
+        float lossScale = 1.0f;       // current (dynamic) loss scale
+        uint32_t goodSteps = 0;       // finite steps since the last scale change
+        uint64_t mlpStep = 0;         // optimizer steps applied (MLP)
+        uint64_t encodingStep = 0;    // optimizer steps applied (encoding)
+        uint32_t lastSampleCount = 0; // samples of the last step (after clamping)
+        uint32_t skippedSteps = 0;    // steps skipped because of non-finite gradients
+        bool lastStepApplied = false; // false: no samples or non-finite gradients
+    };
+
+    // Synchronisation contract (v0.3): every record* call starts with an execution + memory barrier
+    // from all prior compute/transfer work, so consecutive calls on one queue need no host barrier.
+    // Outputs read by later host passes still need the host's own barrier. All record* calls return
+    // a Status: an invalid networkId, count slice or training on an inference-only network is refused
+    // without recording anything.
+    // When maxFramesInFlight > 0: call once per frame, after the frame that last used `frameSlot`
+    // has completed (frameSlot is taken modulo maxFramesInFlight).
+    void beginFrame(uint32_t frameSlot) noexcept;
+    [[nodiscard]] uint32_t maxFramesInFlight() const noexcept;
+
     // -----------------------------------------------------------------------
     // Command-buffer recording API (zero ownership of VkDevice / VkQueue)
     // -----------------------------------------------------------------------
-    void recordEncode(VkCommandBuffer cmd,
+    Status recordEncode(VkCommandBuffer cmd,
                       BufferSlice inBuf,
                       BufferSlice encodedOutBuf,
                       uint32_t sampleCount,
@@ -46,21 +76,21 @@ public:
                       uint32_t networkId = 0);
 
     // Pure MLP inference (takes pre-encoded input buffer; ideal for isolated MLP benchmarks)
-    void recordInferMlpOnly(VkCommandBuffer cmd,
+    Status recordInferMlpOnly(VkCommandBuffer cmd,
                             BufferSlice encodedInBuf,
                             BufferSlice outBuf,
                             uint32_t sampleCount,
                             bool useEmaWeights = true,
                             uint32_t networkId = 0);
 
-    void recordInfer(VkCommandBuffer cmd,
+    Status recordInfer(VkCommandBuffer cmd,
                      BufferSlice inBuf,
                      BufferSlice outBuf,
                      uint32_t sampleCount,
                      bool useEmaWeights = true,
                      uint32_t networkId = 0);
 
-    void recordInferIndirect(VkCommandBuffer cmd,
+    Status recordInferIndirect(VkCommandBuffer cmd,
                              BufferSlice inBuf,
                              BufferSlice outBuf,
                              BufferSlice indirectCountBuf,
@@ -68,13 +98,13 @@ public:
                              bool useEmaWeights = true,
                              uint32_t networkId = 0);
 
-    void recordTrainStep(VkCommandBuffer cmd,
+    Status recordTrainStep(VkCommandBuffer cmd,
                          BufferSlice trainInBuf,
                          BufferSlice trainTargetBuf,
                          uint32_t sampleCount,
                          uint32_t networkId = 0);
 
-    void recordTrainStepIndirect(VkCommandBuffer cmd,
+    Status recordTrainStepIndirect(VkCommandBuffer cmd,
                                  BufferSlice trainInBuf,
                                  BufferSlice trainTargetBuf,
                                  BufferSlice indirectCountBuf,
@@ -86,7 +116,13 @@ public:
     // -----------------------------------------------------------------------
     Status uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuNetwork& cpuNet);
     Status downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork& cpuNet) const;
-    Result<float> readLastLoss(VkQueue queue, VkCommandPool cmdPool) const;
+    Result<float> readLastLoss(VkQueue queue, VkCommandPool cmdPool) const; // last trained network
+
+    // Synchronous state readback (submits a host barrier and waits).
+    Result<TrainState> readTrainState(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId = 0) const;
+    Result<uint64_t> readStepCount(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId = 0) const;
+    // Asynchronous: copies the 4-byte loss of `networkId` into `dst` (barriers included).
+    Status recordLossReadback(VkCommandBuffer cmd, BufferSlice dst, uint32_t networkId = 0) const;
 
     // -----------------------------------------------------------------------
     // Read-only BufferSlice accessors for zero-copy inline Slang shaders
@@ -120,7 +156,8 @@ public:
     [[nodiscard]] uint32_t maxInferBatchSize() const noexcept;
     [[nodiscard]] uint32_t maxTrainBatchSize() const noexcept;
     [[nodiscard]] uint64_t allocatedDeviceMemoryBytes() const noexcept;
-    [[nodiscard]] BufferSlice lossBuffer() const noexcept;
+    [[nodiscard]] BufferSlice lossBuffer(uint32_t networkId = 0) const noexcept;       // 4 bytes, float
+    [[nodiscard]] BufferSlice trainStateBuffer(uint32_t networkId = 0) const noexcept; // 256 bytes, see TrainState
 
 private:
     struct Impl;

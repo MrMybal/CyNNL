@@ -55,13 +55,15 @@ struct CoopMatPC {
     uint needDEncoded;
     uint splitK;
     uint indirectCountOffsetU32;
-    uint pad0;
+    uint layerStrideSamples; // rows per layer plane in the activation caches (>= maxSamples, 32-aligned)
     float lossEpsilon;
     float huberDelta;
-    float lossScale;
+    float lossScale;         // unused since 0.3: read from the train state (dynamic loss scale)
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
+    uint actStride;          // halves per sample row: max(hidden, align16(outputDim), 16)
+    uint pad1;
 };
 
 [[vk::push_constant]]
@@ -95,7 +97,7 @@ groupshared half sPong[32 * 128];
 #endif
 
 uint actHalfStride() {
-    return max(pc.hiddenWidth, 16u);
+    return pc.actStride;
 }
 
 void addMlpGrad(uint idx, float delta) {
@@ -179,7 +181,7 @@ public void mainInferCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThread
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
@@ -306,7 +308,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
@@ -314,7 +316,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
     uint lane = ltid.x;
     uint aStride = actHalfStride();
     uint stride = max(pc.paddedInputDim, aStride);
-    uint layerPlane = pc.maxSamples * aStride;
+    uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -330,7 +332,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
         float v = (s < count && col < pc.inputDim) ? gEncodedIn[s * pc.inputDim + col] : 0.0;
         half hv = half(v);
         sBuf[row * stride + col] = hv;
-        if (s < pc.maxSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
+        if (s < pc.layerStrideSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -352,7 +354,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
             half hPre = half(pre);
             half hPost = half(post);
             sBuf[sIdx] = hPost;
-            if (s < pc.maxSamples) {
+            if (s < pc.layerStrideSamples) {
                 uint cacheIdx = l * layerPlane + s * aStride + col;
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
@@ -369,7 +371,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
         float v = (s < count && col < pc.inputDim) ? gEncodedIn[s * pc.inputDim + col] : 0.0;
         half hv = half(v);
         sPing[row * stride + col] = hv;
-        if (s < pc.maxSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
+        if (s < pc.layerStrideSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -414,7 +416,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
             half hPost = half(post);
             if (pingIsSrc) sPong[sIdx] = hPost;
             else           sPing[sIdx] = hPost;
-            if (s < pc.maxSamples) {
+            if (s < pc.layerStrideSamples) {
                 uint cacheIdx = l * layerPlane + s * aStride + col;
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
@@ -435,7 +437,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
@@ -443,7 +445,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     uint lane = ltid.x;
     uint aStride = actHalfStride();
     uint stride = max(pc.paddedInputDim, aStride);
-    uint layerPlane = pc.maxSamples * aStride;
+    uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -457,7 +459,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 
     float sampleLoss = 0.0;
     float invN = (count > 0u) ? (1.0 / float(count * pc.outputDim)) : 0.0;
-    float gradNorm = invN * pc.lossScale;
+    float gradNorm = invN * asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
 
     for (uint o = 0u; o < lastMeta.paddedOut; ++o) {
         float dPre = 0.0;
@@ -519,14 +521,14 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 #else
         sPing[lane * stride + o] = hDPre;
 #endif
-        if (s < pc.maxSamples) {
+        if (s < pc.layerStrideSamples) {
             gDPreActsHalf[lastLayer * layerPlane + s * aStride + o] = hDPre;
         }
     }
 
     float warpLoss = WaveActiveSum(sampleLoss);
     if (lane == 0u && warpLoss != 0.0) {
-        cynnlAtomicAddFloat(gLossAccumU32, 0u, warpLoss);
+        cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, warpLoss);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -556,7 +558,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 }
                 half hDPre = half(dPrePrev);
                 sBuf[sIdx] = hDPre;
-                if (smpl < pc.maxSamples) {
+                if (smpl < pc.layerStrideSamples) {
                     gDPreActsHalf[prevL * layerPlane + smpl * aStride + col] = hDPre;
                 }
             }
@@ -623,7 +625,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 half hDPre = half(dPrePrev);
                 if (pingIsSrc) sPong[sIdx] = hDPre;
                 else           sPing[sIdx] = hDPre;
-                if (smpl < pc.maxSamples) {
+                if (smpl < pc.layerStrideSamples) {
                     gDPreActsHalf[prevL * layerPlane + smpl * aStride + col] = hDPre;
                 }
             }
@@ -699,7 +701,7 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     }
 
     uint aStride = actHalfStride();
-    uint layerPlane = pc.maxSamples * aStride;
+    uint layerPlane = pc.layerStrideSamples * aStride;
     uint dPreLayerBase = layerIdx * layerPlane;
     uint inLayerBase = (layerIdx > 0u) ? ((layerIdx - 1u) * layerPlane) : 0u;
     uint inStride = (layerIdx > 0u) ? aStride : pc.paddedInputDim;

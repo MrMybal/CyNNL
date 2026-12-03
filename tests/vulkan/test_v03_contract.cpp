@@ -1,0 +1,381 @@
+// Copyright (c) 2026 CyNNL Contributors
+// SPDX-License-Identifier: MIT
+//
+// v0.3 integration contract: GPU-side step state, zero-sample steps, unaligned indirect counts,
+// dispatch folding, descriptor arena without push descriptors, CoopMat with outputDim > hidden,
+// argument validation.
+
+#include <doctest/doctest.h>
+
+#include "cynnl/core/network.hpp"
+#include "cynnl/vk/compute_kernel.hpp"
+#include "cynnl/vk/headless_host.hpp"
+#include "cynnl/vk/network.hpp"
+#include "vk_test_harness.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+using namespace cynnl;
+using namespace cynnl::vk;
+using namespace cynnl::vk::test;
+
+namespace {
+
+NetworkConfig makeGridConfig(uint32_t hidden = 32, uint32_t outputDim = 3) {
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeGrid2D(4, 2, 4, 1.8f);
+    cfg.mlp.hiddenWidth = hidden;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = outputDim;
+    cfg.mlp.hiddenActivation = Activation::ReLU;
+    cfg.mlp.outputActivation = Activation::None;
+    cfg.loss = LossType::L2;
+    cfg.optimizer.type = OptimizerType::Adam;
+    cfg.optimizer.learningRate = 2e-2f;
+    cfg.optimizer.encodingLearningRate = 3e-2f;
+    cfg.optimizer.epsilon = 1e-8f;
+    cfg.optimizer.lossScale = 128.0f;
+    cfg.ema.enabled = true;
+    cfg.ema.decay = 0.95f;
+    cfg.seed = 7;
+    return cfg;
+}
+
+void makeData(uint32_t n, uint32_t outputDim, std::vector<float>& in, std::vector<float>& tgt, uint64_t seed) {
+    in.resize(static_cast<size_t>(n) * 2);
+    tgt.resize(static_cast<size_t>(n) * outputDim);
+    Rng rng(seed);
+    for (uint32_t i = 0; i < n; ++i) {
+        const float u = rng.nextUniform(0.02f, 0.98f);
+        const float v = rng.nextUniform(0.02f, 0.98f);
+        in[i * 2 + 0] = u;
+        in[i * 2 + 1] = v;
+        for (uint32_t o = 0; o < outputDim; ++o) {
+            tgt[static_cast<size_t>(i) * outputDim + o] =
+                0.5f + 0.4f * std::sin(6.283185f * (u + 0.1f * static_cast<float>(o))) * std::cos(3.141592f * v);
+        }
+    }
+}
+
+std::vector<float> readFloats(const GpuBuffer& buf, size_t count) {
+    std::vector<float> out(count);
+    REQUIRE(buf.downloadHost(out.data(), count * sizeof(float)).ok());
+    return out;
+}
+
+float maxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+    float m = 0.0f;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("Vulkan v0.3: GPU step state, zero-sample steps are bit-exact no-ops") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    const NetworkConfig cfg = makeGridConfig();
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpuNet = cpuRes.value();
+
+    constexpr uint32_t N = 256;
+    VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+    auto vkRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& vkNet = vkRes.value();
+    REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 11);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+    const std::vector<uint32_t> zeroCount = {0u, 0u, 0u, 0u};
+    auto zeroCountBuf = h.makeHostStorageBuffer(zeroCount, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+    // 5 real steps, recorded in ONE command buffer (successive calls rely on the entry barriers).
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        for (int i = 0; i < 5; ++i) {
+            CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+        }
+    }).ok());
+    for (int i = 0; i < 5; ++i) cpuNet.trainStep(inputs, targets, N);
+
+    auto st5 = vkNet.readTrainState(h.queue(), h.commandPool());
+    REQUIRE(st5.ok());
+    CHECK(st5.value().mlpStep == 5u);
+    CHECK(st5.value().encodingStep == 5u);
+    CHECK(st5.value().lastStepApplied);
+    CHECK(st5.value().lastSampleCount == N);
+    CHECK(cpuNet.mlpOptimStates()[0].step == 5u);
+
+    auto snapA = CpuNetwork::create(cfg);
+    REQUIRE(snapA.ok());
+    REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), snapA.value()).ok());
+    CHECK(snapA.value().mlpOptimStates()[0].step == 5u);
+
+    // 10 zero-sample steps: 5 direct (sampleCount = 0) + 5 indirect (count buffer = 0).
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        for (int i = 0; i < 5; ++i) {
+            CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), 0u).ok());
+            CHECK(vkNet.recordTrainStepIndirect(cmd, inBuf.slice(), tgtBuf.slice(),
+                                                zeroCountBuf.slice(0, 4), N).ok());
+        }
+    }).ok());
+
+    auto st15 = vkNet.readTrainState(h.queue(), h.commandPool());
+    REQUIRE(st15.ok());
+    CHECK(st15.value().mlpStep == 5u);
+    CHECK(st15.value().encodingStep == 5u);
+    CHECK_FALSE(st15.value().lastStepApplied);
+    CHECK(st15.value().lastSampleCount == 0u);
+
+    auto snapB = CpuNetwork::create(cfg);
+    REQUIRE(snapB.ok());
+    REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), snapB.value()).ok());
+    CHECK(std::memcmp(snapA.value().mlpMasterParams().data(), snapB.value().mlpMasterParams().data(),
+                      snapA.value().mlpMasterParams().size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(snapA.value().mlpEmaParams().data(), snapB.value().mlpEmaParams().data(),
+                      snapA.value().mlpEmaParams().size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(snapA.value().encMasterParams().data(), snapB.value().encMasterParams().data(),
+                      snapA.value().encMasterParams().size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(snapA.value().mlpOptimStates()[0].m.data(), snapB.value().mlpOptimStates()[0].m.data(),
+                      snapA.value().mlpOptimStates()[0].m.size() * sizeof(float)) == 0);
+    CHECK(snapB.value().mlpOptimStates()[0].step == 5u);
+
+    // The GPU still tracks the CPU after the no-op steps (Adam bias correction uses the GPU step).
+    float cpuLoss = 0.0f;
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+    }).ok());
+    cpuLoss = cpuNet.trainStep(inputs, targets, N);
+    auto gl = vkNet.readLastLoss(h.queue(), h.commandPool());
+    REQUIRE(gl.ok());
+    CHECK(std::fabs(gl.value() - cpuLoss) < 2e-3f);
+    auto st16 = vkNet.readStepCount(h.queue(), h.commandPool());
+    REQUIRE(st16.ok());
+    CHECK(st16.value() == 6u);
+
+    // Asynchronous loss readback into a host buffer.
+    auto lossDst = h.makeEmptyHostStorageBuffer(16);
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK(vkNet.recordLossReadback(cmd, lossDst.slice(0, 4)).ok());
+        h.ctx().barrierToHost(cmd);
+    }).ok());
+    CHECK(readFloats(lossDst, 1)[0] == gl.value());
+    CHECK(vkNet.lossBuffer().size == sizeof(float));
+    CHECK(vkNet.trainStateBuffer().size == 256u);
+}
+
+TEST_CASE("Vulkan v0.3: indirect count at an unaligned offset and dispatch folding") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    const NetworkConfig cfg = makeGridConfig(32, 3);
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpuNet = cpuRes.value();
+
+    constexpr uint32_t N = 4096;
+    for (bool fused : {true, false}) {
+        CAPTURE(fused);
+        VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+        vci.enableFusedInference = fused;
+        auto vkRes = VkNetwork::create(h.ctx(), vci);
+        REQUIRE(vkRes.ok());
+        auto& vkNet = vkRes.value();
+        REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+
+        std::vector<float> inputs, targets;
+        makeData(N, 3, inputs, targets, 23);
+        auto inBuf = h.makeHostStorageBuffer(inputs);
+        auto outRef = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+        auto outInd = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+        auto outFold = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+        auto outFoldInd = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+        // Count at byte offset 12: not a multiple of minStorageBufferOffsetAlignment.
+        const std::vector<uint32_t> counts = {0xDEADu, 0xBEEFu, 7u, N - 5u, 0u, 0u, 0u, 0u};
+        auto countBuf = h.makeHostStorageBuffer(counts, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outRef.slice(), N).ok());
+            CHECK(vkNet.recordInferIndirect(cmd, inBuf.slice(), outInd.slice(), countBuf.slice(12, 4), N).ok());
+            h.ctx().barrierToHost(cmd);
+        }).ok());
+
+        // Folding: pretend the device only allows 4 workgroups in X.
+        setMaxGroupCountXOverrideForTesting(4u);
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outFold.slice(), N).ok());
+            CHECK(vkNet.recordInferIndirect(cmd, inBuf.slice(), outFoldInd.slice(), countBuf.slice(12, 4), N).ok());
+            h.ctx().barrierToHost(cmd);
+        }).ok());
+        setMaxGroupCountXOverrideForTesting(0u);
+
+        const auto ref = readFloats(outRef, N * 3);
+        const auto ind = readFloats(outInd, N * 3);
+        const auto fold = readFloats(outFold, N * 3);
+        const auto foldInd = readFloats(outFoldInd, N * 3);
+        const size_t valid = static_cast<size_t>(N - 5u) * 3u;
+        CHECK(maxAbsDiff(std::vector<float>(ref.begin(), ref.begin() + valid),
+                         std::vector<float>(ind.begin(), ind.begin() + valid)) == 0.0f);
+        // Samples past the indirect count are untouched (zero-initialised buffer).
+        bool tailUntouched = true;
+        for (size_t i = valid; i < ind.size(); ++i) tailUntouched = tailUntouched && (ind[i] == 0.0f);
+        CHECK(tailUntouched);
+        CHECK(maxAbsDiff(ref, fold) == 0.0f);
+        CHECK(maxAbsDiff(ind, foldInd) == 0.0f);
+    }
+
+    const auto f = foldGroupCount(h.ctx().limits(), 100000u);
+    CHECK(static_cast<uint64_t>(f[0]) * f[1] >= 100000u);
+    CHECK(f[0] <= h.ctx().limits().maxComputeWorkGroupCount[0]);
+    const auto z = foldGroupCount(h.ctx().limits(), 0u);
+    CHECK(z[0] == 0u);
+}
+
+TEST_CASE("Vulkan v0.3: descriptor arena without push descriptors (1000+ distinct calls, 3 frames in flight)") {
+    HeadlessHostOptions opt{};
+    opt.features.pushDescriptor = false;
+    auto hostRes = HeadlessHost::create(opt);
+    REQUIRE_MESSAGE(hostRes.ok(), hostRes.status().message);
+    auto& host = *hostRes.value();
+    CHECK_FALSE(host.ctx().capabilities().supportsPushDescriptor);
+
+    const NetworkConfig cfg = makeGridConfig(32, 3);
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpuNet = cpuRes.value();
+
+    constexpr uint32_t kCalls = 1200;
+    constexpr uint32_t kPer = 64; // samples per call; 64 * 3 * 4 = 768 B: every offset is 256-aligned
+    VkNetworkCreateInfo vci{cfg, kPer, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+    vci.maxFramesInFlight = 3;
+    auto vkRes = VkNetwork::create(host.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& vkNet = vkRes.value();
+    CHECK(vkNet.maxFramesInFlight() == 3u);
+    REQUIRE(vkNet.uploadFromCpu(host.queue(), host.commandPool(), cpuNet).ok());
+
+    std::vector<float> inputs, targets;
+    makeData(kCalls * kPer, 3, inputs, targets, 99);
+    auto makeBuf = [&](const std::vector<float>& d) {
+        auto r = GpuBuffer::create(host.ctx(), d.size() * sizeof(float),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        REQUIRE(r.ok());
+        auto b = std::move(r.value());
+        REQUIRE(b.uploadHost(d.data(), d.size() * sizeof(float)).ok());
+        return b;
+    };
+    auto inBuf = makeBuf(inputs);
+    auto outBuf = makeBuf(std::vector<float>(static_cast<size_t>(kCalls) * kPer * 3, 0.0f));
+
+    // 3 frames, 400 distinct (offset) bindings each, one command buffer per frame.
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        vkNet.beginFrame(frame);
+        REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+            for (uint32_t c = frame * (kCalls / 3); c < (frame + 1) * (kCalls / 3); ++c) {
+                const BufferSlice in = inBuf.slice(static_cast<VkDeviceSize>(c) * kPer * 2 * sizeof(float),
+                                                   kPer * 2 * sizeof(float));
+                const BufferSlice out = outBuf.slice(static_cast<VkDeviceSize>(c) * kPer * 3 * sizeof(float),
+                                                     kPer * 3 * sizeof(float));
+                CHECK(vkNet.recordInfer(cmd, in, out, kPer).ok());
+            }
+            host.ctx().barrierToHost(cmd);
+        }).ok());
+    }
+
+    std::vector<float> gpu(static_cast<size_t>(kCalls) * kPer * 3);
+    REQUIRE(outBuf.downloadHost(gpu.data(), gpu.size() * sizeof(float)).ok());
+    std::vector<float> cpu(gpu.size());
+    cpuNet.infer(inputs, cpu, kCalls * kPer, true);
+    CHECK(maxAbsDiff(cpu, gpu) < 2e-2f);
+    CHECK(host.validationErrorCount() == 0u);
+}
+
+TEST_CASE("Vulkan v0.3: CoopMat training with outputDim > hiddenWidth") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    if (!h.ctx().capabilities().canUseCoopMat16x16x16 || !h.ctx().capabilities().coopMatSupportsFp32Accum) {
+        MESSAGE("CoopMat training unsupported on this device: skipped");
+        return;
+    }
+
+    NetworkConfig cfg = makeGridConfig(16, 32); // align16(out) = 32 > hidden = 16
+    cfg.optimizer.learningRate = 1e-2f;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpuNet = cpuRes.value();
+
+    constexpr uint32_t N = 512;
+    VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuCoopMat, ExecutionBackend::GpuCoopMat};
+    auto vkRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& vkNet = vkRes.value();
+    REQUIRE(vkNet.activeTrainBackend() == ExecutionBackend::GpuCoopMat);
+    REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+
+    std::vector<float> inputs, targets;
+    makeData(N, 32, inputs, targets, 5);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+
+    float cpuLoss = 0.0f;
+    float gpuLoss = 0.0f;
+    for (int step = 0; step < 8; ++step) {
+        cpuLoss = cpuNet.trainStep(inputs, targets, N);
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+        }).ok());
+        auto gl = vkNet.readLastLoss(h.queue(), h.commandPool());
+        REQUIRE(gl.ok());
+        gpuLoss = gl.value();
+    }
+    INFO("cpuLoss=" << cpuLoss << " gpuLoss=" << gpuLoss);
+    CHECK(std::isfinite(gpuLoss));
+    CHECK(std::fabs(cpuLoss - gpuLoss) < 1.5e-2f + 0.05f * cpuLoss);
+
+    auto outBuf = h.makeEmptyHostStorageBuffer(N * 32 * sizeof(float));
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), N).ok());
+        h.ctx().barrierToHost(cmd);
+    }).ok());
+    std::vector<float> cpuOut(N * 32);
+    auto dl = CpuNetwork::create(cfg);
+    REQUIRE(dl.ok());
+    REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), dl.value()).ok());
+    dl.value().infer(inputs, cpuOut, N, true);
+    CHECK(maxAbsDiff(cpuOut, readFloats(outBuf, N * 32)) < 5e-2f);
+}
+
+TEST_CASE("Vulkan v0.3: argument validation") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    NetworkConfig cfg = makeGridConfig();
+    cfg.networkCount = 2;
+    VkNetworkCreateInfo vci{cfg, 64, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+    vci.enableTraining = false;
+    auto vkRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& vkNet = vkRes.value();
+
+    auto inBuf = h.makeEmptyHostStorageBuffer(64 * 2 * sizeof(float));
+    auto outBuf = h.makeEmptyHostStorageBuffer(64 * 3 * sizeof(float));
+    auto countBuf = h.makeEmptyHostStorageBuffer(16);
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK_FALSE(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), 64, true, 2).ok());
+        CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), 64, true, 1).ok());
+        CHECK_FALSE(vkNet.recordTrainStep(cmd, inBuf.slice(), outBuf.slice(), 64).ok());
+        CHECK_FALSE(vkNet.recordInferIndirect(cmd, inBuf.slice(), outBuf.slice(), countBuf.slice(2, 4), 64).ok());
+    }).ok());
+
+    NetworkConfig qat = makeGridConfig();
+    qat.qat.enabled = true;
+    VkNetworkCreateInfo qci{qat, 64};
+    CHECK_FALSE(VkNetwork::create(h.ctx(), qci).ok());
+}

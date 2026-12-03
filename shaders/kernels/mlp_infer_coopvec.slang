@@ -97,7 +97,8 @@ CoopVec<half, 16> evalCoopVecDirect<int HidN>(uint inBase, CynnlActivationParams
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferCoopVec(uint3 tid : SV_DispatchThreadID) {
+public void mainInferCoopVec(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
