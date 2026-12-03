@@ -41,6 +41,7 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 
 - **GPU quantization-aware training:** `cfg.qat.enabled` now trains on the GPU with the reference scheme (per-row fake-quantized weights, optional per-sample fake-quantized layer inputs, straight-through estimator), on the FP16 training kernels; the Slang helpers `cynnlFakeQuant` & co. expose it.
 - **`VkNetworkCreateInfo::deterministicReductions`:** the loss and MLP gradients are summed from per-workgroup / per-split partials in a fixed order, so identical inputs give bit-identical MLP updates.
+- **Fixed hidden width MLP evaluators** (`cynnlMlpEvalFp16W<W>`, `cynnlMlpEvalDp4aW<W>` and their `Auto` dispatchers), used by the FP16/DP4a inference kernels and the inline evaluators, with the hidden width as a specialization constant of `VkNetwork`'s pipelines: bit-identical outputs, FP16 inference 1.2x to 7x faster and DP4a up to 2x on an RTX 3090 ([details](docs/inline-eval.md)). `ComputeKernelDesc::specializationConstants` exposes specialization to consumer kernels.
 - **Cooperative vector inference up to 64 outputs** (`cynnlMlpEvalCoopVecOut<HidN, OutN>`, fused, unfused and inline).
 - FP16 backward split into a per-sample pass and a split-K dW pass (about 1.6x faster training steps at 16K-32K samples on an RTX 3090), cooperative-matrix shared memory padded against bank conflicts (fused CoopMat inference up to 1.4x faster), and the fused CoopVec encoding buffer fits the 16 KB Vulkan minimum.
 
