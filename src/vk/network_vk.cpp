@@ -22,6 +22,7 @@
 #include "mlp_infer_fused_fp16_spv.hpp"
 #include "mlp_train_bwd_dw_coopmat_atomicf32_spv.hpp"
 #include "mlp_train_bwd_dw_coopmat_spv.hpp"
+#include "mlp_train_bwd_dw_fp16_spv.hpp"
 #include "mlp_train_bwd_dx_coopmat_spv.hpp"
 #include "mlp_train_bwd_dx_coopmat_w64_spv.hpp"
 #include "mlp_train_bwd_fp16_spv.hpp"
@@ -469,6 +470,7 @@ struct VkNetwork::Impl {
     ComputeKernel pipeInferDp4a;
     ComputeKernel pipeTrainFwd;
     ComputeKernel pipeTrainBwd;
+    ComputeKernel pipeTrainBwdDw;
     ComputeKernel pipeOptimAdamEma;
     ComputeKernel pipeScanNonFinite;
     ComputeKernel pipeBeginStep;
@@ -1169,10 +1171,18 @@ struct VkNetwork::Impl {
             {
                 CYNNL_TRY(bindKernel(pipeTrainBwd, cmd, trainBufs, tpc, BindingHint::Transient));
                 if (isIndirect) {
-                    tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 32);
+                    tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 16); // wgSize = 32
                 } else {
-                    cynnl::vk::dispatchLinear(*ctx, cmd, (effectiveDirectCount + 15u) / 16u);
+                    cynnl::vk::dispatchLinear(*ctx, cmd, (effectiveDirectCount + 31u) / 32u);
                 }
+            }
+            ctx->barrierComputeToCompute(cmd);
+            { // Split-K dW & dB: 32x32 tiles x (layers * splitK), >= 256 samples per group
+                CYNNL_TRY(bindKernel(pipeTrainBwdDw, cmd, trainBufs, tpc, BindingHint::Transient));
+                const uint32_t splitK = isIndirect ? 64u : std::clamp((effectiveDirectCount + 255u) / 256u, 1u, 64u);
+                const uint32_t maxOut = std::max(cfg.mlp.hiddenWidth, outputDim);
+                const uint32_t maxIn = std::max(encodedDim, cfg.mlp.hiddenWidth);
+                tbl.vkCmdDispatch(cmd, (maxOut + 31u) / 32u, (maxIn + 31u) / 32u, numLayers * splitK);
             }
             ctx->barrierComputeToCompute(cmd);
         }
@@ -1592,6 +1602,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
                         "mainTrainForward", 10, sizeof(TrainMlpPC)));
         CYNNL_TRY(build(impl->pipeTrainBwd, shaders::getMlpTrainBwdFp16Spv(),
                         "mainTrainBackward", 10, sizeof(TrainMlpPC)));
+        CYNNL_TRY(build(impl->pipeTrainBwdDw, shaders::getMlpTrainBwdDwFp16Spv(),
+                        "mainTrainBackwardDw", 10, sizeof(TrainMlpPC)));
         CYNNL_TRY(build(impl->pipeOptimAdamEma, shaders::getOptimAdamEmaSpv(),
                         "mainAdamEmaStep", 9, sizeof(OptimStepPC)));
         CYNNL_TRY(build(impl->pipeScanNonFinite, shaders::getOptimScanNonfiniteSpv(),
