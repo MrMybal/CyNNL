@@ -6,11 +6,82 @@
 #include "cynnl/core/network.hpp"
 #include "cynnl/core/serializer.hpp"
 
+#include "cynnl_file_patch.hpp"
+
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <vector>
 
 using namespace cynnl;
+using namespace cynnl::test;
+
+namespace {
+
+std::filesystem::path testDataDir() {
+#ifdef CYNNL_TEST_DATA_DIR
+    return std::filesystem::path(CYNNL_TEST_DATA_DIR);
+#else
+    return std::filesystem::path(__FILE__).parent_path() / "data";
+#endif
+}
+
+std::vector<uint8_t> readAll(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+template <typename T>
+std::vector<T> readPodFile(const std::filesystem::path& p) {
+    const auto raw = readAll(p);
+    std::vector<T> out(raw.size() / sizeof(T));
+    std::memcpy(out.data(), raw.data(), out.size() * sizeof(T));
+    return out;
+}
+
+// Same topology as the checked-in 0.2 fixture (tests/cpu/data/v02_fixture.cynnl).
+NetworkConfig fixtureLikeConfig() {
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeComposite(7, {
+        {0, EncodingConfig::makeHashGrid3D(4, 2, 4, 1.6f, 8)},
+        {3, EncodingConfig::makeSphericalHarmonics(3, true)},
+        {6, EncodingConfig::makeOneBlob(1, 8)}
+    }, true);
+    cfg.mlp.hiddenWidth = 16;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 3;
+    cfg.mlp.hiddenActivation = Activation::SiLU;
+    cfg.mlp.outputActivation = Activation::SafeExp;
+    cfg.loss = LossType::RelativeL2;
+    cfg.ema.enabled = true;
+    cfg.ema.decay = 0.97f;
+    cfg.networkCount = 2;
+    cfg.seed = 999;
+    return cfg;
+}
+
+std::vector<uint8_t> makeValidImage(SaveFlags flags = SaveFlags::FullWithOptim) {
+    auto netRes = CpuNetwork::create(fixtureLikeConfig());
+    REQUIRE(netRes.ok());
+    std::vector<float> in(8 * 7, 0.4f), tgt(8 * 3, 1.0f);
+    (void)netRes.value().trainStep(in, tgt, 8, 1);
+    auto bytes = serializeNetwork(netRes.value(), flags);
+    REQUIRE(bytes.ok());
+    return bytes.value();
+}
+
+void expectRejected(std::vector<uint8_t> bytes, const char* what, bool refresh = true) {
+    if (refresh) {
+        refreshCrcs(bytes);
+    }
+    auto res = deserializeNetwork(bytes);
+    INFO(what << ": " << res.status().message);
+    CHECK_FALSE(res.ok());
+}
+
+} // namespace
 
 TEST_CASE("Binary .cynnl serialization round-trip (FullWithOptim + CRC32 verification)") {
     NetworkConfig cfg;
@@ -105,4 +176,229 @@ TEST_CASE("Binary .cynnl serialization round-trip (FullWithOptim + CRC32 verific
         CHECK_FALSE(badPayload.ok());
         CHECK(badPayload.status().code == StatusCode::ChecksumMismatch);
     }
+}
+
+TEST_CASE("v0.2 fixture (written by the 0.2 serializer) still loads bit-exactly") {
+    const auto dir = testDataDir();
+    const auto fixture = readAll(dir / "v02_fixture.cynnl");
+    REQUIRE(fixture.size() > sizeof(CynnlFileHeader));
+    const auto inputs = readPodFile<float>(dir / "v02_fixture_inputs.bin");
+    const auto expected = readPodFile<float>(dir / "v02_fixture_outputs.bin");
+    REQUIRE(inputs.size() == 16u * 7u);
+    REQUIRE(expected.size() == 16u * 3u);
+
+    auto loadedRes = deserializeNetwork(fixture);
+    INFO(loadedRes.status().message);
+    REQUIRE(loadedRes.ok());
+    const auto& net = loadedRes.value();
+    CHECK(checkCompatible(net.config(), fixtureLikeConfig()).ok());
+
+    std::vector<float> out(16 * 3);
+    net.infer(inputs, out, 16, true, CpuPrecisionMode::Fp32, 1);
+    CHECK(out == expected);
+
+    // The current writer reproduces the 0.2 image byte for byte.
+    auto again = serializeNetwork(net, SaveFlags::FullWithOptim);
+    REQUIRE(again.ok());
+    CHECK(again.value() == fixture);
+
+    // And through the file API.
+    auto fileRes = loadNetworkFromFile(dir / "v02_fixture.cynnl");
+    REQUIRE(fileRes.ok());
+    CHECK(fileRes.value().mlpMasterParams() == net.mlpMasterParams());
+}
+
+TEST_CASE("Forged .cynnl files are rejected without crashing") {
+    const auto valid = makeValidImage();
+    REQUIRE(deserializeNetwork(valid).ok());
+
+    const auto meta = findSection(valid, "META");
+    const auto w32 = findSection(valid, "W32M");
+    const auto w16 = findSection(valid, "W16I");
+    REQUIRE(meta);
+    REQUIRE(w32);
+    REQUIRE(w16);
+
+    { // offset + byteSize overflows 64 bits
+        auto b = valid;
+        auto e = readEntry(b, w32->entryIndex);
+        e.offset = 0xFFFFFFFFFFFFFFC0ull;
+        e.byteSize = 0x80ull;
+        writeEntry(b, w32->entryIndex, e);
+        expectRejected(b, "overflowing offset");
+    }
+    { // huge byteSize
+        auto b = valid;
+        auto e = readEntry(b, w32->entryIndex);
+        e.byteSize = 0xFFFFFFFFFFFFFFFFull;
+        writeEntry(b, w32->entryIndex, e);
+        expectRejected(b, "huge byteSize");
+    }
+    { // section starting inside the section table
+        auto b = valid;
+        auto e = readEntry(b, w32->entryIndex);
+        e.offset = 64;
+        e.byteSize = 32;
+        writeEntry(b, w32->entryIndex, e);
+        expectRejected(b, "offset inside table");
+    }
+    { // misaligned offset
+        auto b = valid;
+        auto e = readEntry(b, w32->entryIndex);
+        e.offset += 4;
+        e.byteSize -= 4;
+        writeEntry(b, w32->entryIndex, e);
+        expectRejected(b, "misaligned offset");
+    }
+    { // overlapping sections
+        auto b = valid;
+        auto e = readEntry(b, w16->entryIndex);
+        e.offset = w32->offset;
+        writeEntry(b, w16->entryIndex, e);
+        expectRejected(b, "overlapping sections");
+    }
+    { // duplicate section tag
+        auto b = valid;
+        auto e = readEntry(b, w16->entryIndex);
+        std::memcpy(e.tag, "W32M", 4);
+        writeEntry(b, w16->entryIndex, e);
+        expectRejected(b, "duplicate tag");
+    }
+    { // unknown section tag
+        auto b = valid;
+        auto e = readEntry(b, w16->entryIndex);
+        std::memcpy(e.tag, "ZZZZ", 4);
+        writeEntry(b, w16->entryIndex, e);
+        expectRejected(b, "unknown tag");
+    }
+    { // truncated META section
+        auto b = valid;
+        auto e = readEntry(b, meta->entryIndex);
+        e.byteSize = 10;
+        writeEntry(b, meta->entryIndex, e);
+        expectRejected(b, "truncated META");
+    }
+    { // truncated file
+        auto b = valid;
+        b.resize(b.size() - 64);
+        expectRejected(b, "truncated file (size fixed up)");
+        expectRejected(valid.size() > 100 ? std::vector<uint8_t>(valid.begin(), valid.begin() + 100) : valid,
+                       "truncated file (no fixup)", false);
+    }
+    { // huge OPTM count: mSize = 2^62 must not allocate
+        auto b = valid;
+        patchSection<uint64_t>(b, "OPTM", 20, 1ull << 62);
+        expectRejected(b, "huge OPTM count");
+    }
+    { // OPTM moment size inconsistent with the topology (but within the section)
+        auto b = valid;
+        patchSection<uint64_t>(b, "OPTM", 28, 0ull);
+        expectRejected(b, "OPTM v size mismatch");
+    }
+    { // inconsistent dimensions: META outputDim
+        auto b = valid;
+        patchSection<uint32_t>(b, "META", 12, 4u);
+        expectRejected(b, "META outputDim");
+    }
+    { // inconsistent dimensions: MLPC hiddenWidth changes the expected weight count
+        auto b = valid;
+        patchSection<uint32_t>(b, "MLPC", 0, 32u);
+        expectRejected(b, "MLPC hiddenWidth vs W32M size");
+    }
+    { // W8QT internal layout
+        auto b = valid;
+        patchSection<uint32_t>(b, "W8QT", 0, 7u);
+        expectRejected(b, "W8QT weightsPerNetwork");
+    }
+    { // missing EPRM (and EEMA), flags consistent with the missing sections
+        auto b = valid;
+        removeSectionEntry(b, "EPRM");
+        removeSectionEntry(b, "EEMA");
+        auto h = readHeader(b);
+        h.flags &= ~static_cast<uint32_t>(SaveFlags::EncodingParams);
+        writeHeader(b, h);
+        refreshCrcs(b);
+        auto res = deserializeNetwork(b);
+        CHECK_FALSE(res.ok());
+        CHECK(res.status().message.find("EPRM") != std::string::npos);
+    }
+    { // header flags disagree with the sections present
+        auto b = valid;
+        removeSectionEntry(b, "OPTM");
+        expectRejected(b, "OPTM flag without section");
+        auto h = readHeader(valid);
+        auto c = valid;
+        h.flags |= 1u << 9;
+        writeHeader(c, h);
+        expectRejected(c, "unknown flag bit");
+    }
+    { // bad enums
+        auto b = valid;
+        patchSection<uint8_t>(b, "MLPC", 12, 42u);
+        expectRejected(b, "hidden activation 42");
+        auto c = valid;
+        patchSection<uint8_t>(c, "META", 24, 99u);
+        expectRejected(c, "loss 99");
+        auto d = valid;
+        patchSection<uint8_t>(d, "ENCD", 0, 77u);
+        expectRejected(d, "encoding type 77");
+    }
+    { // NaN / out-of-range hyperparameters
+        auto b = valid;
+        patchSection<float>(b, "META", 40, std::numeric_limits<float>::quiet_NaN());
+        expectRejected(b, "NaN learningRate");
+        auto c = valid;
+        patchSection<float>(c, "META", 52, 1.5f);
+        expectRejected(c, "beta2 = 1.5");
+        auto d = valid;
+        patchSection<float>(d, "MLPC", 24, -1.0f);
+        expectRejected(d, "softplusBeta < 0");
+    }
+    { // non-zero reserved bytes / padding
+        auto b = valid;
+        auto h = readHeader(b);
+        h.reserved[3] = 1;
+        writeHeader(b, h);
+        expectRejected(b, "header reserved");
+        auto c = valid;
+        patchSection<uint8_t>(c, "META", 73, 1u);
+        expectRejected(c, "META padding");
+    }
+}
+
+TEST_CASE("save rejects flag combinations that cannot be reloaded; save is atomic") {
+    auto netRes = CpuNetwork::create(fixtureLikeConfig());
+    REQUIRE(netRes.ok());
+    const auto& net = netRes.value();
+
+    CHECK_FALSE(serializeNetwork(net, SaveFlags::EncodingParams).ok());
+    CHECK_FALSE(serializeNetwork(net, SaveFlags::Fp32Weights).ok()); // grid needs EncodingParams
+    CHECK_FALSE(serializeNetwork(net, static_cast<SaveFlags>(1u << 12) | SaveFlags::Default).ok());
+    CHECK(serializeNetwork(net, SaveFlags::Fp32Weights | SaveFlags::EncodingParams).ok());
+
+    const auto dir = std::filesystem::temp_directory_path() / "cynnl_atomic_save_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "net.cynnl";
+
+    REQUIRE(saveNetworkToFile(net, path).ok());
+    REQUIRE(saveNetworkToFile(net, path, SaveFlags::FullWithOptim).ok()); // overwrite existing
+    CHECK_FALSE(std::filesystem::exists(dir / "net.cynnl.tmp"));
+    auto loaded = loadNetworkFromFile(path);
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().mlpOptimStates().size() == 2u);
+
+    // Failure leaves no file behind
+    const auto badPath = dir / "missing_dir" / "net.cynnl";
+    const Status st = saveNetworkToFile(net, badPath);
+    CHECK(st.code == StatusCode::IoError);
+    CHECK_FALSE(std::filesystem::exists(badPath));
+
+    // Invalid flags do not touch an existing file
+    CHECK_FALSE(saveNetworkToFile(net, path, SaveFlags::EncodingParams).ok());
+    CHECK(loadNetworkFromFile(path).ok());
+
+    CHECK(loadNetworkFromFile(dir / "does_not_exist.cynnl").status().code == StatusCode::IoError);
+    std::filesystem::remove_all(dir, ec);
 }

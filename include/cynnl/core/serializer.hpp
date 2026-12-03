@@ -13,8 +13,27 @@
 
 namespace cynnl {
 
+// ---------------------------------------------------------------------------
+// .cynnl binary format
+//
+//  * All integers and floats are stored little-endian (the implementation requires a
+//    little-endian host; this is enforced with a static_assert).
+//  * Layout: 64-byte header, section table (sectionCount x 32 bytes), then 64-byte aligned,
+//    non-overlapping section payloads. Every section, the header and the whole payload are
+//    protected by CRC32 (IEEE 802.3).
+//  * formatVersion is a single number: readers require strict equality.
+//  * Readers reject: unknown or duplicate section tags, sections out of bounds / overlapping /
+//    misaligned / inside the table, non-zero reserved bytes, header flags that disagree with
+//    the sections present, invalid configurations (see validateNetworkConfig), parameter
+//    sections whose size does not match the topology, and a missing EPRM section when the
+//    encoding has trainable parameters.
+//
+// For in-memory use (network hand-off between threads, GPU readback, undo stacks) prefer
+// serializeNetwork() / deserializeNetwork(): they never touch the filesystem.
+// ---------------------------------------------------------------------------
 constexpr uint32_t kCynnlFormatVersion = 1u;
 constexpr uint64_t kCynnlSectionAlignment = 64ull;
+constexpr uint64_t kCynnlMaxFileSize = 4ull << 30; // loadNetworkFromFile refuses larger files (4 GiB)
 
 struct CynnlFileHeader {
     char magic[8];           // "CYNNL\0\r\n"
@@ -39,15 +58,23 @@ struct CynnlSectionEntry {
 };
 static_assert(sizeof(CynnlSectionEntry) == 32, "CynnlSectionEntry must be 32 bytes");
 
+// Serializes to a .cynnl byte image. Rejects flag combinations that could not be reloaded:
+// unknown bits, neither Fp32Weights nor Fp16Weights, or no EncodingParams while the encoding
+// has trainable parameters.
 [[nodiscard]] Result<std::vector<uint8_t>> serializeNetwork(
     const CpuNetwork& network, SaveFlags flags = SaveFlags::Default);
 
+// Parses and validates a .cynnl byte image. Never throws; all bounds are checked before
+// any allocation (allocation size is bounded by the input size).
 [[nodiscard]] Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes);
 
+// Atomic save: writes "<path>.tmp", closes and checks the stream, then renames it over
+// `path` (an existing file is replaced). On failure the target is left untouched.
 [[nodiscard]] Status saveNetworkToFile(const CpuNetwork& network,
                                        const std::filesystem::path& path,
                                        SaveFlags flags = SaveFlags::Default);
 
+// Reads the whole file (at most kCynnlMaxFileSize bytes) and calls deserializeNetwork().
 [[nodiscard]] Result<CpuNetwork> loadNetworkFromFile(const std::filesystem::path& path);
 
 } // namespace cynnl
