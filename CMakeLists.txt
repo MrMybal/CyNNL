@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.23)
 
 project(CyNNL
     VERSION 0.2.0
@@ -9,35 +9,69 @@ project(CyNNL
 # ---------------------------------------------------------------------------
 # Options (tests & benchmarks default ON only when CyNNL is the top-level project)
 # ---------------------------------------------------------------------------
-set(_cynnl_is_top_level OFF)
-if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
-    set(_cynnl_is_top_level ON)
-endif()
+option(CYNNL_ENABLE_VULKAN       "Build Vulkan 1.3 + Slang runtime (cynnl_vk)"             ON)
+option(CYNNL_BUILD_TESTS         "Build unit and parity tests"                              ${PROJECT_IS_TOP_LEVEL})
+option(CYNNL_BUILD_BENCHMARKS    "Build Vulkan benchmarks (requires Vulkan)"                ${PROJECT_IS_TOP_LEVEL})
+option(CYNNL_WARNINGS_AS_ERRORS  "Treat compiler warnings as errors on CyNNL targets (/WX, -Werror)" OFF)
 
-option(CYNNL_ENABLE_VULKAN    "Build Vulkan 1.3 + Slang runtime (cynnl_vk)" ON)
-option(CYNNL_BUILD_TESTS      "Build unit and parity tests"                 ${_cynnl_is_top_level})
-option(CYNNL_BUILD_BENCHMARKS "Build Vulkan benchmarks (requires Vulkan)"   ${_cynnl_is_top_level})
+set(CYNNL_SANITIZE "" CACHE STRING
+    "Sanitizers for CyNNL targets and tests on GCC/Clang: empty, 'address;undefined' or 'thread'")
+set_property(CACHE CYNNL_SANITIZE PROPERTY STRINGS "" "address;undefined" "address" "undefined" "thread")
 
 set(CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public"
     CACHE PATH "Directory containing CyNNL public inline Slang modules (import cynnl;)")
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# Global language settings only when CyNNL drives the build; as a subproject the
+# C++20 requirement is carried by target_compile_features() on each target.
+if(PROJECT_IS_TOP_LEVEL)
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FetchDeps)
 
 # ---------------------------------------------------------------------------
-# Warning / optimization flags helper
+# Sanitizers (GCC/Clang only)
+# ---------------------------------------------------------------------------
+set(_cynnl_sanitize_flags "")
+if(CYNNL_SANITIZE)
+    if(MSVC)
+        message(WARNING "CyNNL: CYNNL_SANITIZE='${CYNNL_SANITIZE}' is only supported with GCC/Clang; ignored.")
+    else()
+        string(REPLACE ";" "," _cynnl_sanitize_list "${CYNNL_SANITIZE}")
+        set(_cynnl_sanitize_flags -fsanitize=${_cynnl_sanitize_list} -fno-omit-frame-pointer)
+        if("undefined" IN_LIST CYNNL_SANITIZE)
+            list(APPEND _cynnl_sanitize_flags -fno-sanitize-recover=undefined)
+        endif()
+        message(STATUS "CyNNL: sanitizers enabled: ${_cynnl_sanitize_list}")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Warning / optimization flags helper (everything PRIVATE: nothing leaks to consumers)
 # ---------------------------------------------------------------------------
 function(cynnl_configure_target target_name)
     if(MSVC)
-        target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus /MP)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus)
+        if(CMAKE_GENERATOR MATCHES "Visual Studio")
+            target_compile_options(${target_name} PRIVATE /MP)
+        endif()
+        if(CYNNL_WARNINGS_AS_ERRORS)
+            target_compile_options(${target_name} PRIVATE /WX)
+        endif()
         target_compile_definitions(${target_name} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     else()
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+        if(CYNNL_WARNINGS_AS_ERRORS)
+            target_compile_options(${target_name} PRIVATE -Werror)
+        endif()
+    endif()
+    if(_cynnl_sanitize_flags)
+        target_compile_options(${target_name} PRIVATE ${_cynnl_sanitize_flags})
+        target_link_options(${target_name} PRIVATE ${_cynnl_sanitize_flags})
     endif()
 endfunction()
 
@@ -63,6 +97,7 @@ target_include_directories(cynnl_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_compile_features(cynnl_core PUBLIC cxx_std_20)
 
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)

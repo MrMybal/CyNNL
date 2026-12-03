@@ -356,6 +356,7 @@ target_link_libraries(cynnl_vk
         cynnl::core
         volk
 )
+target_compile_features(cynnl_vk PUBLIC cxx_std_20)
 
 set_target_properties(cynnl_vk PROPERTIES
     CYNNL_PUBLIC_SLANG_DIR "${PROJECT_SOURCE_DIR}/shaders/public"
