@@ -90,6 +90,7 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_convergence_2d_3d.cpp
         tests/cpu/test_qat_ema.cpp
         tests/cpu/test_serializer.cpp
+        tests/cpu/test_types.cpp
     )
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
     cynnl_configure_target(cynnl-tests-cpu)

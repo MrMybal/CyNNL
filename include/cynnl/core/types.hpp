@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -24,22 +25,29 @@ enum class StatusCode : uint32_t {
     ChecksumMismatch,
     IoError,
     Unsupported,
-    OutOfRange
+    OutOfRange,
+    DeviceError // A Vulkan call failed; Status::vkResult carries the raw VkResult (appended in 0.3)
 };
 
 struct Status {
     StatusCode code = StatusCode::Ok;
     std::string message;
+    int32_t vkResult = 0; // Raw VkResult when code == DeviceError, 0 otherwise
 
     [[nodiscard]] bool ok() const noexcept { return code == StatusCode::Ok; }
     explicit operator bool() const noexcept { return ok(); }
 
-    static Status success() { return {}; }
-    static Status error(StatusCode c, std::string msg) { return {c, std::move(msg)}; }
+    [[nodiscard]] static Status success() { return {}; }
+    [[nodiscard]] static Status error(StatusCode c, std::string msg) { return {c, std::move(msg)}; }
+    [[nodiscard]] static Status deviceError(int32_t vkResultCode, std::string msg) {
+        return {StatusCode::DeviceError, std::move(msg), vkResultCode};
+    }
 };
 
+// Value-or-error. Discarding a Result is a compile-time warning; calling value() on an
+// error is a programming bug (asserts in Debug, returns a default-constructed T in Release).
 template <typename T>
-class Result {
+class [[nodiscard]] Result {
 public:
     Result(T value) : status_(Status::success()), hasValue_(true), value_(std::move(value)) {}
     Result(Status err) : status_(std::move(err)), hasValue_(false) {}
@@ -48,9 +56,18 @@ public:
     explicit operator bool() const noexcept { return ok(); }
     [[nodiscard]] const Status& status() const noexcept { return status_; }
 
-    T& value() & { return value_; }
-    const T& value() const& { return value_; }
-    T&& value() && { return std::move(value_); }
+    [[nodiscard]] T& value() & {
+        assert(ok() && "Result::value() called on an error Result");
+        return value_;
+    }
+    [[nodiscard]] const T& value() const& {
+        assert(ok() && "Result::value() called on an error Result");
+        return value_;
+    }
+    [[nodiscard]] T&& value() && {
+        assert(ok() && "Result::value() called on an error Result");
+        return std::move(value_);
+    }
 
 private:
     Status status_;
