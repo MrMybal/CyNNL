@@ -383,6 +383,7 @@ add_library(cynnl_vk STATIC
     profiler.cpp
     compute_kernel.cpp
     network_vk.cpp
+    inline_eval.cpp
     ${CYNNL_GENERATED_SHADER_HEADERS}
 )
 add_library(cynnl::vk ALIAS cynnl_vk)

@@ -20,6 +20,39 @@ cynnl_add_slang_shader(
     DEPENDS ${_vk_test_public_deps}
 )
 
+# v0.3 inline inference contract (I6): client kernels over cynnl_inline_eval / cynnl_inline_eval_coopvec
+cynnl_add_slang_shader(
+    NAME inline_eval_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inline_eval_test.slang"
+    ENTRY mainInlineEvalFp16
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
+    NAME inline_eval_dp4a_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inline_eval_dp4a_test.slang"
+    ENTRY mainInlineEvalDp4a
+    STAGE compute
+    PROFILE spirv_1_6
+    CAPABILITIES sm_6_4
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
+    NAME inline_eval_coopvec_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inline_eval_coopvec_test.slang"
+    ENTRY mainInlineEvalCoopVec
+    STAGE compute
+    PROFILE spirv_1_6
+    CAPABILITIES spvCooperativeVectorNV
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 add_executable(cynnl-tests-vulkan
     main.cpp
     vk_test_harness.cpp
@@ -29,7 +62,11 @@ add_executable(cynnl-tests-vulkan
     test_parity_coop.cpp
     test_v02_fused_inline.cpp
     test_v03_contract.cpp
+    test_v03_inline_eval.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
+    "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
+    "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
+    "${_vk_test_gen_dir}/inline_eval_coopvec_test_spv.hpp"
 )
 
 target_include_directories(cynnl-tests-vulkan
