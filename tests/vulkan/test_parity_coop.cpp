@@ -20,15 +20,18 @@ TEST_CASE("GPU vs CPU parity: GpuCoopMat & GpuCoopVec Inference (Direct + Indire
     REQUIRE_MESSAGE(h.ok(), h.initError());
     const auto& caps = h.ctx().capabilities();
 
-    const uint32_t widths[] = {16u, 32u, 64u, 128u};
-    const Activation acts[] = {Activation::ReLU, Activation::SiLU, Activation::HardSwish, Activation::LeakyReLU};
+    // Case 4: width 64 with a 72-wide encoding (padded to 80) runs the 128-wide kernel variants with
+    // padded groupshared rows (see sharedRowStride in mlp_coopmat.slang).
+    const uint32_t widths[] = {16u, 32u, 64u, 128u, 64u};
+    const Activation acts[] = {Activation::ReLU, Activation::SiLU, Activation::HardSwish, Activation::LeakyReLU,
+                               Activation::ReLU};
 
-    for (size_t idx = 0; idx < 4; ++idx) {
+    for (size_t idx = 0; idx < 5; ++idx) {
         NetworkConfig cfg;
         cfg.encoding = EncodingConfig::makeComposite(7, {
             {0, EncodingConfig::makeHashGrid3D(4, 2, 4, 1.6f, 8)},
             {3, EncodingConfig::makeSphericalHarmonics(3, true)},
-            {6, EncodingConfig::makeOneBlob(1, 8)}
+            {6, EncodingConfig::makeOneBlob(1, (idx == 4) ? 48u : 8u)}
         }, true);
         cfg.mlp.hiddenWidth = widths[idx];
         cfg.mlp.hiddenLayers = static_cast<uint32_t>(1 + (idx % 4));

@@ -14,11 +14,13 @@ import cynnl_coopvec;
 #endif
 
 static const uint kMaxFusedW = uint(CYNNL_FUSED_MAX_W);
-static const uint kSharedStride = kMaxFusedW + 2u; // +2 halves (4 bytes) -> odd bank stride, zero bank conflicts
 
 // Per-thread encoding buffer in groupshared memory (zero local-memory spills, zero barriers needed
-// since each thread exclusively reads/writes its own lane row sEnc[lane][...]).
-groupshared half sEnc[64][kSharedStride];
+// since each thread exclusively reads/writes its own lane column sEnc[...][lane]). Feature-major:
+// the 64 lanes of one feature are contiguous, so lanes touching the same feature hit consecutive
+// banks without any padding, and the buffer is exactly 128 x 64 halves = 16 KB, the Vulkan
+// minimum (8 KB for the 64-wide variant).
+groupshared half sEnc[kMaxFusedW][64];
 
 struct FusedCoopVecPC {
     uint sampleCount;
@@ -58,7 +60,7 @@ ConstantBuffer<FusedCoopVecPC> pc;
 
 void encodeSampleToShared(uint lane, uint sampleInBase) {
     for (uint i = 0u; i < pc.paddedInputDim; ++i) {
-        sEnc[lane][i] = half(0.0);
+        sEnc[i][lane] = half(0.0);
     }
 
     for (uint slIdx = 0u; slIdx < pc.sliceCount; ++slIdx) {
@@ -69,22 +71,22 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
         switch (sl.type) {
         case CYNNL_ENC_IDENTITY:
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                sEnc[lane][outBase + d] = half(cynnlSanitizeInput(gInputs[inBase + d]));
+                sEnc[outBase + d][lane] = half(cynnlSanitizeInput(gInputs[inBase + d]));
             }
             break;
 
         case CYNNL_ENC_FREQUENCY: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[lane][o++] = half(cynnlSanitizeInput(gInputs[inBase + d]));
+                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[o++][lane] = half(cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
                 float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float halfScale = 0.5; // 2^(k-1), exact
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
-                    sEnc[lane][o++] = half(sin(phase));
-                    sEnc[lane][o++] = half(cos(phase));
+                    sEnc[o++][lane] = half(sin(phase));
+                    sEnc[o++][lane] = half(cos(phase));
                     halfScale *= 2.0;
                 }
             }
@@ -94,7 +96,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
         case CYNNL_ENC_TRIANGLE_WAVE: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[lane][o++] = half(cynnlSanitizeInput(gInputs[inBase + d]));
+                for (uint d = 0u; d < sl.inputDim; ++d) sEnc[o++][lane] = half(cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
                 float x = cynnlSanitizeInput(gInputs[inBase + d]);
@@ -102,7 +104,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
                     float u = p - floor(p);
-                    sEnc[lane][o++] = half((u < 0.5) ? (4.0 * u - 1.0) : (3.0 - 4.0 * u));
+                    sEnc[o++][lane] = half((u < 0.5) ? (4.0 * u - 1.0) : (3.0 - 4.0 * u));
                     scale *= 2.0;
                 }
             }
@@ -118,7 +120,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
                 for (uint b = 0u; b < B; ++b) {
                     float curCdf = cynnlQuarticCdf((float(b + 1u) * invB - x) * invRadius);
-                    sEnc[lane][outBase + d * B + b] = half(curCdf - prevCdf);
+                    sEnc[outBase + d * B + b][lane] = half(curCdf - prevCdf);
                     prevCdf = curCdf;
                 }
             }
@@ -135,26 +137,26 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 x *= invLen; y *= invLen; z *= invLen;
             }
             uint L = sl.numLevelsOrFreqs;
-            sEnc[lane][outBase + 0u] = half(0.28209479177387814);
-            sEnc[lane][outBase + 1u] = half(-0.4886025119029199 * y);
-            sEnc[lane][outBase + 2u] = half( 0.4886025119029199 * z);
-            sEnc[lane][outBase + 3u] = half(-0.4886025119029199 * x);
+            sEnc[outBase + 0u][lane] = half(0.28209479177387814);
+            sEnc[outBase + 1u][lane] = half(-0.4886025119029199 * y);
+            sEnc[outBase + 2u][lane] = half( 0.4886025119029199 * z);
+            sEnc[outBase + 3u][lane] = half(-0.4886025119029199 * x);
             if (L >= 3u) {
                 float xx = x * x, yy = y * y, zz = z * z;
                 float xy = x * y, yz = y * z, xz = x * z;
-                sEnc[lane][outBase + 4u] = half( 1.0925484305920792 * xy);
-                sEnc[lane][outBase + 5u] = half(-1.0925484305920792 * yz);
-                sEnc[lane][outBase + 6u] = half( 0.31539156525252005 * (3.0 * zz - 1.0));
-                sEnc[lane][outBase + 7u] = half(-1.0925484305920792 * xz);
-                sEnc[lane][outBase + 8u] = half( 0.5462742152960396 * (xx - yy));
+                sEnc[outBase + 4u][lane] = half( 1.0925484305920792 * xy);
+                sEnc[outBase + 5u][lane] = half(-1.0925484305920792 * yz);
+                sEnc[outBase + 6u][lane] = half( 0.31539156525252005 * (3.0 * zz - 1.0));
+                sEnc[outBase + 7u][lane] = half(-1.0925484305920792 * xz);
+                sEnc[outBase + 8u][lane] = half( 0.5462742152960396 * (xx - yy));
                 if (L >= 4u) {
-                    sEnc[lane][outBase + 9u]  = half(-0.5900435899266435 * y * (3.0 * xx - yy));
-                    sEnc[lane][outBase + 10u] = half( 2.890611442640554  * xy * z);
-                    sEnc[lane][outBase + 11u] = half(-0.4570457994644658 * y * (5.0 * zz - 1.0));
-                    sEnc[lane][outBase + 12u] = half( 0.3731763325901154 * z * (5.0 * zz - 3.0));
-                    sEnc[lane][outBase + 13u] = half(-0.4570457994644658 * x * (5.0 * zz - 1.0));
-                    sEnc[lane][outBase + 14u] = half( 1.445305721320277  * z * (xx - yy));
-                    sEnc[lane][outBase + 15u] = half(-0.5900435899266435 * x * (xx - 3.0 * yy));
+                    sEnc[outBase + 9u][lane]  = half(-0.5900435899266435 * y * (3.0 * xx - yy));
+                    sEnc[outBase + 10u][lane] = half( 2.890611442640554  * xy * z);
+                    sEnc[outBase + 11u][lane] = half(-0.4570457994644658 * y * (5.0 * zz - 1.0));
+                    sEnc[outBase + 12u][lane] = half( 0.3731763325901154 * z * (5.0 * zz - 3.0));
+                    sEnc[outBase + 13u][lane] = half(-0.4570457994644658 * x * (5.0 * zz - 1.0));
+                    sEnc[outBase + 14u][lane] = half( 1.445305721320277  * z * (xx - yy));
+                    sEnc[outBase + 15u][lane] = half(-0.5900435899266435 * x * (xx - 3.0 * yy));
                 }
             }
             break;
@@ -192,20 +194,20 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                                  w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
                                  w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
                                  w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
-                    sEnc[lane][outBase + l * 2u + 0u] = half(val.x);
-                    sEnc[lane][outBase + l * 2u + 1u] = half(val.y);
+                    sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
+                    sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
                 } else if ((F & 1u) == 0u) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
                                      w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
                                      w01 * cynnlLoadHalf2At(gEncParamsFp16, i01 + f) +
                                      w11 * cynnlLoadHalf2At(gEncParamsFp16, i11 + f);
-                        sEnc[lane][outBase + l * F + f + 0u] = half(val.x);
-                        sEnc[lane][outBase + l * F + f + 1u] = half(val.y);
+                        sEnc[outBase + l * F + f + 0u][lane] = half(val.x);
+                        sEnc[outBase + l * F + f + 1u][lane] = half(val.y);
                     }
                 } else {
                     for (uint f = 0u; f < F; ++f) {
-                        sEnc[lane][outBase + l * F + f] = half(
+                        sEnc[outBase + l * F + f][lane] = half(
                             w00 * cynnlLoadHalfAsFloat(gEncParamsFp16, i00 + f) +
                             w10 * cynnlLoadHalfAsFloat(gEncParamsFp16, i10 + f) +
                             w01 * cynnlLoadHalfAsFloat(gEncParamsFp16, i01 + f) +
@@ -279,8 +281,8 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                                  w101 * cynnlLoadHalf2At(gEncParamsFp16, c101) +
                                  w011 * cynnlLoadHalf2At(gEncParamsFp16, c011) +
                                  w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
-                    sEnc[lane][outBase + l * 2u + 0u] = half(val.x);
-                    sEnc[lane][outBase + l * 2u + 1u] = half(val.y);
+                    sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
+                    sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
                 } else if ((F & 1u) == 0u) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
@@ -291,12 +293,12 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                                      w101 * cynnlLoadHalf2At(gEncParamsFp16, c101 + f) +
                                      w011 * cynnlLoadHalf2At(gEncParamsFp16, c011 + f) +
                                      w111 * cynnlLoadHalf2At(gEncParamsFp16, c111 + f);
-                        sEnc[lane][outBase + l * F + f + 0u] = half(val.x);
-                        sEnc[lane][outBase + l * F + f + 1u] = half(val.y);
+                        sEnc[outBase + l * F + f + 0u][lane] = half(val.x);
+                        sEnc[outBase + l * F + f + 1u][lane] = half(val.y);
                     }
                 } else {
                     for (uint f = 0u; f < F; ++f) {
-                        sEnc[lane][outBase + l * F + f] = half(
+                        sEnc[outBase + l * F + f][lane] = half(
                             w000 * cynnlLoadHalfAsFloat(gEncParamsFp16, c000 + f) +
                             w100 * cynnlLoadHalfAsFloat(gEncParamsFp16, c100 + f) +
                             w010 * cynnlLoadHalfAsFloat(gEncParamsFp16, c010 + f) +
@@ -321,7 +323,7 @@ CoopVec<half, N> packSharedToCoopVec<int N>(uint lane) {
     CoopVec<half, N> x;
     [ForceUnroll]
     for (int i = 0; i < N; ++i) {
-        x[i] = sEnc[lane][uint(i)];
+        x[i] = sEnc[uint(i)][lane];
     }
     return x;
 }

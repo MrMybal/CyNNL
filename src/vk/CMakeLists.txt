@@ -120,6 +120,16 @@ cynnl_add_slang_shader(
 )
 
 cynnl_add_slang_shader(
+    NAME mlp_train_bwd_dw_fp16
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/mlp_train_fp16.slang"
+    ENTRY mainTrainBackwardDw
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
     NAME optim_adam_ema
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_adam_ema.slang"
     ENTRY mainAdamEmaStep
@@ -355,6 +365,7 @@ set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_dp4a_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_train_fwd_fp16_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_train_bwd_fp16_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/mlp_train_bwd_dw_fp16_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_adam_ema_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_scan_nonfinite_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_begin_step_spv.hpp"

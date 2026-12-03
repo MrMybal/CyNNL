@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // High-occupancy VK_KHR_cooperative_matrix (16x16x16 FP16 Tensor Cores / WMMA / XMX)
-// - For CYNNL_COOP_MAX_W == 64: single 4 KB groupshared buffer + compile-time unrolled
+// - For CYNNL_COOP_MAX_W == 64: single 4.5 KB groupshared buffer (rows padded by 8 halves) + compile-time unrolled
 //   4-tile register accumulators (zero dynamic CoopMat array indexing, 12+ warps/SM!).
 // - For CYNNL_COOP_MAX_W == 128: ping-pong 16 KB groupshared (zero register pressure).
 // Pure cross-vendor KHR (zero NV-only cooperative matrix conversions).
@@ -88,13 +88,28 @@ ConstantBuffer<CoopMatPC> pc;
 [[vk::binding(12, 0)]] StructuredBuffer<uint>         gIndirectCount;
 
 #if CYNNL_COOP_MAX_W <= 64
-// Single 4 KB buffer -> 12+ warps/SM on RTX 3090!
-groupshared half sBuf[32 * 64];
+// Single 4.5 KB buffer (32 rows x (64 + 8) halves) -> 12+ warps/SM on RTX 3090!
+groupshared half sBuf[32 * 72];
 #else
 // Ping-pong 16 KB for width 128 (zero register spill)
 groupshared half sPing[32 * 128];
 groupshared half sPong[32 * 128];
 #endif
+
+// Groupshared row stride: +8 halves (16 B) per row so consecutive rows start 4 banks apart; the
+// 16x16 CoopMat loads/stores and the per-lane row accesses no longer pile onto the same banks.
+// 64-wide variant: 32 x 72 halves (4.5 KB). 128-wide variant: the 2 x 8 KB ping-pong already fills
+// the 16 KB Vulkan minimum, so rows are padded only while they still fit in 128 halves.
+static const uint kSharedRowPad = 8u;
+#if CYNNL_COOP_MAX_W <= 64
+static const uint kSharedRowCap = 72u;
+#else
+static const uint kSharedRowCap = 128u;
+#endif
+
+uint sharedRowStride(uint rowHalves) {
+    return (rowHalves + kSharedRowPad <= kSharedRowCap) ? (rowHalves + kSharedRowPad) : rowHalves;
+}
 
 uint actHalfStride() {
     return pc.actStride;
@@ -187,7 +202,7 @@ public void mainInferCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThread
     }
 
     uint lane = ltid.x;
-    uint stride = max(pc.paddedInputDim, actHalfStride());
+    uint stride = sharedRowStride(max(pc.paddedInputDim, actHalfStride()));
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -315,7 +330,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
 
     uint lane = ltid.x;
     uint aStride = actHalfStride();
-    uint stride = max(pc.paddedInputDim, aStride);
+    uint stride = sharedRowStride(max(pc.paddedInputDim, aStride));
     uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
@@ -450,7 +465,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 
     uint lane = ltid.x;
     uint aStride = actHalfStride();
-    uint stride = max(pc.paddedInputDim, aStride);
+    uint stride = sharedRowStride(max(pc.paddedInputDim, aStride));
     uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
