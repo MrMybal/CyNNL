@@ -1,62 +1,125 @@
 {
   "version": 4,
+  "cmakeMinimumRequired": { "major": 3, "minor": 23, "patch": 0 },
   "configurePresets": [
     {
-      "name": "cpu-release",
-      "displayName": "CPU-only Release (Headless CI)",
+      "name": "base",
+      "hidden": true,
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/cpu-release",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CYNNL_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cpu-release",
+      "inherits": "base",
+      "displayName": "CPU-only Release (Headless CI)",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CYNNL_ENABLE_VULKAN": "OFF",
-        "CYNNL_BUILD_TESTS": "ON",
         "CYNNL_BUILD_BENCHMARKS": "OFF"
       }
     },
     {
       "name": "cpu-debug",
+      "inherits": "base",
       "displayName": "CPU-only Debug",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/cpu-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CYNNL_ENABLE_VULKAN": "OFF",
-        "CYNNL_BUILD_TESTS": "ON",
         "CYNNL_BUILD_BENCHMARKS": "OFF"
       }
     },
     {
       "name": "vk-release",
+      "inherits": "base",
       "displayName": "Vulkan + Slang Release",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/vk-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CYNNL_ENABLE_VULKAN": "ON",
-        "CYNNL_BUILD_TESTS": "ON",
         "CYNNL_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "vk-debug",
+      "inherits": "base",
+      "displayName": "Vulkan + Slang Debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CYNNL_ENABLE_VULKAN": "ON",
+        "CYNNL_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "linux-clang",
+      "hidden": true,
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CYNNL_ENABLE_VULKAN": "OFF",
+        "CYNNL_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
+      "name": "asan",
+      "inherits": "linux-clang",
+      "displayName": "CPU-only ASan + UBSan (Linux, clang)",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CYNNL_SANITIZE": "address;undefined"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "linux-clang",
+      "displayName": "CPU-only TSan (Linux, clang)",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CYNNL_SANITIZE": "thread"
       }
     }
   ],
   "buildPresets": [
-    {
-      "name": "cpu-release",
-      "configurePreset": "cpu-release"
-    },
-    {
-      "name": "cpu-debug",
-      "configurePreset": "cpu-debug"
-    },
-    {
-      "name": "vk-release",
-      "configurePreset": "vk-release"
-    }
+    { "name": "cpu-release", "configurePreset": "cpu-release" },
+    { "name": "cpu-debug", "configurePreset": "cpu-debug" },
+    { "name": "vk-release", "configurePreset": "vk-release" },
+    { "name": "vk-debug", "configurePreset": "vk-debug" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" }
   ],
   "testPresets": [
     {
-      "name": "cpu-release",
-      "configurePreset": "cpu-release",
-      "output": { "outputOnFailure": true }
+      "name": "test-base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "cpu-release", "inherits": "test-base", "configurePreset": "cpu-release" },
+    { "name": "cpu-debug", "inherits": "test-base", "configurePreset": "cpu-debug" },
+    { "name": "vk-release", "inherits": "test-base", "configurePreset": "vk-release" },
+    { "name": "vk-debug", "inherits": "test-base", "configurePreset": "vk-debug" },
+    {
+      "name": "asan",
+      "inherits": "test-base",
+      "configurePreset": "asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:strict_init_order=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "test-base",
+      "configurePreset": "tsan",
+      "environment": {
+        "CYNNL_THREADS": "8",
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      }
     }
   ]
 }

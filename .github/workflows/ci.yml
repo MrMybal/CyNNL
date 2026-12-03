@@ -6,16 +6,22 @@ on:
   pull_request:
     branches: [ main, master ]
 
+permissions:
+  contents: read
+
+# Third-party actions are pinned by full commit SHA (release tag in the comment).
+# Every C++ build runs with CYNNL_WARNINGS_AS_ERRORS=ON (/WX, -Werror, slangc -warnings-as-errors).
+
 jobs:
   documentation:
-    name: CyDoc 0.2.0 (English + French)
+    name: CyDoc (English + French)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
           cache: npm
@@ -33,15 +39,16 @@ jobs:
         run: git diff --exit-code -- Documentation
 
   cpu-headless:
-    name: CPU Headless (${{ matrix.os }})
+    name: CPU ${{ matrix.preset }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-24.04, windows-2022 ]
+        preset: [ cpu-release, cpu-debug ]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Ninja (Linux)
         if: runner.os == 'Linux'
@@ -49,33 +56,60 @@ jobs:
 
       - name: Setup MSVC (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Configure (CPU-only, zero Vulkan)
-        run: >
-          cmake -B build-cpu -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DCYNNL_ENABLE_VULKAN=OFF
-          -DCYNNL_BUILD_TESTS=ON
-          -DCYNNL_BUILD_BENCHMARKS=OFF
+        run: cmake --preset ${{ matrix.preset }} -DCYNNL_WARNINGS_AS_ERRORS=ON
 
       - name: Build cynnl_core & cynnl-tests-cpu
-        run: cmake --build build-cpu --parallel
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
 
       - name: Run cynnl-tests-cpu
-        run: ctest --test-dir build-cpu --output-on-failure
+        run: ctest --preset ${{ matrix.preset }}
 
-  vulkan-lavapipe:
-    name: Vulkan + Slang (Lavapipe)
+  sanitizers:
+    name: CPU ${{ matrix.preset }} (Linux clang)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ asan, tsan ]
+    env:
+      CYNNL_THREADS: '8'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Vulkan Loader & Mesa Lavapipe
+      - name: Install clang & Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+
+      # High ASLR entropy on recent runner kernels breaks the ASan/TSan shadow memory layout.
+      - name: Reduce mmap randomization for sanitizers
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset ${{ matrix.preset }} -DCYNNL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Run tests under ${{ matrix.preset }}
+        run: ctest --preset ${{ matrix.preset }}
+
+  vulkan-lavapipe:
+    name: Vulkan + Slang (Lavapipe + validation layers)
+    runs-on: ubuntu-24.04
+    env:
+      # Read by the Vulkan test harness: enable VK_LAYER_KHRONOS_validation, fail on any error.
+      CYNNL_VK_VALIDATION: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Vulkan Loader, Mesa Lavapipe & validation layers
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan-dev vulkan-tools
+          sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan-dev vulkan-tools vulkan-validationlayers
 
       - name: Select installed Lavapipe driver
         run: |
@@ -86,16 +120,75 @@ jobs:
           printf 'VK_DRIVER_FILES=%s\n' "$VK_DRIVER_FILES" >> "$GITHUB_ENV"
           vulkaninfo --summary
 
-      - name: Configure (Vulkan + Slang)
+      - name: Check validation layer is installed
+        run: |
+          dpkg -L vulkan-validationlayers | grep -E 'VkLayer_khronos_validation\.json$'
+
+      - name: Configure (Vulkan + Slang + benchmarks)
+        run: cmake --preset vk-release -DCYNNL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build (library, tests, cynnl-bench)
+        run: cmake --build --preset vk-release --parallel
+
+      - name: Run tests (CPU + Vulkan Lavapipe)
+        run: ctest --preset vk-release
+
+  package-consumer:
+    name: Package consumer (${{ matrix.os }}, Vulkan ${{ matrix.vulkan }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2022 ]
+        vulkan: [ 'ON', 'OFF' ]
+    env:
+      # Shared download dir: the consumer builds reuse the slangc fetched by the first configure.
+      FC_DIR: ${{ github.workspace }}/build/_fetchcontent
+      PREFIX: ${{ github.workspace }}/build/install
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Configure CyNNL (install prefix)
         run: >
-          cmake -B build-vk -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DCYNNL_ENABLE_VULKAN=ON
-          -DCYNNL_BUILD_TESTS=ON
-          -DCYNNL_BUILD_BENCHMARKS=OFF
+          cmake -S . -B build/cynnl -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCYNNL_ENABLE_VULKAN=${{ matrix.vulkan }} -DCYNNL_BUILD_TESTS=OFF -DCYNNL_BUILD_BENCHMARKS=OFF
+          -DCYNNL_WARNINGS_AS_ERRORS=ON
+          "-DFETCHCONTENT_BASE_DIR=${{ env.FC_DIR }}" "-DCMAKE_INSTALL_PREFIX=${{ env.PREFIX }}"
 
-      - name: Build
-        run: cmake --build build-vk --parallel
+      - name: Build CyNNL
+        run: cmake --build build/cynnl --parallel
 
-      - name: Run tests (CPU + Vulkan Lavapipe if built)
-        run: ctest --test-dir build-vk --output-on-failure
+      - name: Install CyNNL
+        run: cmake --install build/cynnl
+
+      - name: Consumer via find_package(CyNNL 0.3)
+        run: >
+          cmake -S tests/package_consumer -B build/consumer-package -G Ninja -DCMAKE_BUILD_TYPE=Release
+          "-DCMAKE_PREFIX_PATH=${{ env.PREFIX }}" "-DFETCHCONTENT_BASE_DIR=${{ env.FC_DIR }}"
+
+      - name: Build find_package consumer
+        run: cmake --build build/consumer-package --parallel
+
+      - name: Run find_package consumer
+        run: ctest --test-dir build/consumer-package --output-on-failure
+
+      - name: Consumer via add_subdirectory(CyNNL)
+        run: >
+          cmake -S tests/package_consumer -B build/consumer-subdir -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCYNNL_CONSUMER_USE_SUBDIRECTORY=ON -DCYNNL_ENABLE_VULKAN=${{ matrix.vulkan }}
+          "-DFETCHCONTENT_BASE_DIR=${{ env.FC_DIR }}"
+
+      - name: Build add_subdirectory consumer
+        run: cmake --build build/consumer-subdir --parallel
+
+      - name: Run add_subdirectory consumer
+        run: ctest --test-dir build/consumer-subdir --output-on-failure

@@ -1,3 +1,5 @@
+set(CYNNL_SLANG_WARNINGS_AS_ERRORS ${CYNNL_WARNINGS_AS_ERRORS})
+
 set(_vk_test_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_spv")
 file(MAKE_DIRECTORY "${_vk_test_gen_dir}")
 
