@@ -346,6 +346,17 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_COOPVEC_SLANG_DEPS}
 )
 
+# v0.3 GPU reservoir gather (I13), recorded by cynnl::vk::GatherKernel
+cynnl_add_slang_shader(
+    NAME gather_samples
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/gather_samples.slang"
+    ENTRY mainGatherSamples
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/indirect_dispatch_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/encode_forward_spv.hpp"
@@ -375,6 +386,7 @@ set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_fused_coopmat_w64_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_fused_coopvec_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_fused_coopvec_w64_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/gather_samples_spv.hpp"
 )
 
 add_library(cynnl_vk STATIC
@@ -384,6 +396,7 @@ add_library(cynnl_vk STATIC
     compute_kernel.cpp
     network_vk.cpp
     inline_eval.cpp
+    gather_kernel.cpp
     ${CYNNL_GENERATED_SHADER_HEADERS}
 )
 add_library(cynnl::vk ALIAS cynnl_vk)

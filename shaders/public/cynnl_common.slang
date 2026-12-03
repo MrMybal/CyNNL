@@ -214,3 +214,27 @@ public uint cynnlLinearGroupIndex(uint3 groupId) {
 public uint cynnlLinearThreadIndex(uint3 groupId, uint3 groupThreadId, uint groupSize) {
     return cynnlLinearGroupIndex(groupId) * groupSize + groupThreadId.x;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reservoir sampling (v0.3, I13): bit-exact ports of cynnl::pcgHash / cynnl::gatherIndex
+// (include/cynnl/core/gather.hpp). The 64-bit seed is passed as (low, high) 32-bit words.
+// ---------------------------------------------------------------------------------------------
+public uint cynnlPcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// s = pcgHash(uint32(seed) ^ pcgHash(uint32(seed >> 32))): shared by every sample of one batch.
+public uint cynnlGatherSeed(uint seedLo, uint seedHi) {
+    return cynnlPcgHash(seedLo ^ cynnlPcgHash(seedHi));
+}
+
+// Pool index of batch sample i (0 when poolCount == 0); gatherSeed from cynnlGatherSeed().
+public uint cynnlGatherIndexFromSeed(uint gatherSeed, uint i, uint poolCount) {
+    return (poolCount == 0u) ? 0u : (cynnlPcgHash(i ^ gatherSeed) % poolCount);
+}
+
+public uint cynnlGatherIndex(uint seedLo, uint seedHi, uint i, uint poolCount) {
+    return cynnlGatherIndexFromSeed(cynnlGatherSeed(seedLo, seedHi), i, poolCount);
+}

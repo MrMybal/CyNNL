@@ -75,6 +75,7 @@ add_executable(cynnl-tests-vulkan
     test_v03_contract.cpp
     test_v03_inline_eval.cpp
     test_v03_optim_module.cpp
+    test_v03_gather_kernel.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
