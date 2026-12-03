@@ -84,8 +84,8 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const float u = std::clamp(in[0], 0.0f, 1.0f);
-                const float v = std::clamp(in[1], 0.0f, 1.0f);
+                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
 
                 for (uint32_t l = 0; l < L; ++l) {
                     const auto& lvl = levels_[l];
@@ -139,8 +139,8 @@ public:
 
                 const bool uInBounds = (in[0] >= 0.0f && in[0] <= 1.0f);
                 const bool vInBounds = (in[1] >= 0.0f && in[1] <= 1.0f);
-                const float u = std::clamp(in[0], 0.0f, 1.0f);
-                const float v = std::clamp(in[1], 0.0f, 1.0f);
+                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
 
                 float du = 0.0f;
                 float dv = 0.0f;
@@ -293,9 +293,9 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const float x = std::clamp(in[0], 0.0f, 1.0f);
-                const float y = std::clamp(in[1], 0.0f, 1.0f);
-                const float z = std::clamp(in[2], 0.0f, 1.0f);
+                const float x = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float y = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const float z = std::clamp(sanitizeInput(in[2]), 0.0f, 1.0f);
 
                 for (uint32_t l = 0; l < L; ++l) {
                     const auto& lvl = levels_[l];
@@ -361,9 +361,9 @@ public:
                 const bool yIn = (in[1] >= 0.0f && in[1] <= 1.0f);
                 const bool zIn = (in[2] >= 0.0f && in[2] <= 1.0f);
 
-                const float x = std::clamp(in[0], 0.0f, 1.0f);
-                const float y = std::clamp(in[1], 0.0f, 1.0f);
-                const float z = std::clamp(in[2], 0.0f, 1.0f);
+                const float x = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float y = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const float z = std::clamp(sanitizeInput(in[2]), 0.0f, 1.0f);
 
                 float gradX = 0.0f;
                 float gradY = 0.0f;

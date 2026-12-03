@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cynnl/core/config.hpp"
+#include "cynnl/core/numerics.hpp"
 #include "cynnl/core/types.hpp"
 
 #include <cstdint>
@@ -20,6 +21,12 @@ struct GridLevelInfo {
     bool isDense = true;
 };
 
+// Numeric contract shared with the Slang encodings:
+//  * Non-finite inputs: every encoding first applies x = sanitizeInput(x), i.e.
+//    isfinite(x) ? x : 0.0f, to each input component (see numerics.hpp). The input gradient
+//    of a non-finite component is 0.
+//  * Grid encodings clamp the sanitized coordinate to [0, 1]; the input gradient is 0 outside
+//    [0, 1] and one-sided (interior cell) at exactly 0 and 1.
 class IEncoding {
 public:
     virtual ~IEncoding() = default;

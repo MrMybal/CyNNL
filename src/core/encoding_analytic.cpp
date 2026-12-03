@@ -52,15 +52,19 @@ public:
     void forward(std::span<const float> inputs, std::span<const float>,
                  std::span<float> outputs, uint32_t sampleCount) const override {
         const size_t total = static_cast<size_t>(sampleCount) * cfg_.inputDim;
-        std::memcpy(outputs.data(), inputs.data(), total * sizeof(float));
+        for (size_t i = 0; i < total; ++i) {
+            outputs[i] = sanitizeInput(inputs[i]);
+        }
     }
 
-    void backward(std::span<const float>, std::span<const float>,
+    void backward(std::span<const float> inputs, std::span<const float>,
                   std::span<const float> dOutputs, std::span<float>,
                   std::span<float> dInputs, uint32_t sampleCount) const override {
         if (!dInputs.empty()) {
             const size_t total = static_cast<size_t>(sampleCount) * cfg_.inputDim;
-            std::memcpy(dInputs.data(), dOutputs.data(), total * sizeof(float));
+            for (size_t i = 0; i < total; ++i) {
+                dInputs[i] = std::isfinite(inputs[i]) ? dOutputs[i] : 0.0f;
+            }
         }
     }
 
@@ -96,11 +100,11 @@ public:
                 uint32_t o = 0;
                 if (incId) {
                     for (uint32_t d = 0; d < inD; ++d) {
-                        out[o++] = in[d];
+                        out[o++] = sanitizeInput(in[d]);
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float freq = kPi;
                     for (uint32_t k = 0; k < L; ++k) {
                         const float phase = x * freq;
@@ -139,7 +143,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float freq = kPi;
                     float acc = dIn[d];
                     for (uint32_t k = 0; k < L; ++k) {
@@ -149,7 +153,7 @@ public:
                         acc += freq * (dSin * std::cos(phase) - dCos * std::sin(phase));
                         freq *= 2.0f;
                     }
-                    dIn[d] = acc;
+                    dIn[d] = std::isfinite(in[d]) ? acc : 0.0f;
                 }
             }
         });
@@ -188,11 +192,11 @@ public:
                 uint32_t o = 0;
                 if (incId) {
                     for (uint32_t d = 0; d < inD; ++d) {
-                        out[o++] = in[d];
+                        out[o++] = sanitizeInput(in[d]);
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float scale = 1.0f;
                     for (uint32_t k = 0; k < L; ++k) {
                         const float p = x * scale;
@@ -231,7 +235,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float scale = 1.0f;
                     float acc = dIn[d];
                     for (uint32_t k = 0; k < L; ++k) {
@@ -241,7 +245,7 @@ public:
                         acc += dOut[o++] * slope;
                         scale *= 2.0f;
                     }
-                    dIn[d] = acc;
+                    dIn[d] = std::isfinite(in[d]) ? acc : 0.0f;
                 }
             }
         });
@@ -280,7 +284,7 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * inD;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float prevCdf = quarticCdf((0.0f - x) * invRadius);
                     for (uint32_t b = 0; b < B; ++b) {
                         const float edgeRight = static_cast<float>(b + 1u) * invB;
@@ -311,7 +315,7 @@ public:
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
                 float* dIn = dInputs.data() + static_cast<size_t>(s) * inD;
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = in[d];
+                    const float x = sanitizeInput(in[d]);
                     float prevPdf = quarticPdf((0.0f - x) * invRadius);
                     float acc = 0.0f;
                     for (uint32_t b = 0; b < B; ++b) {
@@ -322,7 +326,7 @@ public:
                         acc += dOut[d * B + b] * dy_dx;
                         prevPdf = curPdf;
                     }
-                    dIn[d] = acc;
+                    dIn[d] = std::isfinite(in[d]) ? acc : 0.0f;
                 }
             }
         });
@@ -358,9 +362,9 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                float x = in[0];
-                float y = in[1];
-                float z = in[2];
+                float x = sanitizeInput(in[0]);
+                float y = sanitizeInput(in[1]);
+                float z = sanitizeInput(in[2]);
                 if (norm) {
                     const float len = std::sqrt(x * x + y * y + z * z);
                     const float invLen = (len > 1e-8f) ? (1.0f / len) : 0.0f;
@@ -420,9 +424,9 @@ public:
                 const float* g = dOutputs.data() + static_cast<size_t>(s) * outDim_;
                 float* dIn = dInputs.data() + static_cast<size_t>(s) * 3u;
 
-                float x = in[0];
-                float y = in[1];
-                float z = in[2];
+                float x = sanitizeInput(in[0]);
+                float y = sanitizeInput(in[1]);
+                float z = sanitizeInput(in[2]);
                 float invLen = 1.0f;
                 if (norm) {
                     const float len = std::sqrt(x * x + y * y + z * z);
@@ -485,6 +489,11 @@ public:
                     dIn[0] = gx;
                     dIn[1] = gy;
                     dIn[2] = gz;
+                }
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    if (!std::isfinite(in[c])) {
+                        dIn[c] = 0.0f;
+                    }
                 }
             }
         });

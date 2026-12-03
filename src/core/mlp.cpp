@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cynnl/core/mlp.hpp"
+#include "cynnl/core/numerics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,10 +21,9 @@ inline float sigmoidf(float x) noexcept {
     return z / (1.0f + z);
 }
 
+// NaN -> 0, round half away from zero, clamp to [-127, 127] (see quantizeToInt8)
 inline int8_t clampInt8(float v) noexcept {
-    const float r = std::round(v);
-    const float c = std::clamp(r, -127.0f, 127.0f);
-    return static_cast<int8_t>(c);
+    return quantizeToInt8(v);
 }
 
 // Per-output-channel symmetric INT8 fake quantization for a weight matrix [outD, inD]
