@@ -3,6 +3,7 @@
 
 #include "cynnl/core/mlp.hpp"
 #include "cynnl/core/numerics.hpp"
+#include "cynnl/core/qat.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -27,34 +28,16 @@ inline int8_t clampInt8(float v) noexcept {
     return quantizeToInt8(v);
 }
 
-// Per-output-channel symmetric INT8 fake quantization for a weight matrix [outD, inD]
+// Per-output-channel symmetric INT8 fake quantization for a weight matrix [outD, inD] (qat.hpp)
 void fakeQuantizeWeights(const float* srcW, float* dstW, uint32_t outD, uint32_t inD) {
     for (uint32_t o = 0; o < outD; ++o) {
-        const float* row = srcW + static_cast<size_t>(o) * inD;
-        float* outRow = dstW + static_cast<size_t>(o) * inD;
-        float maxAbs = 0.0f;
-        for (uint32_t i = 0; i < inD; ++i) {
-            maxAbs = std::max(maxAbs, std::fabs(row[i]));
-        }
-        const float scale = (maxAbs > 1e-8f) ? (maxAbs / 127.0f) : 1.0f;
-        const float invScale = 1.0f / scale;
-        for (uint32_t i = 0; i < inD; ++i) {
-            const int8_t q = clampInt8(row[i] * invScale);
-            outRow[i] = static_cast<float>(q) * scale;
-        }
+        const size_t off = static_cast<size_t>(o) * inD;
+        (void)fakeQuantizeWeightsRow({srcW + off, inD}, {dstW + off, inD});
     }
 }
 
-inline void fakeQuantizeVector(const float* src, float* dst, uint32_t dim) noexcept {
-    float maxAbs = 0.0f;
-    for (uint32_t i = 0; i < dim; ++i) {
-        maxAbs = std::max(maxAbs, std::fabs(src[i]));
-    }
-    const float scale = (maxAbs > 1e-8f) ? (maxAbs / 127.0f) : 1.0f;
-    const float invScale = 1.0f / scale;
-    for (uint32_t i = 0; i < dim; ++i) {
-        dst[i] = static_cast<float>(clampInt8(src[i] * invScale)) * scale;
-    }
+inline void fakeQuantizeActivationsRaw(const float* src, float* dst, uint32_t dim) noexcept {
+    (void)fakeQuantizeActivations({src, dim}, {dst, dim});
 }
 
 } // namespace
@@ -274,7 +257,7 @@ void CpuMlp::quantizeNetworkSlice(const float* srcBase, QuantizedMlpWeights& dst
             for (uint32_t i = 0; i < lay.inDim; ++i) {
                 maxAbs = std::max(maxAbs, std::fabs(row[i]));
             }
-            const float scale = (maxAbs > 1e-8f) ? (maxAbs / 127.0f) : 1.0f;
+            const float scale = int8SymmetricScale(maxAbs);
             const float invScale = 1.0f / scale;
             sDst[sOff + o] = scale;
 
@@ -389,7 +372,7 @@ void CpuMlp::forwardNetwork(std::span<const float> inputs,
                     for (uint32_t i = 0; i < lay.inDim; ++i) {
                         maxAct = std::max(maxAct, std::fabs(curIn[i]));
                     }
-                    const float actScale = (maxAct > 1e-8f) ? (maxAct / 127.0f) : 1.0f;
+                    const float actScale = int8SymmetricScale(maxAct);
                     const float invActScale = 1.0f / actScale;
                     for (uint32_t i = 0; i < lay.inDim; ++i) {
                         qAct[i] = clampInt8(curIn[i] * invActScale);
@@ -493,7 +476,7 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
 
                 const float* layerIn = curIn;
                 if (qat.enabled && qat.quantizeHiddenActivations) {
-                    fakeQuantizeVector(curIn, qActBuf, lay.inDim);
+                    fakeQuantizeActivationsRaw(curIn, qActBuf, lay.inDim);
                     layerIn = qActBuf;
                 }
 
@@ -611,7 +594,7 @@ void CpuMlp::backwardNetwork(std::span<const float> inputs,
                     : (cache.postActs[l - 1u].data() + static_cast<size_t>(s) * lay.inDim);
 
                 if (qat.enabled && qat.quantizeHiddenActivations) {
-                    fakeQuantizeVector(layerIn, qActBuf, lay.inDim);
+                    fakeQuantizeActivationsRaw(layerIn, qActBuf, lay.inDim);
                     layerIn = qActBuf;
                 }
 
