@@ -70,11 +70,26 @@ ConstantBuffer<FusedCoopMatPC> pc;
 [[vk::binding(8, 0)]] StructuredBuffer<uint>                   gIndirectCount;
 
 #if CYNNL_COOP_MAX_W <= 64
-groupshared half sBuf[32 * 64];
+groupshared half sBuf[32 * 72]; // 32 rows x (64 + 8) halves
 #else
 groupshared half sPing[32 * 128];
 groupshared half sPong[32 * 128];
 #endif
+
+// Groupshared row stride: +8 halves (16 B) per row so consecutive rows start 4 banks apart; the
+// 16x16 CoopMat loads/stores and the per-lane row accesses no longer pile onto the same banks.
+// 64-wide variant: 32 x 72 halves (4.5 KB). 128-wide variant: the 2 x 8 KB ping-pong already fills
+// the 16 KB Vulkan minimum, so rows are padded only while they still fit in 128 halves.
+static const uint kSharedRowPad = 8u;
+#if CYNNL_COOP_MAX_W <= 64
+static const uint kSharedRowCap = 72u;
+#else
+static const uint kSharedRowCap = 128u;
+#endif
+
+uint sharedRowStride(uint rowHalves) {
+    return (rowHalves + kSharedRowPad <= kSharedRowCap) ? (rowHalves + kSharedRowPad) : rowHalves;
+}
 
 void writeSharedEnc(uint rowBase, uint col, float val) {
 #if CYNNL_COOP_MAX_W <= 64
@@ -414,7 +429,7 @@ public void mainInferFusedCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupT
     }
 
     uint lane = ltid.x;
-    uint stride = max(pc.paddedInputDim, pc.actStride);
+    uint stride = sharedRowStride(max(pc.paddedInputDim, pc.actStride));
 
     // Step 1: Each lane encodes its own sample directly into groupshared half (ZERO VRAM scratch!)
     encodeLaneDirectToShared(baseSample + lane, count, lane * stride, pc.paddedInputDim);
