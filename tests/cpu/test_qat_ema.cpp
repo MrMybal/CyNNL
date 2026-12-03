@@ -4,6 +4,9 @@
 #include <doctest/doctest.h>
 
 #include "cynnl/core/network.hpp"
+#include "cynnl/core/qat.hpp"
+
+#include <algorithm>
 
 #include <cmath>
 #include <limits>
@@ -160,4 +163,64 @@ TEST_CASE("Optimizer SGD+momentum & dynamic loss scaling NaN guard") {
     CHECK(params[0] == doctest::Approx(0.9f).epsilon(1e-5));
     CHECK(params[1] == doctest::Approx(-1.9f).epsilon(1e-5));
     CHECK(params[2] == doctest::Approx(2.8f).epsilon(1e-5));
+}
+
+TEST_CASE("Public QAT fake quantization == INT8 DP4a weight quantization, QAT forward ~ Int8 inference") {
+    MlpConfig cfg;
+    cfg.hiddenWidth = 32;
+    cfg.hiddenLayers = 2;
+    cfg.outputDim = 3;
+    cfg.hiddenActivation = cynnl::Activation::SiLU;
+    auto res = CpuMlp::create(16, cfg, 2);
+    REQUIRE(res.ok());
+    const CpuMlp& mlp = res.value();
+    std::vector<float> params(static_cast<size_t>(mlp.totalParamCount()));
+    mlp.initParams(params, 5);
+    QuantizedMlpWeights q;
+    mlp.quantizeInt8(params, q);
+
+    // Weights: fq(row) == q * scale bit for bit, scales identical
+    const float* net1 = params.data() + mlp.paramsPerNetwork();
+    uint32_t wOff = 0, sOff = 0;
+    for (const auto& lay : mlp.layers()) {
+        for (uint32_t o = 0; o < lay.outDim; ++o) {
+            std::vector<float> fq(lay.inDim);
+            const float scale = fakeQuantizeWeightsRow({net1 + lay.weightOffset + o * lay.inDim, lay.inDim}, fq);
+            CHECK(scale == q.scales[q.scalesPerNetwork + sOff + o]);
+            for (uint32_t i = 0; i < lay.inDim; ++i) {
+                const float ref = static_cast<float>(q.weights[q.weightsPerNetwork + wOff + o * lay.inDim + i]) * scale;
+                CHECK(fq[i] == ref);
+            }
+        }
+        wOff += lay.outDim * lay.inDim;
+        sOff += lay.outDim;
+    }
+
+    // Activations: values on the 127-level grid, max element preserved, NaN -> 0
+    std::vector<float> act = {0.3f, -1.27f, 0.0f, std::numeric_limits<float>::quiet_NaN(), 0.5f};
+    std::vector<float> fqAct(act.size());
+    const float aScale = fakeQuantizeActivations(act, fqAct);
+    CHECK(aScale == 1.27f / 127.0f);
+    CHECK(fqAct[1] == -127.0f * aScale);
+    CHECK(fqAct[3] == 0.0f);
+    CHECK(int8SymmetricScale(0.0f) == 1.0f);
+
+    // QAT training forward (fake quant weights + activations) vs Int8Dp4aEmulated inference
+    constexpr uint32_t N = 256;
+    std::vector<float> in(N * 16);
+    Rng rng(6);
+    for (auto& x : in) x = rng.nextUniform(-1.0f, 1.0f);
+    QatConfig qat;
+    qat.enabled = true;
+    qat.quantizeHiddenActivations = true;
+    std::vector<float> yQat(N * 3), yInt8(N * 3);
+    MlpForwardCache cache;
+    mlp.forwardTrain(in, params, yQat, cache, N, 1, qat);
+    mlp.forward(in, params, yInt8, N, 1, CpuPrecisionMode::Int8Dp4aEmulated, &q);
+    float worst = 0.0f;
+    for (size_t i = 0; i < yQat.size(); ++i) {
+        worst = std::max(worst, std::fabs(yQat[i] - yInt8[i]) / std::max(1.0f, std::fabs(yInt8[i])));
+    }
+    CAPTURE(worst);
+    CHECK(worst < 1e-4f);
 }

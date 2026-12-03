@@ -4,6 +4,7 @@
 #pragma once
 
 #include "cynnl/core/config.hpp"
+#include "cynnl/core/numerics.hpp"
 #include "cynnl/core/types.hpp"
 
 #include <cstdint>
@@ -20,6 +21,16 @@ struct GridLevelInfo {
     bool isDense = true;
 };
 
+// Numeric contract shared with the Slang encodings:
+//  * Non-finite inputs: every encoding first applies x = sanitizeInput(x), i.e.
+//    isfinite(x) ? x : 0.0f, to each input component (see numerics.hpp). The input gradient
+//    of a non-finite component is 0.
+//  * Frequency: exact argument reduction, sin/cos(2*pi * frac(x * 2^(k-1))) for octave k
+//    (exact formula in numerics.hpp, frequencyPhaseTurns).
+//  * Grid encodings clamp the sanitized coordinate to [0, 1]; the input gradient is 0 outside
+//    [0, 1] and one-sided (interior cell) at exactly 0 and 1.
+//  * Thread safety: encodings are immutable after creation; forward/backward (and the
+//    *WithScratch variants, given distinct scratch buffers) may be called concurrently.
 class IEncoding {
 public:
     virtual ~IEncoding() = default;
@@ -49,6 +60,36 @@ public:
                           std::span<float> dParams,
                           std::span<float> dInputs,
                           uint32_t sampleCount) const = 0;
+
+    // Scratch size (in floats) needed by forwardWithScratch / backwardWithScratch for
+    // `sampleCount` samples. 0 for every built-in encoding except Composite.
+    [[nodiscard]] virtual uint64_t scratchFloatCount(uint32_t sampleCount) const noexcept {
+        (void)sampleCount;
+        return 0;
+    }
+
+    // Same contracts as forward / backward, but temporary buffers are carved out of `scratch`
+    // (at least scratchFloatCount(sampleCount) floats): zero heap allocation for every
+    // built-in encoding. The default implementations ignore `scratch`.
+    virtual void forwardWithScratch(std::span<const float> inputs,
+                                    std::span<const float> params,
+                                    std::span<float> outputs,
+                                    uint32_t sampleCount,
+                                    std::span<float> scratch) const {
+        (void)scratch;
+        forward(inputs, params, outputs, sampleCount);
+    }
+
+    virtual void backwardWithScratch(std::span<const float> inputs,
+                                     std::span<const float> params,
+                                     std::span<const float> dOutputs,
+                                     std::span<float> dParams,
+                                     std::span<float> dInputs,
+                                     uint32_t sampleCount,
+                                     std::span<float> scratch) const {
+        (void)scratch;
+        backward(inputs, params, dOutputs, dParams, dInputs, sampleCount);
+    }
 
     // Optional level metadata for Grid2D / HashGrid3D inspection & GPU upload
     [[nodiscard]] virtual std::span<const GridLevelInfo> gridLevels() const noexcept { return {}; }

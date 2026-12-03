@@ -14,14 +14,19 @@
 
 namespace cynnl {
 
+// An entry fails when |analytical - numerical| > absTol + relTol * max(|analytical|, |numerical|)
+// (central finite differences with step eps).
 struct GradCheckOptions {
     float eps = 1e-3f;
     double absTol = 2e-3;
     double relTol = 2e-2;
-    uint32_t maxIndicesToCheck = 256; // Cap for huge hash grids (samples uniformly + deterministic)
+    uint32_t maxIndicesToCheck = 256; // Cap for huge hash grids (samples uniformly + deterministic); 0 checks nothing
     uint64_t seed = 1337;
 };
 
+// passed is false when any entry failed OR when nothing was checked (checkedCount == 0,
+// e.g. maxIndicesToCheck == 0 or encoding parameters requested on a parameter-free encoding);
+// detail then starts with "nothing checked".
 struct GradCheckReport {
     bool passed = false;
     double maxAbsError = 0.0;

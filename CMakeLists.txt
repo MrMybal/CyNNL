@@ -116,6 +116,7 @@ add_library(cynnl_core STATIC
     src/core/network.cpp
     src/core/serializer.cpp
     src/core/grad_check.cpp
+    src/core/thread_pool.cpp
 )
 add_library(cynnl::core ALIAS cynnl_core)
 
@@ -161,8 +162,21 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_convergence_2d_3d.cpp
         tests/cpu/test_qat_ema.cpp
         tests/cpu/test_serializer.cpp
+        tests/cpu/test_types.cpp
+        tests/cpu/test_config_validation.cpp
+        tests/cpu/test_fuzz_serializer.cpp
+        tests/cpu/test_nonfinite_inputs.cpp
+        tests/cpu/test_grad_extra.cpp
+        tests/cpu/test_thread_pool.cpp
+        tests/cpu/test_infer_workspace.cpp
+        tests/cpu/test_alloc_count.cpp
+        tests/cpu/test_train_step.cpp
+        tests/cpu/test_parallel_grads.cpp
+        tests/cpu/test_checked_api.cpp
+        tests/cpu/test_parity_tolerance.cpp
     )
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
+    target_compile_definitions(cynnl-tests-cpu PRIVATE CYNNL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/data")
     cynnl_configure_target(cynnl-tests-cpu)
     add_test(NAME cynnl-tests-cpu COMMAND cynnl-tests-cpu)
 

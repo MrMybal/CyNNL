@@ -4,6 +4,7 @@
 #include "cynnl/core/loss.hpp"
 
 #include <cmath>
+#include <limits>
 
 namespace cynnl {
 
@@ -16,6 +17,14 @@ float computeLossAndGrad(std::span<const float> pred,
     const size_t total = static_cast<size_t>(sampleCount) * outputDim;
     if (total == 0u) {
         return 0.0f;
+    }
+
+    if (params.type == LossType::External) {
+        // External losses are evaluated by the caller (CpuNetwork::trainStepFromOutputGrad).
+        for (float& g : dPred) {
+            g = 0.0f;
+        }
+        return std::numeric_limits<float>::quiet_NaN();
     }
 
     const double invN = 1.0 / static_cast<double>(total);
@@ -90,6 +99,8 @@ float computeLossAndGrad(std::span<const float> pred,
         }
         break;
     }
+    case LossType::External:
+        break;
     }
 
     return static_cast<float>(sumLoss * invN);
@@ -104,6 +115,10 @@ float computeLossDetachedRef(std::span<const float> pred,
     const size_t total = static_cast<size_t>(sampleCount) * outputDim;
     if (total == 0u) {
         return 0.0f;
+    }
+
+    if (params.type == LossType::External) {
+        return std::numeric_limits<float>::quiet_NaN();
     }
 
     const double invN = 1.0 / static_cast<double>(total);
@@ -153,6 +168,8 @@ float computeLossDetachedRef(std::span<const float> pred,
         }
         break;
     }
+    case LossType::External:
+        break;
     }
 
     return static_cast<float>(sumLoss * invN);

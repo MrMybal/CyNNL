@@ -5,9 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace cynnl {
 
@@ -15,24 +15,90 @@ std::unique_ptr<IEncoding> createAnalyticEncoding(const EncodingConfig& cfg);
 
 namespace {
 
-// Portable C++20 atomic float add using atomic_ref<uint32_t> CAS loop
 inline void atomicAddFloat(float& target, float delta) noexcept {
-    if (delta == 0.0f) {
-        return;
-    }
-    auto* raw = reinterpret_cast<uint32_t*>(&target);
-    std::atomic_ref<uint32_t> ref(*raw);
-    uint32_t oldBits = ref.load(std::memory_order_relaxed);
-    for (;;) {
-        const float oldVal = std::bit_cast<float>(oldBits);
-        const uint32_t newBits = std::bit_cast<uint32_t>(oldVal + delta);
-        if (ref.compare_exchange_weak(oldBits, newBits,
-                                      std::memory_order_relaxed,
-                                      std::memory_order_relaxed)) {
-            break;
-        }
+    if (delta != 0.0f) {
+        std::atomic_ref<float>(target).fetch_add(delta, std::memory_order_relaxed);
     }
 }
+
+// Per-worker gradient buffers used by the multithreaded grid backward passes.
+constexpr uint64_t kGridGradBufferBudgetBytes = 32ull << 20;
+constexpr uint64_t kNoGradBuffer = ~0ull;
+
+// How the parameter gradients of a grid backward pass are accumulated:
+//  * 1 worker: directly into dParams (deterministic).
+//  * several workers: levels are taken in order (coarse first) while
+//    sum(levelParams) * workers * 4 bytes <= 32 MiB; those levels accumulate into private
+//    per-worker buffers, then dParams[i] += buf[0][i] + buf[1][i] + ... in worker order
+//    (deterministic). The remaining (large) levels use atomic float adds, whose summation
+//    order is not deterministic.
+class GridGradAccumulator {
+public:
+    GridGradAccumulator(std::span<const GridLevelInfo> levels, uint32_t F, uint32_t workers,
+                        std::span<float> dParams)
+        : levels_(levels), F_(F), workers_(workers), dParams_(dParams) {
+        if (workers_ <= 1u || dParams_.empty()) {
+            return;
+        }
+        bufOffset_.assign(levels_.size(), kNoGradBuffer);
+        uint64_t total = 0;
+        for (size_t l = 0; l < levels_.size(); ++l) {
+            const uint64_t count = static_cast<uint64_t>(levels_[l].entryCount) * F_;
+            if ((total + count) * workers_ * sizeof(float) <= kGridGradBufferBudgetBytes) {
+                bufOffset_[l] = total;
+                total += count;
+            }
+        }
+        perWorker_ = total;
+        if (perWorker_ > 0u) {
+            buffers_.assign(static_cast<size_t>(perWorker_ * workers_), 0.0f);
+        }
+    }
+
+    // Destination of level l's gradients for a worker; atomic(l) tells how to add into it.
+    [[nodiscard]] float* levelTarget(size_t l, uint32_t worker) noexcept {
+        if (workers_ > 1u && bufOffset_[l] != kNoGradBuffer) {
+            return buffers_.data() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
+        }
+        return dParams_.data() + levels_[l].paramOffset;
+    }
+    [[nodiscard]] bool atomic(size_t l) const noexcept {
+        return workers_ > 1u && bufOffset_[l] == kNoGradBuffer;
+    }
+
+    // Ordered reduction of the buffers of the chunks that ran (parallel over parameters).
+    void reduce(uint32_t usedWorkers) {
+        if (perWorker_ == 0u) {
+            return;
+        }
+        for (size_t l = 0; l < levels_.size(); ++l) {
+            if (bufOffset_[l] == kNoGradBuffer) {
+                continue;
+            }
+            const uint32_t count = levels_[l].entryCount * F_;
+            float* dst = dParams_.data() + levels_[l].paramOffset;
+            const float* src = buffers_.data() + bufOffset_[l];
+            parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t i = begin; i < end; ++i) {
+                    float acc = dst[i];
+                    for (uint32_t w = 0; w < usedWorkers; ++w) {
+                        acc += src[static_cast<size_t>(w) * perWorker_ + i];
+                    }
+                    dst[i] = acc;
+                }
+            }, 4096u);
+        }
+    }
+
+private:
+    std::span<const GridLevelInfo> levels_;
+    uint32_t F_ = 0;
+    uint32_t workers_ = 1;
+    std::span<float> dParams_;
+    std::vector<uint64_t> bufOffset_;
+    uint64_t perWorker_ = 0;
+    std::vector<float> buffers_;
+};
 
 // ===========================================================================
 // 6. MultiResGrid2DEncoding (trainable 2D multi-res bilinear grids)
@@ -84,8 +150,8 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const float u = std::clamp(in[0], 0.0f, 1.0f);
-                const float v = std::clamp(in[1], 0.0f, 1.0f);
+                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
 
                 for (uint32_t l = 0; l < L; ++l) {
                     const auto& lvl = levels_[l];
@@ -130,17 +196,18 @@ public:
             return;
         }
 
-        const bool useAtomics = needParams && (sampleCount >= 1024u);
+        const uint32_t workers = parallelWorkerCount(sampleCount);
+        GridGradAccumulator acc(levels_, F, workers, dParams);
 
-        parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
+        const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
 
                 const bool uInBounds = (in[0] >= 0.0f && in[0] <= 1.0f);
                 const bool vInBounds = (in[1] >= 0.0f && in[1] <= 1.0f);
-                const float u = std::clamp(in[0], 0.0f, 1.0f);
-                const float v = std::clamp(in[1], 0.0f, 1.0f);
+                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
 
                 float du = 0.0f;
                 float dv = 0.0f;
@@ -170,8 +237,8 @@ public:
                     const float* g = dOut + l * F;
 
                     if (needParams) {
-                        float* dpBase = dParams.data() + lvl.paramOffset;
-                        if (useAtomics) {
+                        float* dpBase = acc.levelTarget(l, worker);
+                        if (acc.atomic(l)) {
                             for (uint32_t f = 0; f < F; ++f) {
                                 const float gf = g[f];
                                 atomicAddFloat(dpBase[i00 + f], w00 * gf);
@@ -219,6 +286,7 @@ public:
                 }
             }
         });
+        acc.reduce(used);
     }
 
 private:
@@ -293,9 +361,9 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const float x = std::clamp(in[0], 0.0f, 1.0f);
-                const float y = std::clamp(in[1], 0.0f, 1.0f);
-                const float z = std::clamp(in[2], 0.0f, 1.0f);
+                const float x = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float y = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const float z = std::clamp(sanitizeInput(in[2]), 0.0f, 1.0f);
 
                 for (uint32_t l = 0; l < L; ++l) {
                     const auto& lvl = levels_[l];
@@ -350,9 +418,10 @@ public:
             return;
         }
 
-        const bool useAtomics = needParams && (sampleCount >= 1024u);
+        const uint32_t workers = parallelWorkerCount(sampleCount);
+        GridGradAccumulator acc(levels_, F, workers, dParams);
 
-        parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
+        const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
@@ -361,9 +430,9 @@ public:
                 const bool yIn = (in[1] >= 0.0f && in[1] <= 1.0f);
                 const bool zIn = (in[2] >= 0.0f && in[2] <= 1.0f);
 
-                const float x = std::clamp(in[0], 0.0f, 1.0f);
-                const float y = std::clamp(in[1], 0.0f, 1.0f);
-                const float z = std::clamp(in[2], 0.0f, 1.0f);
+                const float x = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
+                const float y = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const float z = std::clamp(sanitizeInput(in[2]), 0.0f, 1.0f);
 
                 float gradX = 0.0f;
                 float gradY = 0.0f;
@@ -393,7 +462,8 @@ public:
                     const float* g = dOut + l * F;
                     const float scaleN = static_cast<float>(N);
 
-                    float* dpBase = needParams ? (dParams.data() + lvl.paramOffset) : nullptr;
+                    float* dpBase = needParams ? acc.levelTarget(l, worker) : nullptr;
+                    const bool useAtomics = needParams && acc.atomic(l);
                     const float* pBase = needInputs ? (params.data() + lvl.paramOffset) : nullptr;
 
                     for (uint32_t dz = 0; dz < 2u; ++dz) {
@@ -440,6 +510,7 @@ public:
                 }
             }
         });
+        acc.reduce(used);
     }
 
 private:
@@ -470,7 +541,12 @@ public:
           entries_(std::move(entries)),
           rawOutDim_(rawOut),
           outDim_(alignedOut),
-          paramCount_(totalParams) {}
+          paramCount_(totalParams) {
+        for (const auto& e : entries_) {
+            maxSliceIn_ = std::max<uint64_t>(maxSliceIn_, e.inputDim);
+            maxSliceOut_ = std::max<uint64_t>(maxSliceOut_, e.outDim);
+        }
+    }
 
     const EncodingConfig& config() const noexcept override { return cfg_; }
     uint32_t inputDim() const noexcept override { return cfg_.inputDim; }
@@ -488,10 +564,30 @@ public:
         }
     }
 
+    uint64_t scratchFloatCount(uint32_t sampleCount) const noexcept override {
+        return static_cast<uint64_t>(sampleCount) * (2ull * maxSliceIn_ + maxSliceOut_) +
+               maxSubScratch(sampleCount);
+    }
+
     void forward(std::span<const float> inputs, std::span<const float> params,
                  std::span<float> outputs, uint32_t sampleCount) const override {
+        std::vector<float> scratch(static_cast<size_t>(scratchFloatCount(sampleCount)));
+        forwardWithScratch(inputs, params, outputs, sampleCount, scratch);
+    }
+
+    void backward(std::span<const float> inputs, std::span<const float> params,
+                  std::span<const float> dOutputs, std::span<float> dParams,
+                  std::span<float> dInputs, uint32_t sampleCount) const override {
+        std::vector<float> scratch(static_cast<size_t>(scratchFloatCount(sampleCount)));
+        backwardWithScratch(inputs, params, dOutputs, dParams, dInputs, sampleCount, scratch);
+    }
+
+    void forwardWithScratch(std::span<const float> inputs, std::span<const float> params,
+                            std::span<float> outputs, uint32_t sampleCount,
+                            std::span<float> scratch) const override {
         const uint32_t totalInD = cfg_.inputDim;
         const uint32_t totalOutD = outDim_;
+        const size_t n = sampleCount;
 
         // Zero padding tail if aligned output > raw output
         if (outDim_ > rawOutDim_) {
@@ -501,13 +597,15 @@ public:
             }
         }
 
-        // Pack each slice's inputs -> call sub-encoding -> scatter to composite output
-        std::vector<float> sliceIn;
-        std::vector<float> sliceOut;
+        // Scratch layout: [sliceIn n*maxIn][sliceOut n*maxOut][unused n*maxIn][sub-encoding scratch]
+        auto sliceInAll = scratch.subspan(0, n * maxSliceIn_);
+        auto sliceOutAll = scratch.subspan(n * maxSliceIn_, n * maxSliceOut_);
+        auto subScratch = scratch.subspan(n * (2u * maxSliceIn_ + maxSliceOut_));
 
+        // Pack each slice's inputs -> call sub-encoding -> scatter to composite output
         for (const auto& e : entries_) {
-            sliceIn.resize(static_cast<size_t>(sampleCount) * e.inputDim);
-            sliceOut.resize(static_cast<size_t>(sampleCount) * e.outDim);
+            auto sliceIn = sliceInAll.subspan(0, n * e.inputDim);
+            auto sliceOut = sliceOutAll.subspan(0, n * e.outDim);
 
             for (uint32_t s = 0; s < sampleCount; ++s) {
                 std::memcpy(sliceIn.data() + static_cast<size_t>(s) * e.inputDim,
@@ -519,7 +617,7 @@ public:
                 (e.paramCount > 0) ? params.subspan(e.paramOffset, e.paramCount)
                                    : std::span<const float>{};
 
-            e.encoding->forward(sliceIn, subParams, sliceOut, sampleCount);
+            e.encoding->forwardWithScratch(sliceIn, subParams, sliceOut, sampleCount, subScratch);
 
             for (uint32_t s = 0; s < sampleCount; ++s) {
                 std::memcpy(outputs.data() + static_cast<size_t>(s) * totalOutD + e.outOffset,
@@ -529,22 +627,26 @@ public:
         }
     }
 
-    void backward(std::span<const float> inputs, std::span<const float> params,
-                  std::span<const float> dOutputs, std::span<float> dParams,
-                  std::span<float> dInputs, uint32_t sampleCount) const override {
+    void backwardWithScratch(std::span<const float> inputs, std::span<const float> params,
+                             std::span<const float> dOutputs, std::span<float> dParams,
+                             std::span<float> dInputs, uint32_t sampleCount,
+                             std::span<float> scratch) const override {
         const uint32_t totalInD = cfg_.inputDim;
         const uint32_t totalOutD = outDim_;
         const bool needInputs = !dInputs.empty();
         const bool needParams = !dParams.empty();
+        const size_t n = sampleCount;
 
         if (needInputs) {
             std::memset(dInputs.data(), 0,
                         static_cast<size_t>(sampleCount) * totalInD * sizeof(float));
         }
 
-        std::vector<float> sliceIn;
-        std::vector<float> sliceDOut;
-        std::vector<float> sliceDIn;
+        // Scratch layout: [sliceIn n*maxIn][sliceDOut n*maxOut][sliceDIn n*maxIn][sub-encoding scratch]
+        auto sliceInAll = scratch.subspan(0, n * maxSliceIn_);
+        auto sliceDOutAll = scratch.subspan(n * maxSliceIn_, n * maxSliceOut_);
+        auto sliceDInAll = scratch.subspan(n * (maxSliceIn_ + maxSliceOut_), n * maxSliceIn_);
+        auto subScratch = scratch.subspan(n * (2u * maxSliceIn_ + maxSliceOut_));
 
         for (const auto& e : entries_) {
             const bool subNeedParams = needParams && (e.paramCount > 0);
@@ -552,11 +654,8 @@ public:
                 continue;
             }
 
-            sliceIn.resize(static_cast<size_t>(sampleCount) * e.inputDim);
-            sliceDOut.resize(static_cast<size_t>(sampleCount) * e.outDim);
-            if (needInputs) {
-                sliceDIn.resize(static_cast<size_t>(sampleCount) * e.inputDim);
-            }
+            auto sliceIn = sliceInAll.subspan(0, n * e.inputDim);
+            auto sliceDOut = sliceDOutAll.subspan(0, n * e.outDim);
 
             for (uint32_t s = 0; s < sampleCount; ++s) {
                 std::memcpy(sliceIn.data() + static_cast<size_t>(s) * e.inputDim,
@@ -573,13 +672,14 @@ public:
             std::span<float> subDParams =
                 subNeedParams ? dParams.subspan(e.paramOffset, e.paramCount)
                               : std::span<float>{};
-            std::span<float> subDIn = needInputs ? std::span<float>(sliceDIn) : std::span<float>{};
+            std::span<float> subDIn = needInputs ? sliceDInAll.subspan(0, n * e.inputDim) : std::span<float>{};
 
-            e.encoding->backward(sliceIn, subParams, sliceDOut, subDParams, subDIn, sampleCount);
+            e.encoding->backwardWithScratch(sliceIn, subParams, sliceDOut, subDParams, subDIn,
+                                            sampleCount, subScratch);
 
             if (needInputs) {
                 for (uint32_t s = 0; s < sampleCount; ++s) {
-                    const float* src = sliceDIn.data() + static_cast<size_t>(s) * e.inputDim;
+                    const float* src = subDIn.data() + static_cast<size_t>(s) * e.inputDim;
                     float* dst = dInputs.data() + static_cast<size_t>(s) * totalInD + e.inputOffset;
                     for (uint32_t d = 0; d < e.inputDim; ++d) {
                         dst[d] += src[d]; // Accumulate in case slices overlap
@@ -590,11 +690,21 @@ public:
     }
 
 private:
+    uint64_t maxSubScratch(uint32_t sampleCount) const noexcept {
+        uint64_t m = 0;
+        for (const auto& e : entries_) {
+            m = std::max(m, e.encoding->scratchFloatCount(sampleCount));
+        }
+        return m;
+    }
+
     EncodingConfig cfg_;
     std::vector<Entry> entries_;
     uint32_t rawOutDim_ = 0;
     uint32_t outDim_ = 0;
     uint64_t paramCount_ = 0;
+    uint64_t maxSliceIn_ = 0;
+    uint64_t maxSliceOut_ = 0;
 };
 
 } // namespace
