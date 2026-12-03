@@ -1,6 +1,9 @@
 include(SlangCompile)
 cynnl_resolve_slangc()
 
+# Internal kernels may import helpers from shaders/kernels (CyNNL's public dir is always added).
+set(CYNNL_SLANG_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/shaders/kernels")
+
 set(CYNNL_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${CYNNL_SHADER_GEN_DIR}")
 

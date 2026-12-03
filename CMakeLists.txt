@@ -34,6 +34,11 @@ include(GNUInstallDirs)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FetchDeps)
 
+# cynnl_add_slang_shader() & co. are global functions: also usable by an add_subdirectory()
+# consumer (slangc is only resolved on first use).
+include(SlangCompile)
+set_property(GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}")
+
 # ---------------------------------------------------------------------------
 # Sanitizers (GCC/Clang only)
 # ---------------------------------------------------------------------------

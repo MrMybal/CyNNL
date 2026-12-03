@@ -174,25 +174,139 @@ function(cynnl_resolve_slangc)
     message(STATUS "CyNNL: using slangc ${_version} at ${CYNNL_SLANGC}")
 endfunction()
 
+
+# ---------------------------------------------------------------------------
+# CyNNL public Slang modules (import cynnl; import cynnl_coopvec;)
+# ---------------------------------------------------------------------------
+# Resolution order (works from CyNNL itself, add_subdirectory() and find_package() consumers):
+#   1. CYNNL_PUBLIC_SLANG_DIR variable (cache or normal)
+#   2. global property CYNNL_PUBLIC_SLANG_DIR (set by CyNNL's CMakeLists.txt / CyNNLConfig.cmake)
+#   3. <dir of this file>/../shaders/public (source-tree layout)
+function(cynnl_get_slang_include_dirs out_var)
+    set(_dir "")
+    if(CYNNL_PUBLIC_SLANG_DIR)
+        set(_dir "${CYNNL_PUBLIC_SLANG_DIR}")
+    else()
+        get_property(_dir GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DIR)
+    endif()
+    if(NOT _dir AND EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../shaders/public/cynnl.slang")
+        get_filename_component(_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../shaders/public" ABSOLUTE)
+    endif()
+    if(NOT _dir OR NOT EXISTS "${_dir}/cynnl.slang")
+        message(FATAL_ERROR
+            "CyNNL: cannot locate the public Slang modules (cynnl.slang). Set CYNNL_PUBLIC_SLANG_DIR.")
+    endif()
+    set(${out_var} "${_dir}" PARENT_SCOPE)
+endfunction()
+
+# Returns every public module (*.slang) of CyNNL: explicit DEPENDS for generators without depfile.
+function(cynnl_get_public_slang_deps out_var)
+    get_property(_deps GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DEPS)
+    if(NOT _deps)
+        cynnl_get_slang_include_dirs(_dir)
+        file(GLOB _deps CONFIGURE_DEPENDS "${_dir}/*.slang")
+    endif()
+    set(${out_var} "${_deps}" PARENT_SCOPE)
+endfunction()
+
+# ---------------------------------------------------------------------------
+# cynnl_add_slang_shader
+# ---------------------------------------------------------------------------
+# Compiles one Slang entry point to SPIR-V and embeds it into a C++20 header
+# (inline constexpr std::uint32_t k<SYMBOL>Spv[] + get<SYMBOL>Spv() -> std::span).
+#
+#   cynnl_add_slang_shader(
+#       NAME <name>                    # required; output stem (<name>.spv, <name>_spv.hpp)
+#       SOURCE <file.slang>            # required; relative to CMAKE_CURRENT_SOURCE_DIR
+#       ENTRY <entryPoint>             # required
+#       [STAGE <stage>]                # default: compute
+#       [PROFILE <profile>]            # default: spirv_1_6
+#       OUTPUT_DIR <dir> | OUTPUT_HEADER <file.hpp>
+#                                      # one is required; relative to CMAKE_CURRENT_BINARY_DIR.
+#                                      # OUTPUT_DIR -> <dir>/<name>.spv + <dir>/<name>_spv.hpp
+#                                      # OUTPUT_HEADER -> that header; the .spv goes to OUTPUT_DIR
+#                                      #   if given, else next to the header
+#       [NAMESPACE <ns>]               # default: cynnl::shaders
+#       [SYMBOL <Sym>]                 # default: PascalCase(<name>) -> k<Sym>Spv / get<Sym>Spv()
+#       [INCLUDE_DIRS <dir>...]        # extra -I (CyNNL's public Slang dir is always added)
+#       [DEFINES <NAME[=VALUE]>...]    # -D
+#       [CAPABILITIES <cap>...]        # -capability
+#       [DEPENDS <file>...]            # extra file dependencies
+#       [EXTRA_ARGS <arg>...]          # raw extra slangc arguments
+#       [TARGET <target>]              # add the header to <target> (PRIVATE source + include dir);
+#                                      #   must be called in the directory that defines <target>
+#   )
+#
+# Sets in the caller's scope: <name>_SPV_FILE and <name>_SPV_HEADER.
+#
+# Directory-scoped knobs (normal variables, read at call time):
+#   CYNNL_SLANG_INCLUDE_DIRS          extra -I applied to every call
+#   CYNNL_SLANG_WARNINGS_AS_ERRORS    TRUE -> slangc -warnings-as-errors all
+#
+# Dependencies: with Ninja / Makefile generators, slangc writes a depfile (-depfile) so every
+# imported module (CyNNL's or yours) is tracked. Every CyNNL public module is also an explicit
+# dependency, which is the only tracking available on other generators.
 function(cynnl_add_slang_shader)
-    cmake_parse_arguments(ARG "" "NAME;SOURCE;ENTRY;STAGE;PROFILE;OUTPUT_DIR" "CAPABILITIES;DEFINES;DEPENDS" ${ARGN})
-    cynnl_resolve_slangc()
-
-    set(_spv_file "${ARG_OUTPUT_DIR}/${ARG_NAME}.spv")
-    set(_hpp_file "${ARG_OUTPUT_DIR}/${ARG_NAME}_spv.hpp")
-
-    # Convert snake_case NAME to PascalCase for symbol name
-    string(REPLACE "_" ";" _parts "${ARG_NAME}")
-    set(_symbol "")
-    foreach(_p ${_parts})
-        string(SUBSTRING "${_p}" 0 1 _first)
-        string(SUBSTRING "${_p}" 1 -1 _rest)
-        string(TOUPPER "${_first}" _first_up)
-        string(APPEND _symbol "${_first_up}${_rest}")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG
+        ""
+        "NAME;SOURCE;ENTRY;STAGE;PROFILE;OUTPUT_DIR;OUTPUT_HEADER;NAMESPACE;SYMBOL;TARGET"
+        "INCLUDE_DIRS;DEFINES;CAPABILITIES;DEPENDS;EXTRA_ARGS"
+    )
+    if(ARG_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "cynnl_add_slang_shader: unknown arguments: ${ARG_UNPARSED_ARGUMENTS}")
+    endif()
+    foreach(_req NAME SOURCE ENTRY)
+        if(NOT ARG_${_req})
+            message(FATAL_ERROR "cynnl_add_slang_shader: ${_req} is required")
+        endif()
     endforeach()
+    if(NOT ARG_OUTPUT_DIR AND NOT ARG_OUTPUT_HEADER)
+        message(FATAL_ERROR "cynnl_add_slang_shader(${ARG_NAME}): OUTPUT_DIR or OUTPUT_HEADER is required")
+    endif()
+    if(NOT ARG_STAGE)
+        set(ARG_STAGE compute)
+    endif()
+    if(NOT ARG_PROFILE)
+        set(ARG_PROFILE spirv_1_6)
+    endif()
+    if(NOT ARG_NAMESPACE)
+        set(ARG_NAMESPACE "cynnl::shaders")
+    endif()
+    if(NOT ARG_SYMBOL)
+        # snake_case NAME -> PascalCase symbol
+        string(REPLACE "_" ";" _parts "${ARG_NAME}")
+        set(ARG_SYMBOL "")
+        foreach(_p IN LISTS _parts)
+            string(SUBSTRING "${_p}" 0 1 _first)
+            string(SUBSTRING "${_p}" 1 -1 _rest)
+            string(TOUPPER "${_first}" _first_up)
+            string(APPEND ARG_SYMBOL "${_first_up}${_rest}")
+        endforeach()
+    endif()
+
+    cynnl_resolve_slangc()
+    cynnl_get_slang_include_dirs(_cynnl_slang_dir)
+    cynnl_get_public_slang_deps(_cynnl_slang_deps)
+
+    get_filename_component(_source "${ARG_SOURCE}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(ARG_OUTPUT_HEADER)
+        get_filename_component(_hpp_file "${ARG_OUTPUT_HEADER}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+        get_filename_component(_hpp_dir "${_hpp_file}" DIRECTORY)
+        if(ARG_OUTPUT_DIR)
+            get_filename_component(_spv_dir "${ARG_OUTPUT_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+        else()
+            set(_spv_dir "${_hpp_dir}")
+        endif()
+    else()
+        get_filename_component(_spv_dir "${ARG_OUTPUT_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+        set(_hpp_dir "${_spv_dir}")
+        set(_hpp_file "${_hpp_dir}/${ARG_NAME}_spv.hpp")
+    endif()
+    set(_spv_file "${_spv_dir}/${ARG_NAME}.spv")
+    file(MAKE_DIRECTORY "${_spv_dir}" "${_hpp_dir}")
 
     set(_slang_args
-        "${ARG_SOURCE}"
+        "${_source}"
         -target spirv
         -profile "${ARG_PROFILE}"
         -entry "${ARG_ENTRY}"
@@ -200,28 +314,58 @@ function(cynnl_add_slang_shader)
         -fvk-use-entrypoint-name
         -emit-spirv-directly
         -O2
-        -I "${PROJECT_SOURCE_DIR}/shaders/public"
-        -I "${PROJECT_SOURCE_DIR}/shaders/kernels"
-        -o "${_spv_file}"
     )
-
-    foreach(_cap ${ARG_CAPABILITIES})
+    foreach(_inc IN LISTS ARG_INCLUDE_DIRS CYNNL_SLANG_INCLUDE_DIRS)
+        get_filename_component(_inc "${_inc}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        list(APPEND _slang_args -I "${_inc}")
+    endforeach()
+    list(APPEND _slang_args -I "${_cynnl_slang_dir}")
+    foreach(_cap IN LISTS ARG_CAPABILITIES)
         list(APPEND _slang_args -capability "${_cap}")
     endforeach()
-    foreach(_def ${ARG_DEFINES})
+    foreach(_def IN LISTS ARG_DEFINES)
         list(APPEND _slang_args "-D${_def}")
     endforeach()
+    if(CYNNL_SLANG_WARNINGS_AS_ERRORS)
+        list(APPEND _slang_args -warnings-as-errors all)
+    endif()
+    list(APPEND _slang_args ${ARG_EXTRA_ARGS} -o "${_spv_file}")
+
+    set(_depfile_args "")
+    if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+        set(_depfile "${_spv_file}.d")
+        list(APPEND _slang_args -depfile "${_depfile}")
+        set(_depfile_args DEPFILE "${_depfile}")
+    endif()
 
     add_custom_command(
-        OUTPUT "${_spv_file}" "${_hpp_file}"
+        OUTPUT "${_spv_file}"
         COMMAND "${CYNNL_SLANGC}" ${_slang_args}
-        COMMAND "${CMAKE_COMMAND}"
-            "-DINPUT_SPV=${_spv_file}"
-            "-DOUTPUT_HPP=${_hpp_file}"
-            "-DSYMBOL_NAME=${_symbol}"
-            -P "${PROJECT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
-        DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS} "${PROJECT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+        DEPENDS "${_source}" ${ARG_DEPENDS} ${_cynnl_slang_deps} "${CYNNL_SLANGC}"
+        ${_depfile_args}
         COMMENT "Compiling Slang shader ${ARG_NAME} (${ARG_ENTRY}) -> SPIR-V"
         VERBATIM
     )
+
+    set(_embed_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpv.cmake")
+    add_custom_command(
+        OUTPUT "${_hpp_file}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT_SPV=${_spv_file}"
+            "-DOUTPUT_HPP=${_hpp_file}"
+            "-DSYMBOL_NAME=${ARG_SYMBOL}"
+            "-DNAMESPACE=${ARG_NAMESPACE}"
+            -P "${_embed_script}"
+        DEPENDS "${_spv_file}" "${_embed_script}"
+        COMMENT "Embedding SPIR-V ${ARG_NAME} -> ${ARG_NAMESPACE}::k${ARG_SYMBOL}Spv"
+        VERBATIM
+    )
+
+    if(ARG_TARGET)
+        target_sources(${ARG_TARGET} PRIVATE "${_hpp_file}")
+        target_include_directories(${ARG_TARGET} PRIVATE "${_hpp_dir}")
+    endif()
+
+    set(${ARG_NAME}_SPV_FILE "${_spv_file}" PARENT_SCOPE)
+    set(${ARG_NAME}_SPV_HEADER "${_hpp_file}" PARENT_SCOPE)
 endfunction()
