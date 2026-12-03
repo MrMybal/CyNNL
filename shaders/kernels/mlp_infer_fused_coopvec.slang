@@ -328,7 +328,7 @@ CoopVec<half, N> packSharedToCoopVec<int N>(uint lane) {
     return x;
 }
 
-CoopVec<half, 16> evalFusedCoopVec<int HidN>(uint lane, CynnlActivationParams ap) {
+CoopVec<half, HidN> evalFusedHidden<int HidN>(uint lane, CynnlActivationParams ap) {
     bool opt = (pc.useOptimalLayout != 0u);
     CynnlCoopLayerMeta l0 = gCoopLayers[0u];
     uint wOff0 = opt
@@ -371,14 +371,27 @@ CoopVec<half, 16> evalFusedCoopVec<int HidN>(uint lane, CynnlActivationParams ap
         h = cynnlCoopVecActivate<HidN>(h, lm.activation, ap);
     }
 
-    CynnlCoopLayerMeta lo = gCoopLayers[pc.numLayers - 1u];
-    uint wOffOut = opt
-        ? (pc.netOptWeightByteOff + lo.optWeightByteOff)
-        : ((pc.netRowMajorWeightHalfOff + lo.dstWeightHalfOff) * 2u);
-    uint bOffOut = (pc.netBiasHalfOff + lo.dstBiasHalfOff) * 2u;
-    CoopVec<half, 16> outV = cynnlCoopVecLinear<HidN, 16>(
-        h, gWeightBytes, wOffOut, gBiasBytes, bOffOut, opt);
-    return cynnlCoopVecActivate<16>(outV, lo.activation, ap);
+    return h;
+}
+
+void storeOutputs<int HidN, int OutN>(CoopVec<half, HidN> h, uint s, CynnlActivationParams ap) {
+    CoopVec<half, OutN> y = cynnlCoopVecLayer<HidN, OutN>(h, gCoopLayers[pc.numLayers - 1u], pc.netRowMajorWeightHalfOff,
+                                                          pc.netOptWeightByteOff, pc.netBiasHalfOff,
+                                                          pc.useOptimalLayout != 0u, gWeightBytes, gBiasBytes, ap);
+    uint outBase = s * pc.outputDim;
+    for (uint o = 0u; o < pc.outputDim; ++o) {
+        gOutputs[outBase + o] = float(y[int(o)]);
+    }
+}
+
+// Output width dispatch: paddedOut in {16, 32, 48, 64} (host guarantees outputDim <= 64).
+void evalAndStore<int HidN>(uint lane, uint s, CynnlActivationParams ap) {
+    CoopVec<half, HidN> h = evalFusedHidden<HidN>(lane, ap);
+    uint paddedOut = (pc.outputDim + 15u) & ~15u;
+    if (paddedOut <= 16u)      storeOutputs<HidN, 16>(h, s, ap);
+    else if (paddedOut == 32u) storeOutputs<HidN, 32>(h, s, ap);
+    else if (paddedOut == 48u) storeOutputs<HidN, 48>(h, s, ap);
+    else                       storeOutputs<HidN, 64>(h, s, ap);
 }
 
 [shader("compute")]
@@ -401,18 +414,13 @@ public void mainInferFusedCoopVec(uint3 cynnlGid : SV_GroupID, uint3 ltid : SV_G
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    CoopVec<half, 16> outVec;
-    if (pc.hiddenWidth == 16u)      outVec = evalFusedCoopVec<16>(lane, ap);
-    else if (pc.hiddenWidth == 32u) outVec = evalFusedCoopVec<32>(lane, ap);
+    // Host guarantees hiddenWidth in {16, 32, 64, 128} (<= 64 for the 64-wide variant).
+    if (pc.hiddenWidth == 16u)      evalAndStore<16>(lane, s, ap);
+    else if (pc.hiddenWidth == 32u) evalAndStore<32>(lane, s, ap);
 #if CYNNL_FUSED_MAX_W > 64
-    else if (pc.hiddenWidth == 64u) outVec = evalFusedCoopVec<64>(lane, ap);
-    else                            outVec = evalFusedCoopVec<128>(lane, ap);
+    else if (pc.hiddenWidth == 64u) evalAndStore<64>(lane, s, ap);
+    else                            evalAndStore<128>(lane, s, ap);
 #else
-    else                            outVec = evalFusedCoopVec<64>(lane, ap);
+    else                            evalAndStore<64>(lane, s, ap);
 #endif
-
-    uint outBase = s * pc.outputDim;
-    for (uint o = 0u; o < pc.outputDim; ++o) {
-        gOutputs[outBase + o] = float(outVec[int(o)]);
-    }
 }

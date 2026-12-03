@@ -1460,9 +1460,11 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     const auto& caps = ctx.capabilities();
     const uint32_t hiddenW = info.config.mlp.hiddenWidth;
     const uint32_t paddedOut = alignUp16(impl->outputDim);
+    // The CoopVec kernels are instantiated for hidden widths {16, 32, 64, 128} and padded output
+    // widths {16, 32, 48, 64}; other shapes fall back to CoopMat / FP16.
+    const bool coopVecHiddenOk = (hiddenW == 16u || hiddenW == 32u || hiddenW == 64u || hiddenW == 128u);
     const bool coopVecCompatible = caps.supportsCoopVec &&
-                                   (impl->outputDim <= 16u) &&
-                                   (hiddenW <= 128u) &&
+                                   (paddedOut <= 64u) && coopVecHiddenOk &&
                                    (impl->paddedEncodedDim <= 128u);
     // The CoopMat kernels keep one row of max(hidden, align16(out)) halves per sample in shared memory.
     const bool coopMatCompatible = caps.canUseCoopMat16x16x16 &&

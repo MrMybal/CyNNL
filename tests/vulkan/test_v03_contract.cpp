@@ -806,3 +806,42 @@ TEST_CASE("Vulkan v0.3: SyncScope with a narrowed entry scope and an exit barrie
     const auto yb = readFloats(outB, N * 3);
     CHECK(maxAbsDiff(ya, yb) < 1e-3f);
 }
+
+TEST_CASE("Vulkan v0.3: CoopVec inference up to 64 outputs, other hidden widths fall back") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    const bool coopVec = h.ctx().capabilities().supportsCoopVec;
+
+    struct Shape { uint32_t hidden, out; };
+    for (Shape sh : {Shape{32, 20}, Shape{64, 32}, Shape{16, 40}, Shape{128, 64}}) {
+        CAPTURE(sh.hidden);
+        CAPTURE(sh.out);
+        NetworkConfig cfg = makeGridConfig(sh.hidden, sh.out);
+        cfg.ema.enabled = false;
+        std::vector<float> in, tgt;
+        makeData(384, sh.out, in, tgt, 5);
+        runBackendSweep(cfg, in, 384, "coopvec-out");
+        if (coopVec) {
+            for (bool fused : {true, false}) {
+                VkNetworkCreateInfo vci{cfg, 384, ExecutionBackend::GpuCoopVec, ExecutionBackend::GpuFp16};
+                vci.enableTraining = false;
+                vci.enableFusedInference = fused;
+                auto net = VkNetwork::create(h.ctx(), vci);
+                REQUIRE(net.ok());
+                CHECK(net.value().activeInferBackend() == ExecutionBackend::GpuCoopVec);
+            }
+        }
+    }
+
+    // Widths the CoopVec kernels are not instantiated for, and outputs > 64, use another backend.
+    for (Shape sh : {Shape{48, 3}, Shape{96, 8}, Shape{32, 80}}) {
+        CAPTURE(sh.hidden);
+        CAPTURE(sh.out);
+        VkNetworkCreateInfo vci{makeGridConfig(sh.hidden, sh.out), 256, ExecutionBackend::GpuCoopVec,
+                                ExecutionBackend::GpuFp16};
+        vci.enableTraining = false;
+        auto net = VkNetwork::create(h.ctx(), vci);
+        REQUIRE(net.ok());
+        CHECK(net.value().activeInferBackend() != ExecutionBackend::GpuCoopVec);
+    }
+}
