@@ -3,6 +3,8 @@
 
 #include "cynnl/vk/buffer.hpp"
 
+#include <string>
+
 #include <cstring>
 #include <utility>
 
@@ -189,16 +191,27 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
     si.pCommandBuffers = &cmd;
 
     const VkResult subRes = tbl.vkQueueSubmit(queue, 1, &si, fence);
+    VkResult waitRes = VK_SUCCESS;
     if (subRes == VK_SUCCESS) {
-        tbl.vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+        waitRes = tbl.vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+
+    if (subRes != VK_SUCCESS) {
+        tbl.vkDestroyFence(ctx.device(), fence, nullptr);
+        tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
+        return Status::error(StatusCode::IoError,
+                             "vkQueueSubmit failed (VkResult " + std::to_string(static_cast<int>(subRes)) + ")");
+    }
+    if (waitRes != VK_SUCCESS) {
+        // Device lost / timeout: the command buffer may still be pending, so it is NOT freed here
+        // (freeing a pending command buffer is undefined behaviour). The fence is leaked for the
+        // same reason; the device is unusable anyway after VK_ERROR_DEVICE_LOST.
+        return Status::error(StatusCode::IoError,
+                             "vkWaitForFences failed (VkResult " + std::to_string(static_cast<int>(waitRes)) + ")");
     }
 
     tbl.vkDestroyFence(ctx.device(), fence, nullptr);
     tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
-
-    if (subRes != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkQueueSubmit failed");
-    }
     return Status::success();
 }
 
