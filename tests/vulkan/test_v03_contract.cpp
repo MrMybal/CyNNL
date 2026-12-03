@@ -379,3 +379,71 @@ TEST_CASE("Vulkan v0.3: argument validation") {
     VkNetworkCreateInfo qci{qat, 64};
     CHECK_FALSE(VkNetwork::create(h.ctx(), qci).ok());
 }
+
+TEST_CASE("Vulkan v0.3: split train API with an external L2 gradient matches recordTrainStep(L2)") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    for (ExecutionBackend backend : {ExecutionBackend::GpuFp16, ExecutionBackend::GpuCoopMat}) {
+        CAPTURE(static_cast<int>(backend));
+        const NetworkConfig cfg = makeGridConfig(32, 3);
+        auto cpuRes = CpuNetwork::create(cfg);
+        REQUIRE(cpuRes.ok());
+
+        constexpr uint32_t N = 256;
+        VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, backend};
+        auto refRes = VkNetwork::create(h.ctx(), vci);
+        auto extRes = VkNetwork::create(h.ctx(), vci);
+        REQUIRE(refRes.ok());
+        REQUIRE(extRes.ok());
+        auto& ref = refRes.value();
+        auto& ext = extRes.value();
+        if (ext.activeTrainBackend() != backend) {
+            MESSAGE("backend unavailable on this device: skipped");
+            continue;
+        }
+        REQUIRE(ref.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+        REQUIRE(ext.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+
+        std::vector<float> inputs, targets;
+        makeData(N, 3, inputs, targets, 314);
+        auto inBuf = h.makeHostStorageBuffer(inputs);
+        auto tgtBuf = h.makeHostStorageBuffer(targets);
+        auto outBuf = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+        auto gradBuf = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+
+        for (int step = 0; step < 4; ++step) {
+            REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+                CHECK(ref.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+                CHECK(ext.recordTrainForward(cmd, inBuf.slice(), outBuf.slice(), N).ok());
+                h.ctx().barrierToHost(cmd);
+            }).ok());
+            const auto out = readFloats(outBuf, N * 3);
+            std::vector<float> grad(N * 3);
+            const float invN = 1.0f / static_cast<float>(N * 3);
+            for (size_t i = 0; i < grad.size(); ++i) grad[i] = 2.0f * (out[i] - targets[i]) * invN;
+            REQUIRE(gradBuf.uploadHost(grad.data(), grad.size() * sizeof(float)).ok());
+            REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+                CHECK(ext.recordTrainBackward(cmd, inBuf.slice(), gradBuf.slice(), N).ok());
+            }).ok());
+        }
+
+        auto a = CpuNetwork::create(cfg);
+        auto b = CpuNetwork::create(cfg);
+        REQUIRE(a.ok());
+        REQUIRE(b.ok());
+        REQUIRE(ref.downloadToCpu(h.queue(), h.commandPool(), a.value()).ok());
+        REQUIRE(ext.downloadToCpu(h.queue(), h.commandPool(), b.value()).ok());
+        // CoopMat keeps dPre in FP16 and accumulates dW with float atomics (order-dependent), so a
+        // 1-ulp difference in dL/dOut may round differently; a wrong scale would be off by >= 1e-2.
+        const float tol = (backend == ExecutionBackend::GpuCoopMat) ? 3e-3f : 1e-4f;
+        CHECK(maxAbsDiff(a.value().mlpMasterParams(), b.value().mlpMasterParams()) < tol);
+        CHECK(maxAbsDiff(a.value().encMasterParams(), b.value().encMasterParams()) < tol);
+        auto sa = ref.readStepCount(h.queue(), h.commandPool());
+        auto sb = ext.readStepCount(h.queue(), h.commandPool());
+        REQUIRE(sa.ok());
+        REQUIRE(sb.ok());
+        CHECK(sa.value() == 4u);
+        CHECK(sb.value() == 4u);
+    }
+}

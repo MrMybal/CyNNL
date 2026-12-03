@@ -111,6 +111,40 @@ public:
                                  uint32_t maxSamples,
                                  uint32_t networkId = 0);
 
+    // Split train API (v0.3) for losses computed by the host (image-space, perceptual, adversarial...):
+    //   1. recordTrainForward  : writes the network outputs, compact FP32 [sampleCount][outputDim], to
+    //                            `outputsBuf` (empty slice = trainOutputsBuffer()).
+    //   2. host pass           : writes dL/dOutput, compact FP32 [sampleCount][outputDim], already
+    //                            normalised by the host loss (no 1/N is applied by CyNNL).
+    //   3. recordTrainBackward : backward + optimizer step with dL/dOutput * gradScale (the dynamic loss
+    //                            scale is applied on top and removed again by the optimizer).
+    // Same inputs, sample count and networkId in 1 and 3; no other training call in between.
+    Status recordTrainForward(VkCommandBuffer cmd,
+                              BufferSlice trainInBuf,
+                              BufferSlice outputsBuf,
+                              uint32_t sampleCount,
+                              uint32_t networkId = 0);
+    Status recordTrainBackward(VkCommandBuffer cmd,
+                               BufferSlice trainInBuf,
+                               BufferSlice dLdOutputBuf,
+                               uint32_t sampleCount,
+                               uint32_t networkId = 0,
+                               float gradScale = 1.0f);
+    Status recordTrainForwardIndirect(VkCommandBuffer cmd,
+                                      BufferSlice trainInBuf,
+                                      BufferSlice outputsBuf,
+                                      BufferSlice indirectCountBuf,
+                                      uint32_t maxSamples,
+                                      uint32_t networkId = 0);
+    Status recordTrainBackwardIndirect(VkCommandBuffer cmd,
+                                       BufferSlice trainInBuf,
+                                       BufferSlice dLdOutputBuf,
+                                       BufferSlice indirectCountBuf,
+                                       uint32_t maxSamples,
+                                       uint32_t networkId = 0,
+                                       float gradScale = 1.0f);
+    [[nodiscard]] BufferSlice trainOutputsBuffer() const noexcept; // [maxTrainBatchSize][outputDim] FP32
+
     // -----------------------------------------------------------------------
     // Synchronous weight transfer helpers (CPU <-> GPU)
     // -----------------------------------------------------------------------

@@ -63,7 +63,7 @@ struct CoopMatPC {
     float softplusBeta;
     float safeExpMaxLog;
     uint actStride;          // halves per sample row: max(hidden, align16(outputDim), 16)
-    uint pad1;
+    float gradScale;         // CYNNL_LOSS_EXTERNAL only: scale applied to the host-supplied dL/dOut
 };
 
 [[vk::push_constant]]
@@ -359,6 +359,9 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
             }
+            if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers && s < count && col < m.outDim) {
+                gOutputsOrDEnc[s * pc.outputDim + col] = float(hPost); // split train API: forward outputs
+            }
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -421,6 +424,9 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
             }
+            if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers && s < count && col < m.outDim) {
+                gOutputsOrDEnc[s * pc.outputDim + col] = float(hPost); // split train API: forward outputs
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         pingIsSrc = !pingIsSrc;
@@ -459,7 +465,8 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 
     float sampleLoss = 0.0;
     float invN = (count > 0u) ? (1.0 / float(count * pc.outputDim)) : 0.0;
-    float gradNorm = invN * asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
+    float stateScale = asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
+    float gradNorm = invN * stateScale;
 
     for (uint o = 0u; o < lastMeta.paddedOut; ++o) {
         float dPre = 0.0;
@@ -496,6 +503,9 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 dOut = (sgn / denom) * gradNorm;
                 break;
             }
+            case CYNNL_LOSS_EXTERNAL:
+                dOut = t * pc.gradScale * stateScale; // t = host dL/dOut
+                break;
             case CYNNL_LOSS_HUBER: {
                 float absD = abs(diff);
                 if (absD <= pc.huberDelta) {

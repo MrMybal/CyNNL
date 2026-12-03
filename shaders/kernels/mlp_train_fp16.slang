@@ -24,7 +24,7 @@ struct TrainMlpPC {
     uint pad0;
     float lossEpsilon;
     float huberDelta;
-    float lossScale;
+    float gradScale;      // CYNNL_LOSS_EXTERNAL only (the loss scale comes from the train state)
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
@@ -92,6 +92,9 @@ public void mainTrainForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_G
             gPreActs[cacheBase + o] = acc;
             gPostActs[cacheBase + o] = post;
             nextIn[o] = post;
+            if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers) {
+                gDEncodedOut[s * pc.outputDim + o] = post; // split train API: forward outputs
+            }
         }
         for (uint o = 0u; o < lay.outDim; ++o) {
             curIn[o] = nextIn[o];
@@ -130,7 +133,8 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
 
     if (active && count > 0u) {
         float invN = 1.0 / float(count * pc.outputDim);
-        float gradNorm = invN * asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
+        float stateScale = asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
+        float gradNorm = invN * stateScale;
         uint lastCacheBase = (pc.numLayers - 1u) * layerPlane + s * stride;
         uint tgtBase = s * pc.outputDim;
 
@@ -165,6 +169,9 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
                 gVal = (sgn / denom) * gradNorm;
                 break;
             }
+            case CYNNL_LOSS_EXTERNAL:
+                gVal = t * pc.gradScale * stateScale; // t = host dL/dOut
+                break;
             case CYNNL_LOSS_HUBER: {
                 float absD = abs(diff);
                 if (absD <= pc.huberDelta) {

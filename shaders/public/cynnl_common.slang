@@ -22,6 +22,9 @@ public static const uint CYNNL_LOSS_RELATIVE_L2 = 1u;
 public static const uint CYNNL_LOSS_L1          = 2u;
 public static const uint CYNNL_LOSS_RELATIVE_L1 = 3u;
 public static const uint CYNNL_LOSS_HUBER       = 4u;
+// Split train API (v0.3): the targets binding carries dL/dOutput supplied by the host, already
+// normalised by the host's own loss; it is multiplied by gradScale and the train-state loss scale.
+public static const uint CYNNL_LOSS_EXTERNAL    = 5u;
 
 // Encoding IDs (match cynnl::EncodingType enum)
 public static const uint CYNNL_ENC_IDENTITY            = 0u;

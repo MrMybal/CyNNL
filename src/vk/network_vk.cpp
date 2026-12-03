@@ -54,7 +54,8 @@ constexpr uint32_t kTrainStateActive = 6u;
 constexpr uint32_t kTrainStateInvScale = 7u;
 constexpr uint32_t kTrainStateSamples = 8u;
 constexpr uint32_t kTrainStateSkipped = 9u;
-constexpr uint32_t kTrainStateStrideU32 = 64u; // 256 bytes: satisfies every minStorageBufferOffsetAlignment
+constexpr uint32_t kTrainStateStrideU32 = 64u;
+constexpr uint32_t kLossExternal = 5u; // CYNNL_LOSS_EXTERNAL: host-supplied dL/dOutput // 256 bytes: satisfies every minStorageBufferOffsetAlignment
 
 // ---------------------------------------------------------------------------
 // GPU-side descriptor & push constant structs (exact match with Slang shaders)
@@ -165,7 +166,7 @@ struct TrainMlpPC {
     uint32_t pad0;
     float lossEpsilon;
     float huberDelta;
-    float lossScale;
+    float gradScale; // LossType external (split train API) only
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
@@ -989,10 +990,21 @@ struct VkNetwork::Impl {
         return Status::success();
     }
 
+    // Full: forward + loss + backward + optimizer. Forward/Backward: the split train API (v0.3), where
+    // the host supplies dL/dOutput (`targetBuf`) between the two phases and Forward writes the outputs
+    // to `outputsBuf` (compact FP32 [count][outputDim]).
+    enum class TrainPhase : uint32_t { Full, Forward, Backward };
+
     Status recordTrainInternal(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice targetBuf,
-                             uint32_t sampleCount, bool isIndirect, BufferSlice countBuf,
-                             uint32_t maxSamples, uint32_t networkId) {
+                               uint32_t sampleCount, bool isIndirect, BufferSlice countBuf,
+                               uint32_t maxSamples, uint32_t networkId,
+                               TrainPhase phase = TrainPhase::Full, BufferSlice outputsBuf = {},
+                               float gradScale = 1.0f) {
         if (!enableTraining || maxTrainBatchSize == 0u) return Status::success();
+        const bool external = (phase != TrainPhase::Full);
+        const bool doForward = (phase != TrainPhase::Backward);
+        const bool doBackward = (phase != TrainPhase::Forward);
+        const uint32_t lossType = external ? kLossExternal : static_cast<uint32_t>(cfg.loss);
 
         const auto& tbl = ctx->table();
         const uint32_t cappedMax = std::min(maxSamples, maxTrainBatchSize);
@@ -1006,8 +1018,10 @@ struct VkNetwork::Impl {
 
         // 1. Reset the loss word. Gradients are cleared by the optimizer pass of the previous step
         //    (only the very first step needs a full clear).
-        tbl.vkCmdFillBuffer(cmd, stateSlice.buffer, stateSlice.offset + kTrainStateLoss * sizeof(uint32_t),
-                            sizeof(uint32_t), 0u);
+        if (doForward) {
+            tbl.vkCmdFillBuffer(cmd, stateSlice.buffer, stateSlice.offset + kTrainStateLoss * sizeof(uint32_t),
+                                sizeof(uint32_t), 0u);
+        }
         if (gradsNeedClear) {
             tbl.vkCmdFillBuffer(cmd, mlpGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
             if (encParamsPerNet > 0) tbl.vkCmdFillBuffer(cmd, encGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
@@ -1021,9 +1035,11 @@ struct VkNetwork::Impl {
         ctx->barrierAllComputeTransfer(cmd);
 
         // 2. Encode forward (into train-sized encodedScratchBuf)
-        CYNNL_TRY(recordEncodeInternal(cmd, inBuf, encodedScratchBuf.slice(), effectiveDirectCount,
-                                       isIndirect, countBuf, cappedMax, false, networkId));
-        ctx->barrierComputeToCompute(cmd);
+        if (doForward) {
+            CYNNL_TRY(recordEncodeInternal(cmd, inBuf, encodedScratchBuf.slice(), effectiveDirectCount,
+                                           isIndirect, countBuf, cappedMax, false, networkId));
+            ctx->barrierComputeToCompute(cmd);
+        }
 
         // 3 & 4. MLP Forward + Loss + Backward (CoopMat Tensor Cores OR universal FP16)
         if (useCoopMatTrain) {
@@ -1044,13 +1060,14 @@ struct VkNetwork::Impl {
             cpc.netWeightHalfOffset = networkId * coopWeightHalfStride;
             cpc.netBiasHalfOffset = networkId * coopBiasHalfStride;
             cpc.netMlpParamOffset = networkId * mlpStrideFloats;
-            cpc.lossType = static_cast<uint32_t>(cfg.loss);
+            cpc.lossType = lossType;
+            cpc.gradScale = gradScale;
             cpc.needDEncoded = (encParamsPerNet > 0) ? 1u : 0u;
             cpc.splitK = splitK;
             cpc.indirectCountOffsetU32 = isIndirect ? countOffsetU32 : 0u;
             cpc.lossEpsilon = cfg.lossEpsilon;
             cpc.huberDelta = cfg.huberDelta;
-            cpc.lossScale = cfg.optimizer.lossScale;
+            cpc.lossScale = 1.0f; // unused since 0.3 (train state)
             cpc.leakyAlpha = cfg.mlp.leakyReluAlpha;
             cpc.softplusBeta = cfg.mlp.softplusBeta;
             cpc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
@@ -1071,16 +1088,19 @@ struct VkNetwork::Impl {
                 isIndirect ? countBuf : dummyCountBuf.slice()
             };
 
-            // 3a. CoopMat Fused Forward
-            {
-                CYNNL_TRY(bindKernel(pipeTrainFwdCoopMat, cmd, cmBufs, cpc, BindingHint::Transient));
+            // 3a. CoopMat Fused Forward (binding 4 receives the outputs in the split API)
+            if (doForward) {
+                auto fwdBufs = cmBufs;
+                if (external) fwdBufs[4] = outputsBuf;
+                CYNNL_TRY(bindKernel(pipeTrainFwdCoopMat, cmd, fwdBufs, cpc, BindingHint::Transient));
                 if (isIndirect) {
                     tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 16);
                 } else {
                     cynnl::vk::dispatchLinear(*ctx, cmd, (effectiveDirectCount + 31u) / 32u);
                 }
+                ctx->barrierComputeToCompute(cmd);
             }
-            ctx->barrierComputeToCompute(cmd);
+            if (!doBackward) return Status::success();
 
             // 4a. CoopMat Fused Loss + Backward dX
             {
@@ -1110,12 +1130,12 @@ struct VkNetwork::Impl {
             tpc.outputDim = outputDim;
             tpc.numLayers = numLayers;
             tpc.netMlpParamOffset = networkId * mlpStrideFloats;
-            tpc.lossType = static_cast<uint32_t>(cfg.loss);
+            tpc.lossType = lossType;
             tpc.needDEncoded = (encParamsPerNet > 0) ? 1u : 0u;
             tpc.indirectCountOffsetU32 = isIndirect ? countOffsetU32 : 0u;
             tpc.lossEpsilon = cfg.lossEpsilon;
             tpc.huberDelta = cfg.huberDelta;
-            tpc.lossScale = cfg.optimizer.lossScale;
+            tpc.gradScale = gradScale;
             tpc.leakyAlpha = cfg.mlp.leakyReluAlpha;
             tpc.softplusBeta = cfg.mlp.softplusBeta;
             tpc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
@@ -1133,15 +1153,18 @@ struct VkNetwork::Impl {
                 isIndirect ? countBuf : dummyCountBuf.slice()
             };
 
-            {
-                CYNNL_TRY(bindKernel(pipeTrainFwd, cmd, trainBufs, tpc, BindingHint::Transient));
+            if (doForward) { // binding 7 receives the outputs in the split API
+                auto fwdBufs = trainBufs;
+                if (external) fwdBufs[7] = outputsBuf;
+                CYNNL_TRY(bindKernel(pipeTrainFwd, cmd, fwdBufs, tpc, BindingHint::Transient));
                 if (isIndirect) {
                     tbl.vkCmdDispatchIndirect(cmd, indirectCmdBuf.handle(), 0);
                 } else {
                     cynnl::vk::dispatchLinear(*ctx, cmd, (effectiveDirectCount + 63u) / 64u);
                 }
+                ctx->barrierComputeToCompute(cmd);
             }
-            ctx->barrierComputeToCompute(cmd);
+            if (!doBackward) return Status::success();
 
             {
                 CYNNL_TRY(bindKernel(pipeTrainBwd, cmd, trainBufs, tpc, BindingHint::Transient));
@@ -1935,6 +1958,67 @@ Status VkNetwork::recordTrainStepIndirect(VkCommandBuffer cmd, BufferSlice train
     return impl_->recordTrainInternal(cmd, trainInBuf, trainTargetBuf, maxSamples, true, indirectCountBuf,
                                       maxSamples, networkId);
 }
+
+// Split train API (external loss): forward writes the outputs, the host computes dL/dOutput, backward
+// consumes it and runs the optimizer. No other training call may be recorded between the two phases
+// (the activation caches are shared by all networks of this VkNetwork).
+Status VkNetwork::recordTrainForward(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice outputsBuf,
+                                     uint32_t sampleCount, uint32_t networkId) {
+    CYNNL_TRY(impl_->checkNetworkId(networkId));
+    if (!impl_->enableTraining) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainForward: network created with enableTraining = false");
+    }
+    if (!outputsBuf.valid()) outputsBuf = impl_->trainOutputsBuf.slice();
+    impl_->ctx->barrierAllComputeTransfer(cmd);
+    return impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), sampleCount, false, {},
+                                      std::max(sampleCount, 1u), networkId, Impl::TrainPhase::Forward, outputsBuf);
+}
+
+Status VkNetwork::recordTrainBackward(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice dLdOutputBuf,
+                                      uint32_t sampleCount, uint32_t networkId, float gradScale) {
+    CYNNL_TRY(impl_->checkNetworkId(networkId));
+    if (!impl_->enableTraining) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainBackward: network created with enableTraining = false");
+    }
+    if (!dLdOutputBuf.valid()) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainBackward: empty dL/dOutput slice");
+    }
+    impl_->ctx->barrierAllComputeTransfer(cmd);
+    return impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, sampleCount, false, {},
+                                      std::max(sampleCount, 1u), networkId, Impl::TrainPhase::Backward, {},
+                                      gradScale);
+}
+
+Status VkNetwork::recordTrainForwardIndirect(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice outputsBuf,
+                                             BufferSlice indirectCountBuf, uint32_t maxSamples, uint32_t networkId) {
+    CYNNL_TRY(impl_->checkNetworkId(networkId));
+    if (!impl_->enableTraining) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainForwardIndirect: network created with enableTraining = false");
+    }
+    CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
+    if (!outputsBuf.valid()) outputsBuf = impl_->trainOutputsBuf.slice();
+    impl_->ctx->barrierAllComputeTransfer(cmd);
+    return impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), maxSamples, true,
+                                      indirectCountBuf, maxSamples, networkId, Impl::TrainPhase::Forward, outputsBuf);
+}
+
+Status VkNetwork::recordTrainBackwardIndirect(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice dLdOutputBuf,
+                                              BufferSlice indirectCountBuf, uint32_t maxSamples, uint32_t networkId,
+                                              float gradScale) {
+    CYNNL_TRY(impl_->checkNetworkId(networkId));
+    if (!impl_->enableTraining) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainBackwardIndirect: network created with enableTraining = false");
+    }
+    if (!dLdOutputBuf.valid()) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainBackwardIndirect: empty dL/dOutput slice");
+    }
+    CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
+    impl_->ctx->barrierAllComputeTransfer(cmd);
+    return impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, maxSamples, true, indirectCountBuf,
+                                      maxSamples, networkId, Impl::TrainPhase::Backward, {}, gradScale);
+}
+
+BufferSlice VkNetwork::trainOutputsBuffer() const noexcept { return impl_->trainOutputsBuf.slice(); }
 
 // ---------------------------------------------------------------------------
 // CPU <-> GPU transfers: one staging buffer and one submission each way, optimizer state included.
