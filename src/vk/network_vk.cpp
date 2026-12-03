@@ -38,6 +38,7 @@
 #include <cmath>
 #include <array>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace cynnl::vk {
@@ -548,6 +549,9 @@ struct VkNetwork::Impl {
     }
 
     Status checkNetworkId(uint32_t networkId) const;
+    Status checkSlice(BufferSlice slice, uint64_t elems, const char* what) const;
+    Status checkIo(BufferSlice in, uint32_t inDim, BufferSlice out, uint32_t outDim, uint32_t count,
+                   uint32_t networkId) const;
     Status prepareCountSlice(BufferSlice& countBuf);
     Status recordInferChunk(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
                             uint32_t sampleCount, bool isIndirect, BufferSlice countBuf,
@@ -1829,6 +1833,80 @@ Status VkNetwork::Impl::checkNetworkId(uint32_t networkId) const {
     return Status::success();
 }
 
+Status VkNetwork::Impl::checkSlice(BufferSlice slice, uint64_t elems, const char* what) const {
+    const auto& lim = ctx->limits();
+    const VkDeviceSize bytes = elems * sizeof(float);
+    if (!slice.valid()) {
+        return Status::error(StatusCode::InvalidArgument, std::string(what) + ": empty buffer slice");
+    }
+    if (slice.size < bytes) {
+        return Status::error(StatusCode::InvalidArgument, std::string(what) + ": slice smaller than sampleCount * dim * 4 bytes");
+    }
+    const VkDeviceSize align = std::max<VkDeviceSize>(lim.minStorageBufferOffsetAlignment, 1u);
+    if ((slice.offset % align) != 0u) {
+        return Status::error(StatusCode::InvalidArgument, std::string(what) + ": offset not aligned to minStorageBufferOffsetAlignment");
+    }
+    if (lim.maxStorageBufferRange != 0u && bytes > lim.maxStorageBufferRange) {
+        return Status::error(StatusCode::InvalidArgument, std::string(what) + ": range exceeds maxStorageBufferRange (split the batch)");
+    }
+    return Status::success();
+}
+
+Status VkNetwork::Impl::checkIo(BufferSlice in, uint32_t inDim, BufferSlice out, uint32_t outDim, uint32_t count,
+                                uint32_t networkId) const {
+    CYNNL_TRY(checkNetworkId(networkId));
+    if (count == 0u) return Status::success();
+    CYNNL_TRY(checkSlice(in, static_cast<uint64_t>(count) * inDim, "input"));
+    CYNNL_TRY(checkSlice(out, static_cast<uint64_t>(count) * outDim, "output/target"));
+    if (in.buffer == out.buffer) {
+        const VkDeviceSize inEnd = in.offset + static_cast<VkDeviceSize>(count) * inDim * sizeof(float);
+        const VkDeviceSize outEnd = out.offset + static_cast<VkDeviceSize>(count) * outDim * sizeof(float);
+        if (in.offset < outEnd && out.offset < inEnd) {
+            return Status::error(StatusCode::InvalidArgument, "input and output/target ranges overlap");
+        }
+    }
+    return Status::success();
+}
+
+Status VkNetwork::validateInfer(BufferSlice inBuf, BufferSlice outBuf, uint32_t sampleCount, uint32_t networkId) const {
+    return impl_->checkIo(inBuf, impl_->inputDim, outBuf, impl_->outputDim, sampleCount, networkId);
+}
+
+Status VkNetwork::validateTrainStep(BufferSlice trainInBuf, BufferSlice trainTargetBuf, uint32_t sampleCount,
+                                    uint32_t networkId) const {
+    if (!impl_->enableTraining) {
+        return Status::error(StatusCode::InvalidArgument, "network created with enableTraining = false");
+    }
+    if (sampleCount > impl_->maxTrainBatchSize) {
+        return Status::error(StatusCode::InvalidArgument, "sampleCount exceeds maxTrainBatchSize");
+    }
+    return impl_->checkIo(trainInBuf, impl_->inputDim, trainTargetBuf, impl_->outputDim, sampleCount, networkId);
+}
+
+Result<VkNetworkRequirements> VkNetwork::queryRequirements(const VkContext& ctx, const VkNetworkCreateInfo& info) {
+    auto net = VkNetwork::create(ctx, info); // builds and releases a temporary network
+    if (!net.ok()) return net.status();
+    const auto& im = *net.value().impl_;
+    VkNetworkRequirements r{};
+    r.inferBackend = im.inferBackend;
+    r.trainBackend = im.trainBackend;
+    r.coopVecOptimalLayout = im.useCoopVecOptimalLayout;
+    r.usesPushDescriptors = ctx.capabilities().supportsPushDescriptor;
+    r.deviceBytes = im.allocatedDeviceBytes;
+    r.inputBytesPerSample = im.inputDim * sizeof(float);
+    r.outputBytesPerSample = im.outputDim * sizeof(float);
+    r.encodedBytesPerSample = im.encodedDim * sizeof(float);
+    r.maxInferChunkSamples = im.enableFusedInference
+        ? UINT32_MAX
+        : static_cast<uint32_t>(im.encodedScratchBuf.size() / std::max<uint64_t>(1u, r.encodedBytesPerSample));
+    r.maxTrainBatchSize = im.maxTrainBatchSize;
+    const uint64_t range = ctx.limits().maxStorageBufferRange;
+    r.maxSamplesPerRange = (range == 0u) ? UINT32_MAX
+        : static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX,
+              range / std::max<uint64_t>(1u, std::max(r.inputBytesPerSample, r.outputBytesPerSample))));
+    return r;
+}
+
 Status VkNetwork::Impl::prepareCountSlice(BufferSlice& countBuf) {
     if (!countBuf.valid()) {
         return Status::error(StatusCode::InvalidArgument, "indirect count slice is empty");
@@ -1885,6 +1963,7 @@ Status VkNetwork::recordInferMlpOnly(VkCommandBuffer cmd, BufferSlice encodedInB
 
 Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
                               uint32_t sampleCount, bool useEmaWeights, uint32_t networkId) {
+    CYNNL_TRY(validateInfer(inBuf, outBuf, sampleCount, networkId));
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (sampleCount == 0u) return Status::success();
     impl_->ctx->barrierAllComputeTransfer(cmd);
@@ -1937,6 +2016,7 @@ Status VkNetwork::recordInferIndirect(VkCommandBuffer cmd, BufferSlice inBuf, Bu
 
 Status VkNetwork::recordTrainStep(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice trainTargetBuf,
                                   uint32_t sampleCount, uint32_t networkId) {
+    CYNNL_TRY(validateTrainStep(trainInBuf, trainTargetBuf, sampleCount, networkId));
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (!impl_->enableTraining) {
         return Status::error(StatusCode::InvalidArgument, "recordTrainStep: network created with enableTraining = false");

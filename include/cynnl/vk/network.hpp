@@ -34,6 +34,21 @@ struct VkNetworkCreateInfo {
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 };
 
+// What VkNetwork::create would select and allocate for a create info on a given device (v0.3).
+struct VkNetworkRequirements {
+    ExecutionBackend inferBackend = ExecutionBackend::GpuFp16;
+    ExecutionBackend trainBackend = ExecutionBackend::GpuFp16;
+    bool coopVecOptimalLayout = false;
+    bool usesPushDescriptors = false;
+    uint64_t deviceBytes = 0;           // DEVICE_LOCAL bytes allocated by the network
+    uint32_t inputBytesPerSample = 0;
+    uint32_t outputBytesPerSample = 0;
+    uint32_t encodedBytesPerSample = 0;
+    uint32_t maxInferChunkSamples = 0;  // recordInfer splits larger batches (UINT32_MAX when fused)
+    uint32_t maxTrainBatchSize = 0;     // recordTrainStep refuses larger sample counts
+    uint32_t maxSamplesPerRange = 0;    // largest batch whose in/out slice fits maxStorageBufferRange
+};
+
 class VkNetwork {
 public:
     VkNetwork(); // Out-of-line default ctor (avoids MSVC C2027/C2338 on incomplete Impl in client structs)
@@ -45,6 +60,17 @@ public:
     VkNetwork& operator=(VkNetwork&&) noexcept;
 
     static Result<VkNetwork> create(const VkContext& ctx, const VkNetworkCreateInfo& info);
+    // Creates and releases a temporary network to report the backends and sizes create() would use.
+    static Result<VkNetworkRequirements> queryRequirements(const VkContext& ctx, const VkNetworkCreateInfo& info);
+
+    // Checks a call without recording anything (v0.3): networkId, non-empty slices large enough for
+    // sampleCount, offsets aligned to minStorageBufferOffsetAlignment, ranges <= maxStorageBufferRange,
+    // no input/output overlap and, for training, sampleCount <= maxTrainBatchSize. recordInfer and
+    // recordTrainStep run the same checks and record nothing when they fail.
+    [[nodiscard]] Status validateInfer(BufferSlice inBuf, BufferSlice outBuf, uint32_t sampleCount,
+                                       uint32_t networkId = 0) const;
+    [[nodiscard]] Status validateTrainStep(BufferSlice trainInBuf, BufferSlice trainTargetBuf, uint32_t sampleCount,
+                                           uint32_t networkId = 0) const;
 
     // Train state of one network, kept on the GPU (v0.3). Step counters and the dynamic loss scale
     // advance on the GPU, so command buffers can be re-submitted and indirect counts of 0 are no-ops.

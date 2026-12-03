@@ -633,3 +633,35 @@ TEST_CASE("Vulkan v0.3: non-blocking weight readback, layer upload and reinitial
     REQUIRE(steps.ok());
     CHECK(steps.value() == 0u);
 }
+
+TEST_CASE("Vulkan v0.3: validateInfer / validateTrainStep and queryRequirements") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    const NetworkConfig cfg = makeGridConfig(32, 3);
+    VkNetworkCreateInfo vci{cfg, 128, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+    vci.enableFusedInference = false;
+    vci.maxInferBatchSize = 300;
+
+    auto req = VkNetwork::queryRequirements(h.ctx(), vci);
+    REQUIRE(req.ok());
+    CHECK(req.value().inferBackend == ExecutionBackend::GpuFp16);
+    CHECK(req.value().inputBytesPerSample == 8u);
+    CHECK(req.value().outputBytesPerSample == 12u);
+    CHECK(req.value().maxInferChunkSamples >= 300u);
+    CHECK(req.value().maxTrainBatchSize == 128u);
+    CHECK(req.value().deviceBytes > 0u);
+
+    auto vkRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& net = vkRes.value();
+    auto io = h.makeEmptyHostStorageBuffer(4096);
+    CHECK(net.validateInfer(io.slice(0, 128 * 8), io.slice(1024, 128 * 12), 128).ok());
+    CHECK_FALSE(net.validateInfer(io.slice(0, 128 * 8), io.slice(512, 128 * 12), 128).ok());  // overlap
+    CHECK_FALSE(net.validateInfer(io.slice(0, 64), io.slice(1024, 128 * 12), 128).ok());      // too small
+    CHECK_FALSE(net.validateInfer(io.slice(4, 1024), io.slice(2048, 128 * 12), 128).ok());    // misaligned
+    CHECK_FALSE(net.validateInfer(BufferSlice{}, io.slice(1024, 128 * 12), 128).ok());        // empty
+    CHECK(net.validateInfer(BufferSlice{}, BufferSlice{}, 0).ok());                           // no-op
+    CHECK(net.validateTrainStep(io.slice(0, 128 * 8), io.slice(1024, 128 * 12), 128).ok());
+    CHECK_FALSE(net.validateTrainStep(io.slice(0, 129 * 8), io.slice(2048, 129 * 12), 129).ok()); // > max train
+    CHECK_FALSE(net.validateTrainStep(io.slice(0, 128 * 8), io.slice(1024, 128 * 12), 128, 5).ok()); // bad id
+}
