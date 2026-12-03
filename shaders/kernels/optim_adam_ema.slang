@@ -1,7 +1,7 @@
 // Copyright (c) 2026 CyNNL Contributors
 // SPDX-License-Identifier: MIT
 //
-// GPU optimizer step (3/3, see optim_step.slang for 1 and 2): Adam/SGD + EMA + FP16 sync, the same
+// GPU optimizer step (3/3, after optim_scan_nonfinite and optim_begin_step): Adam/SGD + EMA + FP16 sync, the same
 // arithmetic as cynnl::stepOptimizer/updateEma on the CPU. A no-op (except gradient clearing) when
 // mainBeginStep marked the step inactive. Gradients are zeroed here for the next step.
 

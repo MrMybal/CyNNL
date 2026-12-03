@@ -131,17 +131,17 @@ cynnl_add_slang_shader(
 
 cynnl_add_slang_shader(
     NAME optim_scan_nonfinite
-    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_step.slang"
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_scan_nonfinite.slang"
     ENTRY mainScanNonFinite
     STAGE compute
-    PROFILE spirv_1_6
+    PROFILE spirv_1_5
     OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
 cynnl_add_slang_shader(
     NAME optim_begin_step
-    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_step.slang"
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_begin_step.slang"
     ENTRY mainBeginStep
     STAGE compute
     PROFILE spirv_1_5

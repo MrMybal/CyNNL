@@ -10,44 +10,12 @@
 //                          or an indirect count of 0 can no longer desynchronise it.
 //   3. mainAdamEmaStep (optim_adam_ema.slang) applies the update when the step is active.
 //
-// Entry points are compiled separately; their bindings overlap on purpose.
 
-module optim_step;
+module optim_begin_step;
 
 import cynnl;
 
 // Train state word indices (CYNNL_TRAIN_STATE_*) come from cynnl_common.slang.
-
-// ---------------------------------------------------------------------------------------------
-// 1. Non-finite scan
-// ---------------------------------------------------------------------------------------------
-struct ScanPC {
-    uint paramCount;
-    uint netParamOffset;
-    uint pad0;
-    uint pad1;
-};
-
-[[vk::push_constant]]
-ConstantBuffer<ScanPC> scanPc;
-
-[[vk::binding(0, 0)]] StructuredBuffer<uint>   gScanGradsU32;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> gScanState;
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-public void mainScanNonFinite(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
-    uint i = cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u);
-    bool bad = false;
-    if (i < scanPc.paramCount) {
-        uint bits = gScanGradsU32[scanPc.netParamOffset + i];
-        bad = ((bits & 0x7F800000u) == 0x7F800000u); // Inf or NaN
-    }
-    uint waveBad = WaveActiveCountBits(bad);
-    if (WaveIsFirstLane() && waveBad != 0u) {
-        InterlockedAdd(gScanState[CYNNL_TRAIN_STATE_NON_FINITE], waveBad);
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // 2. Step decision (single thread)

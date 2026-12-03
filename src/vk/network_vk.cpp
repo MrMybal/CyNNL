@@ -1185,7 +1185,7 @@ struct VkNetwork::Impl {
         ctx->barrierComputeToCompute(cmd);
 
         // 6. Step decision on the GPU: non-finite scan, then begin-step (sample count, loss scale,
-        //    step counters). Mirrors cynnl::stepOptimizer; see optim_step.slang.
+        //    step counters). Mirrors cynnl::stepOptimizer; see optim_scan_nonfinite.slang and optim_begin_step.slang.
         {
             const std::array<BufferSlice, 2> scanBufs = {mlpGradsBuf.slice(), stateSlice};
             ScanPC spc{mlpParamsPerNet, networkId * mlpStrideFloats, 0u, 0u};
