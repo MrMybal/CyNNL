@@ -375,10 +375,6 @@ TEST_CASE("Vulkan v0.3: argument validation") {
         CHECK_FALSE(vkNet.recordInferIndirect(cmd, inBuf.slice(), outBuf.slice(), countBuf.slice(2, 4), 64).ok());
     }).ok());
 
-    NetworkConfig qat = makeGridConfig();
-    qat.qat.enabled = true;
-    VkNetworkCreateInfo qci{qat, 64};
-    CHECK_FALSE(VkNetwork::create(h.ctx(), qci).ok());
 }
 
 TEST_CASE("Vulkan v0.3: split train API with an external L2 gradient matches recordTrainStep(L2)") {
@@ -919,5 +915,62 @@ TEST_CASE("Vulkan v0.3: deterministicReductions gives bit-identical runs") {
             }
             CHECK(maxAbsDiff(a.mlp, c.mlp) < 1e-3f);
         }
+    }
+}
+
+TEST_CASE("Vulkan v0.3: GPU quantization-aware training matches the CPU QAT reference") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    constexpr uint32_t N = 512;
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 31);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+
+    for (bool acts : {false, true}) {
+        CAPTURE(acts);
+        NetworkConfig cfg = makeGridConfig(32, 3);
+        cfg.qat.enabled = true;
+        cfg.qat.quantizeHiddenActivations = acts;
+        auto cpuRes = CpuNetwork::create(cfg);
+        REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+        auto& cpuNet = cpuRes.value();
+
+        // CoopMat is requested: QAT training must fall back to the FP16 kernels.
+        VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::GpuCoopMat};
+        auto vkRes = VkNetwork::create(h.ctx(), vci);
+        REQUIRE_MESSAGE(vkRes.ok(), vkRes.status().message);
+        auto& vkNet = vkRes.value();
+        CHECK(vkNet.activeTrainBackend() == ExecutionBackend::GpuFp16);
+        REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+
+        // Plain (non-QAT) CPU twin: the QAT loss must differ from it, i.e. QAT is really applied.
+        NetworkConfig plainCfg = cfg;
+        plainCfg.qat.enabled = false;
+        auto plainRes = CpuNetwork::create(plainCfg);
+        REQUIRE(plainRes.ok());
+
+        float maxLossDiff = 0.0f;
+        float maxQatEffect = 0.0f;
+        for (int k = 0; k < 6; ++k) {
+            REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+                CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+            }).ok());
+            const float cpuLoss = cpuNet.trainStep(inputs, targets, N);
+            const float plainLoss = plainRes.value().trainStep(inputs, targets, N);
+            auto gl = vkNet.readLastLoss(h.queue(), h.commandPool());
+            REQUIRE(gl.ok());
+            maxLossDiff = std::max(maxLossDiff, std::fabs(gl.value() - cpuLoss) / std::max(cpuLoss, 1e-3f));
+            maxQatEffect = std::max(maxQatEffect, std::fabs(plainLoss - cpuLoss) / std::max(cpuLoss, 1e-3f));
+        }
+        INFO("relative loss diff GPU/CPU QAT = " << maxLossDiff << ", QAT effect = " << maxQatEffect);
+        CHECK(maxLossDiff < 1e-3f);
+        CHECK(maxQatEffect > maxLossDiff);
+
+        auto snap = CpuNetwork::create(cfg);
+        REQUIRE(snap.ok());
+        REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), snap.value()).ok());
+        CHECK(maxAbsDiff(snap.value().mlpMasterParams(), cpuNet.mlpMasterParams()) < 2e-2f);
     }
 }

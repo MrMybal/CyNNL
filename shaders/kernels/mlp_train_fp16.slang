@@ -30,6 +30,11 @@ struct TrainMlpPC {
     float safeExpMaxLog;
     uint partialStride;   // deterministic mode: floats per split-K slice
     uint lossSlots;       // deterministic mode: loss partial slots before the first slice
+    uint qatActivations;  // QAT: fake-quantize every layer input per sample (gMlpMaster is then the
+                          // fake-quantized weight buffer, see qat_fake_quant.slang)
+    uint pad1;
+    uint pad2;
+    uint pad3;
 };
 
 [[vk::push_constant]]
@@ -37,7 +42,7 @@ ConstantBuffer<TrainMlpPC> pc;
 
 [[vk::binding(0, 0)]] StructuredBuffer<CynnlLayerDesc> gLayers;
 [[vk::binding(1, 0)]] StructuredBuffer<float>          gMlpMaster;
-[[vk::binding(2, 0)]] StructuredBuffer<float>          gEncodedIn;
+[[vk::binding(2, 0)]] RWStructuredBuffer<float>        gEncodedIn; // QAT activations: rewritten with fq(x)
 [[vk::binding(3, 0)]] StructuredBuffer<float>          gTargets;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float>        gPreActs;   // [numLayers * maxSamples * actStride]
 [[vk::binding(5, 0)]] RWStructuredBuffer<float>        gPostActs;  // [numLayers * maxSamples * actStride]
@@ -53,6 +58,19 @@ void addMlpGradPartial(uint globalIdx, uint split, float v) {
         gPartials[pc.lossSlots + split * pc.partialStride + (globalIdx - pc.netMlpParamOffset)] = v;
     } else {
         cynnlAtomicAddFloat(gMlpGradsU32, globalIdx, v);
+    }
+}
+
+// QAT: per-vector symmetric INT8 fake quantization (cynnl/core/qat.hpp fakeQuantizeVector).
+void fakeQuantVector(inout float v[CYNNL_MAX_HIDDEN], uint n) {
+    float m = 0.0;
+    for (uint i = 0u; i < n; ++i) {
+        m = cynnlMaxAbsAccumulate(m, v[i]);
+    }
+    float scale = cynnlInt8SymmetricScale(m);
+    float invScale = 1.0 / scale;
+    for (uint i = 0u; i < n; ++i) {
+        v[i] = cynnlFakeQuant(v[i], scale, invScale);
     }
 }
 
@@ -83,6 +101,13 @@ public void mainTrainForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_G
     for (uint i = 0u; i < pc.inputDim; ++i) {
         curIn[i] = gEncodedIn[inBase + i];
     }
+    if (pc.qatActivations != 0u) {
+        // Layer-0 input fake-quantized per sample; written back for the dW pass (STE).
+        fakeQuantVector(curIn, pc.inputDim);
+        for (uint i = 0u; i < pc.inputDim; ++i) {
+            gEncodedIn[inBase + i] = curIn[i];
+        }
+    }
 
     uint stride = actLayerStride();
     uint layerPlane = pc.maxSamples * stride;
@@ -106,6 +131,14 @@ public void mainTrainForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_G
             nextIn[o] = post;
             if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers) {
                 gDEncodedOut[s * pc.outputDim + o] = post; // split train API: forward outputs
+            }
+        }
+        if (pc.qatActivations != 0u && l + 1u < pc.numLayers) {
+            // Input of the next layer: cached fake-quantized for the dW pass (the backward pass
+            // only reads the pre-activations of this layer, never its post-activations).
+            fakeQuantVector(nextIn, lay.outDim);
+            for (uint o = 0u; o < lay.outDim; ++o) {
+                gPostActs[cacheBase + o] = nextIn[o];
             }
         }
         for (uint o = 0u; o < lay.outDim; ++o) {

@@ -34,6 +34,7 @@
 #include "optim_reduce_grads_spv.hpp"
 #include "optim_reduce_loss_spv.hpp"
 #include "optim_scan_nonfinite_spv.hpp"
+#include "qat_fake_quant_spv.hpp"
 #include "quantize_int8_spv.hpp"
 #include "sync_coop_weights_spv.hpp"
 
@@ -177,6 +178,18 @@ struct TrainMlpPC {
     float safeExpMaxLog;
     uint32_t partialStride;
     uint32_t lossSlots;
+    uint32_t qatActivations; // QAT: fake-quantize every layer input per sample
+    uint32_t pad1;
+    uint32_t pad2;
+    uint32_t pad3;
+};
+static_assert(sizeof(TrainMlpPC) == 96);
+
+struct FakeQuantPC {
+    uint32_t numLayers;
+    uint32_t netParamOffset;
+    uint32_t totalRows;
+    uint32_t useBias;
 };
 
 struct OrderedReducePC {
@@ -516,6 +529,7 @@ struct VkNetwork::Impl {
     ComputeKernel pipeScanNonFinite;
     ComputeKernel pipeBeginStep;
     ComputeKernel pipeReduceGrads;  // deterministicReductions
+    ComputeKernel pipeFakeQuant;    // QAT: fake-quantized weight shadow
     ComputeKernel pipeReduceLoss;
     ComputeKernel pipeQuantizeInt8;
     ComputeKernel pipeSyncCoop;
@@ -578,6 +592,8 @@ struct VkNetwork::Impl {
     GpuBuffer encGradsBuf;
     GpuBuffer lossAccumBuf;     // per-network train state, kTrainStateStrideU32 words each
     bool deterministic = false;
+    bool qat = false;           // cfg.qat.enabled on a training network (FP16 training backend)
+    GpuBuffer mlpQatBuf;        // QAT: fake-quantized MLP weights + biases, same layout as mlpMasterBuf
     uint32_t lossSlots = 0;     // deterministic mode: loss partials per step (one per 32-sample group)
     GpuBuffer partialsBuf;      // deterministic mode: [lossSlots][64 x mlpStrideFloats] partials
     GpuBuffer trainOutputsBuf;  // compact FP32 [maxTrain][outputDim] forward outputs (external gradient API)
@@ -1209,10 +1225,11 @@ struct VkNetwork::Impl {
             tpc.deterministic = deterministic ? 1u : 0u;
             tpc.partialStride = mlpStrideFloats;
             tpc.lossSlots = lossSlots;
+            tpc.qatActivations = (qat && cfg.qat.quantizeHiddenActivations) ? 1u : 0u;
 
             const std::array<BufferSlice, 11> trainBufs = {
                 layersBuf.slice(),
-                mlpMasterBuf.slice(),
+                qat ? mlpQatBuf.slice() : mlpMasterBuf.slice(), // QAT: forward and dIn use fq(W)
                 encodedScratchBuf.slice(),
                 targetBuf,
                 preActsBuf.slice(),
@@ -1224,6 +1241,15 @@ struct VkNetwork::Impl {
                 partialsBuf.slice()
             };
 
+            if (doForward && qat) { // per-row fake-quantized weights of this network (STE: dW is unchanged)
+                const std::array<BufferSlice, 3> fqBufs = {layersBuf.slice(), mlpMasterBuf.slice(), mlpQatBuf.slice()};
+                uint32_t totalRows = 0;
+                for (const auto& lay : hostLayers) totalRows += lay.outDim;
+                const FakeQuantPC fpc{numLayers, networkId * mlpStrideFloats, totalRows, cfg.mlp.useBias ? 1u : 0u};
+                CYNNL_TRY(bindKernel(pipeFakeQuant, cmd, fqBufs, fpc, BindingHint::Transient));
+                cynnl::vk::dispatchLinear(*ctx, cmd, (totalRows + 63u) / 64u);
+                ctx->barrierComputeToCompute(cmd);
+            }
             if (doForward) { // binding 7 receives the outputs in the split API
                 auto fwdBufs = trainBufs;
                 if (external) fwdBufs[7] = outputsBuf;
@@ -1477,10 +1503,6 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         return Status::error(StatusCode::Unsupported,
                              "VkNetwork requires shaderFloat16 + shaderInt16 (enable them on the VkDevice)");
     }
-    if (info.config.qat.enabled) {
-        return Status::error(StatusCode::Unsupported,
-                             "QAT is CPU-only in 0.3: VkNetwork refuses cfg.qat.enabled instead of ignoring it");
-    }
 
     auto impl = std::make_unique<Impl>();
     impl->ctxHandle = ctx;
@@ -1547,7 +1569,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     impl->inferBackend = resolveInfer();
 
     auto resolveTrain = [&]() -> ExecutionBackend {
-        const bool cmTrainOk = coopMatCompatible && caps.coopMatSupportsFp32Accum;
+        // QAT (fake-quantized FP32 weights and activations) is implemented by the FP16 kernels.
+        const bool cmTrainOk = coopMatCompatible && caps.coopMatSupportsFp32Accum && !info.config.qat.enabled;
         if (info.trainBackend == ExecutionBackend::GpuCoopMat ||
             info.trainBackend == ExecutionBackend::Auto) {
             return cmTrainOk ? ExecutionBackend::GpuCoopMat : ExecutionBackend::GpuFp16;
@@ -1700,6 +1723,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
                         "mainScanNonFinite", 2, sizeof(ScanPC)));
         CYNNL_TRY(build(impl->pipeBeginStep, shaders::getOptimBeginStepSpv(),
                         "mainBeginStep", 2, sizeof(BeginStepPC)));
+        CYNNL_TRY(build(impl->pipeFakeQuant, shaders::getQatFakeQuantSpv(),
+                        "mainFakeQuantWeights", 3, sizeof(FakeQuantPC)));
         CYNNL_TRY(build(impl->pipeReduceGrads, shaders::getOptimReduceGradsSpv(),
                         "mainReduceGrads", 3, sizeof(OrderedReducePC)));
         CYNNL_TRY(build(impl->pipeReduceLoss, shaders::getOptimReduceLossSpv(),
@@ -1916,6 +1941,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         CYNNL_TRY(impl->lossAccumBuf.uploadHost(state.data(), stateBytes));
     }
     impl->deterministic = info.enableTraining && info.deterministicReductions;
+    impl->qat = info.enableTraining && info.config.qat.enabled;
+    CYNNL_TRY(allocDev(impl->mlpQatBuf, impl->qat ? totalMlpBytes : 16));
     {
         VkDeviceSize partialBytes = 16;
         if (impl->deterministic) {

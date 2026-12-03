@@ -150,6 +150,16 @@ cynnl_add_slang_shader(
 )
 
 cynnl_add_slang_shader(
+    NAME qat_fake_quant
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/qat_fake_quant.slang"
+    ENTRY mainFakeQuantWeights
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
     NAME optim_reduce_grads
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_ordered_reduce.slang"
     ENTRY mainReduceGrads
@@ -401,6 +411,7 @@ set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/optim_scan_nonfinite_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_begin_step_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_reduce_grads_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/qat_fake_quant_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_reduce_loss_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/quantize_int8_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/sync_coop_weights_spv.hpp"

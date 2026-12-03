@@ -175,6 +175,29 @@ public int cynnlQuantizeInt8(float val, float invScale) {
     return int(clamp(cynnlRoundHalfAwayFromZero(v), -127.0, 127.0));
 }
 
+// Quantization-aware training, the reference scheme of cynnl/core/qat.hpp: symmetric INT8 with a
+// dynamic scale per vector (weight row or per-sample layer input).
+//   m = 0; for each x: m = cynnlMaxAbsAccumulate(m, x)   (NaN entries ignored, like std::max)
+//   scale = cynnlInt8SymmetricScale(m); invScale = 1 / scale
+//   fq(x) = cynnlFakeQuant(x, scale, invScale)
+// Backward: straight-through estimator, d fq(x) / dx = 1 (cynnlFakeQuantBackward).
+public float cynnlMaxAbsAccumulate(float m, float x) {
+    float a = abs(x);
+    return (m < a) ? a : m;
+}
+
+public float cynnlInt8SymmetricScale(float maxAbs) {
+    return (maxAbs > 1e-8) ? (maxAbs / 127.0) : 1.0;
+}
+
+public float cynnlFakeQuant(float x, float scale, float invScale) {
+    return float(cynnlQuantizeInt8(x, invScale)) * scale;
+}
+
+public float cynnlFakeQuantBackward(float dy) {
+    return dy;
+}
+
 public uint cynnlPackInt8x4(int q0, int q1, int q2, int q3) {
     return (uint(q0 & 0xFF)) |
            (uint(q1 & 0xFF) << 8u) |

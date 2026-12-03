@@ -53,6 +53,9 @@ struct VkNetworkCreateInfo {
     // 64 x mlp parameters x 4 bytes and two small dispatches per step. Gradients of trainable
     // encodings (grids) still use atomics: use encodings without parameters for full reproducibility.
     bool deterministicReductions = false;
+    // QAT (config.qat.enabled) is supported on the GPU since 0.3: training then uses the FP16 kernels
+    // with per-row fake-quantized weights (and per-sample fake-quantized layer inputs when
+    // qat.quantizeHiddenActivations), exactly the cynnl/core/qat.hpp scheme; CoopMat training falls back.
 };
 
 // What VkNetwork::create would select and allocate for a create info on a given device (v0.3).
