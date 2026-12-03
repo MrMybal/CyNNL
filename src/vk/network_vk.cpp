@@ -35,6 +35,7 @@
 #include "sync_coop_weights_spv.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <cstring>
 #include <vector>
@@ -2054,6 +2055,7 @@ Result<GpuBuffer> makeStaging(const VkContext& ctx, std::vector<StagedCopy>& cop
 Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuNetwork& cpuNet) {
     auto& im = *impl_;
     const uint32_t netCount = im.cfg.networkCount;
+    CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
     if (cpuNet.mlpMasterParams().size() < static_cast<size_t>(im.mlpParamsPerNet) * netCount ||
         cpuNet.encMasterParams().size() < static_cast<size_t>(im.encParamsPerNet) * netCount) {
         return Status::error(StatusCode::InvalidArgument, "uploadFromCpu: CpuNetwork layout does not match");
@@ -2184,6 +2186,7 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
 Status VkNetwork::downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork& cpuNet) const {
     auto& im = *impl_;
     const uint32_t netCount = im.cfg.networkCount;
+    CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
     if (cpuNet.mlpMasterParams().size() < static_cast<size_t>(im.mlpParamsPerNet) * netCount ||
         cpuNet.encMasterParams().size() < static_cast<size_t>(im.encParamsPerNet) * netCount) {
         return Status::error(StatusCode::InvalidArgument, "downloadToCpu: CpuNetwork layout does not match");
@@ -2270,6 +2273,160 @@ Status VkNetwork::downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork
 
     cpuNet.syncDerivedWeights();
     return Status::success();
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking weight readback (I10) and partial updates (I12)
+// Readback layout, per selected set in the order Master then Ema:
+//   MLP  : networkCount * mlpStride floats (each network padded to a multiple of 16 floats)
+//   Enc. : networkCount * encStride floats (absent when the encoding has no parameters)
+// ---------------------------------------------------------------------------
+namespace {
+uint32_t weightSetCount(WeightSet set) noexcept {
+    return ((static_cast<uint32_t>(set) & 1u) ? 1u : 0u) + ((static_cast<uint32_t>(set) & 2u) ? 1u : 0u);
+}
+} // namespace
+
+uint64_t VkNetwork::weightsReadbackBytes(WeightSet set) const noexcept {
+    const uint64_t perSet = (static_cast<uint64_t>(impl_->mlpStrideFloats) + impl_->encStrideFloats) *
+                            impl_->cfg.networkCount * sizeof(float);
+    return perSet * weightSetCount(set);
+}
+
+Status VkNetwork::recordWeightsReadback(VkCommandBuffer cmd, BufferSlice dst, WeightSet set) const {
+    auto& im = *impl_;
+    if (weightSetCount(set) == 0u) return Status::error(StatusCode::InvalidArgument, "recordWeightsReadback: empty WeightSet");
+    if (!dst.valid() || dst.size < weightsReadbackBytes(set)) {
+        return Status::error(StatusCode::InvalidArgument, "recordWeightsReadback: destination smaller than weightsReadbackBytes()");
+    }
+    const VkDeviceSize mlpBytes = static_cast<VkDeviceSize>(im.mlpStrideFloats) * im.cfg.networkCount * sizeof(float);
+    const VkDeviceSize encBytes = static_cast<VkDeviceSize>(im.encStrideFloats) * im.cfg.networkCount * sizeof(float);
+    im.ctx->barrierAllComputeTransfer(cmd);
+    VkDeviceSize off = dst.offset;
+    auto copy = [&](const GpuBuffer& src, VkDeviceSize bytes) {
+        if (bytes == 0) return;
+        VkBufferCopy cp{0, off, bytes};
+        im.ctx->table().vkCmdCopyBuffer(cmd, src.handle(), dst.buffer, 1, &cp);
+        off += bytes;
+    };
+    if (static_cast<uint32_t>(set) & 1u) { copy(im.mlpMasterBuf, mlpBytes); copy(im.encMasterBuf, encBytes); }
+    if (static_cast<uint32_t>(set) & 2u) {
+        const bool ema = im.cfg.ema.enabled;
+        copy(ema ? im.mlpEmaBuf : im.mlpMasterBuf, mlpBytes);
+        copy(ema ? im.encEmaBuf : im.encMasterBuf, encBytes);
+    }
+    im.ctx->barrierToHost(cmd);
+    return Status::success();
+}
+
+Status VkNetwork::applyWeightsReadback(const void* data, uint64_t bytes, CpuNetwork& cpuNet, WeightSet set) const {
+    auto& im = *impl_;
+    CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
+    if (data == nullptr || weightSetCount(set) == 0u || bytes < weightsReadbackBytes(set)) {
+        return Status::error(StatusCode::InvalidArgument, "applyWeightsReadback: buffer smaller than weightsReadbackBytes()");
+    }
+    const float* src = static_cast<const float*>(data);
+    const uint32_t netCount = im.cfg.networkCount;
+    const size_t mlpN = im.mlpParamsPerNet;
+    const size_t encN = static_cast<size_t>(im.encParamsPerNet);
+    auto unpack = [&](std::vector<float>& mlpDst, std::vector<float>& encDst) {
+        for (uint32_t n = 0; n < netCount; ++n) {
+            std::memcpy(mlpDst.data() + n * mlpN, src + static_cast<size_t>(n) * im.mlpStrideFloats, mlpN * sizeof(float));
+        }
+        src += static_cast<size_t>(im.mlpStrideFloats) * netCount;
+        for (uint32_t n = 0; n < netCount && encN > 0; ++n) {
+            std::memcpy(encDst.data() + n * encN, src + static_cast<size_t>(n) * im.encStrideFloats, encN * sizeof(float));
+        }
+        src += static_cast<size_t>(im.encStrideFloats) * netCount;
+    };
+    if (static_cast<uint32_t>(set) & 1u) unpack(cpuNet.mlpMasterParams(), cpuNet.encMasterParams());
+    if (static_cast<uint32_t>(set) & 2u) unpack(cpuNet.mlpEmaParams(), cpuNet.encEmaParams());
+    cpuNet.syncDerivedWeights();
+    return Status::success();
+}
+
+BufferSlice VkNetwork::mlpFloatParamsSlice(uint32_t networkId, bool useEma) const noexcept {
+    const BufferSlice all = mlpFloatParamsBuffer(useEma);
+    const uint32_t n = std::min(networkId, impl_->cfg.networkCount - 1u);
+    return {all.buffer, static_cast<VkDeviceSize>(n) * impl_->mlpStrideFloats * sizeof(float),
+            static_cast<VkDeviceSize>(impl_->mlpParamsPerNet) * sizeof(float)};
+}
+
+BufferSlice VkNetwork::encodingParamsSlice(uint32_t networkId, bool useEma) const noexcept {
+    if (impl_->encParamsPerNet == 0) return {};
+    const BufferSlice all = encodingParamsBuffer(useEma);
+    const uint32_t n = std::min(networkId, impl_->cfg.networkCount - 1u);
+    return {all.buffer, static_cast<VkDeviceSize>(n) * impl_->encStrideFloats * sizeof(float),
+            static_cast<VkDeviceSize>(impl_->encParamsPerNet) * sizeof(float)};
+}
+
+Status VkNetwork::uploadMlpLayer(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId, uint32_t layer,
+                                 std::span<const float> weights, std::span<const float> bias, bool updateEma) {
+    auto& im = *impl_;
+    CYNNL_TRY(im.checkNetworkId(networkId));
+    if (layer >= im.numLayers) return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: layer out of range");
+    const GpuLayerDesc& L = im.hostLayers[layer];
+    if (weights.size() != static_cast<size_t>(L.inDim) * L.outDim) {
+        return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: weights must hold outDim * inDim floats (row-major [out][in])");
+    }
+    if (L.useBias != 0u ? (bias.size() != L.outDim) : !bias.empty()) {
+        return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: bias size does not match the layer");
+    }
+    for (float v : weights) if (!std::isfinite(v)) return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: non-finite weight");
+    for (float v : bias) if (!std::isfinite(v)) return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: non-finite bias");
+
+    std::vector<uint16_t> wHalf(weights.size()), bHalf(bias.size());
+    floatToHalfBuffer(weights, wHalf);
+    floatToHalfBuffer(bias, bHalf);
+
+    std::vector<StagedCopy> copies;
+    const VkDeviceSize netBase = static_cast<VkDeviceSize>(networkId) * im.mlpStrideFloats;
+    auto add = [&](const GpuBuffer& dst, VkDeviceSize elemOff, VkDeviceSize elemSize, const void* src, VkDeviceSize n) {
+        if (n > 0) copies.push_back({dst.handle(), elemOff * elemSize, nullptr, src, n * elemSize, 0});
+    };
+    auto addSet = [&](const GpuBuffer& f32, const GpuBuffer& f16) {
+        add(f32, netBase + L.weightOffset, sizeof(float), weights.data(), weights.size());
+        add(f16, netBase + L.weightOffset, sizeof(uint16_t), wHalf.data(), wHalf.size());
+        add(f32, netBase + L.biasOffset, sizeof(float), bias.data(), bias.size());
+        add(f16, netBase + L.biasOffset, sizeof(uint16_t), bHalf.data(), bHalf.size());
+    };
+    addSet(im.mlpMasterBuf, im.mlpFp16Buf);
+    if (updateEma && im.cfg.ema.enabled) addSet(im.mlpEmaBuf, im.mlpEmaFp16Buf);
+
+    auto stgRes = makeStaging(*im.ctx, copies, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (!stgRes.ok()) return stgRes.status();
+    auto stg = std::move(stgRes.value());
+    for (const auto& c : copies) CYNNL_TRY(stg.uploadHost(c.hostSrc, c.bytes, c.stagingOffset));
+
+    Status recordStatus = Status::success();
+    CYNNL_TRY(submitOneShot(*im.ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
+        im.ctx->barrierAllComputeTransfer(cmd);
+        for (const auto& c : copies) {
+            VkBufferCopy cp{c.stagingOffset, c.gpuOffset, c.bytes};
+            im.ctx->table().vkCmdCopyBuffer(cmd, stg.handle(), c.gpu, 1, &cp);
+        }
+        im.ctx->barrierAllComputeTransfer(cmd);
+        auto run = [&](Status st) { if (recordStatus.ok() && !st.ok()) recordStatus = st; };
+        for (bool ema : {false, true}) {
+            run(im.recordQuantizeInt8(cmd, networkId, ema));
+            run(im.recordSyncCoopWeights(cmd, networkId, ema));
+        }
+        if (im.useCoopVecOptimalLayout) {
+            im.ctx->barrierComputeToCompute(cmd);
+            run(im.recordConvertCoopVecOptimal(cmd, networkId, false));
+            run(im.recordConvertCoopVecOptimal(cmd, networkId, true));
+        }
+    }));
+    return recordStatus;
+}
+
+Status VkNetwork::reinitialize(VkQueue queue, VkCommandPool cmdPool, uint64_t seed) {
+    NetworkConfig cfg = impl_->cfg;
+    cfg.seed = seed;
+    auto cpu = CpuNetwork::create(cfg);
+    if (!cpu.ok()) return cpu.status();
+    // Weights, EMA, moments, step counters and loss scale exactly as a fresh CpuNetwork with `seed`.
+    return uploadFromCpu(queue, cmdPool, cpu.value());
 }
 
 // ---------------------------------------------------------------------------

@@ -541,3 +541,95 @@ TEST_CASE("Vulkan v0.3: non-finite inputs and exact Frequency reduction on every
     for (uint32_t i = 0; i < N; i += 7) inputs[i * 4 + (i % 4)] = bad[i % 3];
     runBackendSweep(cfg, inputs, N, "nonfinite");
 }
+
+TEST_CASE("Vulkan v0.3: non-blocking weight readback, layer upload and reinitialize") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    NetworkConfig cfg = makeGridConfig(32, 3);
+    cfg.networkCount = 2;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+    auto& cpuNet = cpuRes.value();
+
+    constexpr uint32_t N = 256;
+    VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuCoopMat, ExecutionBackend::GpuFp16};
+    auto vkRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(vkRes.ok());
+    auto& vkNet = vkRes.value();
+    REQUIRE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), cpuNet).ok());
+
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 4);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        for (int i = 0; i < 3; ++i) CHECK(vkNet.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N, 1).ok());
+    }).ok());
+
+    // 1. Readback (both sets) == synchronous download.
+    const uint64_t bytes = vkNet.weightsReadbackBytes(WeightSet::Both);
+    CHECK(bytes == 2 * vkNet.weightsReadbackBytes(WeightSet::Master));
+    auto rb = h.makeEmptyHostStorageBuffer(bytes);
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK(vkNet.recordWeightsReadback(cmd, rb.slice(), WeightSet::Both).ok());
+    }).ok());
+    std::vector<uint8_t> host(bytes);
+    REQUIRE(rb.downloadHost(host.data(), bytes).ok());
+    auto viaReadback = CpuNetwork::create(cfg);
+    auto viaDownload = CpuNetwork::create(cfg);
+    REQUIRE(viaReadback.ok());
+    REQUIRE(viaDownload.ok());
+    REQUIRE(vkNet.applyWeightsReadback(host.data(), bytes, viaReadback.value(), WeightSet::Both).ok());
+    REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), viaDownload.value()).ok());
+    CHECK(viaReadback.value().mlpMasterParams() == viaDownload.value().mlpMasterParams());
+    CHECK(viaReadback.value().mlpEmaParams() == viaDownload.value().mlpEmaParams());
+    CHECK(viaReadback.value().encMasterParams() == viaDownload.value().encMasterParams());
+    CHECK_FALSE(vkNet.applyWeightsReadback(host.data(), bytes - 4, viaReadback.value(), WeightSet::Both).ok());
+    NetworkConfig other = cfg;
+    other.mlp.hiddenWidth = 16;
+    auto incompatible = CpuNetwork::create(other);
+    REQUIRE(incompatible.ok());
+    CHECK_FALSE(vkNet.applyWeightsReadback(host.data(), bytes, incompatible.value(), WeightSet::Both).ok());
+    CHECK_FALSE(vkNet.uploadFromCpu(h.queue(), h.commandPool(), incompatible.value()).ok());
+    CHECK(vkNet.mlpFloatParamsSlice(1).size == viaDownload.value().mlpMasterParams().size() / 2 * sizeof(float));
+
+    // 2. uploadMlpLayer on network 1, last layer, then inference matches the CPU with the same change.
+    auto& ref = viaDownload.value();
+    const auto& lay = ref.mlp().layers().back();
+    std::vector<float> w(static_cast<size_t>(lay.inDim) * lay.outDim), b(lay.outDim);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.01f * static_cast<float>(static_cast<int>(i % 17) - 8);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = 0.1f * static_cast<float>(i);
+    const uint32_t layerIdx = static_cast<uint32_t>(ref.mlp().layers().size() - 1);
+    REQUIRE(vkNet.uploadMlpLayer(h.queue(), h.commandPool(), 1, layerIdx, w, b, true).ok());
+    const size_t netOff = ref.mlpMasterParams().size() / 2;
+    for (auto* params : {&ref.mlpMasterParams(), &ref.mlpEmaParams()}) {
+        std::copy(w.begin(), w.end(), params->begin() + netOff + lay.weightOffset);
+        std::copy(b.begin(), b.end(), params->begin() + netOff + lay.biasOffset);
+    }
+    ref.syncDerivedWeights();
+    std::vector<float> cpuOut(N * 3);
+    ref.infer(inputs, cpuOut, N, true, CpuPrecisionMode::Fp16Emulated, 1);
+    auto outBuf = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        CHECK(vkNet.recordInfer(cmd, inBuf.slice(), outBuf.slice(), N, true, 1).ok());
+        h.ctx().barrierToHost(cmd);
+    }).ok());
+    CHECK(maxAbsDiff(cpuOut, readFloats(outBuf, N * 3)) < 5e-2f);
+    CHECK_FALSE(vkNet.uploadMlpLayer(h.queue(), h.commandPool(), 1, layerIdx, std::span<const float>(w).first(3), b).ok());
+
+    // 3. reinitialize(seed) == a fresh CpuNetwork with that seed, step counters reset.
+    REQUIRE(vkNet.reinitialize(h.queue(), h.commandPool(), 1234).ok());
+    NetworkConfig seeded = cfg;
+    seeded.seed = 1234;
+    auto fresh = CpuNetwork::create(seeded);
+    auto back = CpuNetwork::create(cfg);
+    REQUIRE(fresh.ok());
+    REQUIRE(back.ok());
+    REQUIRE(vkNet.downloadToCpu(h.queue(), h.commandPool(), back.value()).ok());
+    CHECK(back.value().mlpMasterParams() == fresh.value().mlpMasterParams());
+    CHECK(back.value().encMasterParams() == fresh.value().encMasterParams());
+    auto steps = vkNet.readStepCount(h.queue(), h.commandPool(), 1);
+    REQUIRE(steps.ok());
+    CHECK(steps.value() == 0u);
+}

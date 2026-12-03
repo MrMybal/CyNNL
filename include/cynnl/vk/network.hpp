@@ -9,8 +9,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace cynnl::vk {
+
+// Weight sets for non-blocking readback (v0.3). Ema falls back to Master when EMA is disabled.
+enum class WeightSet : uint32_t { Master = 1, Ema = 2, Both = 3 };
 
 struct VkNetworkCreateInfo {
     NetworkConfig config;
@@ -152,6 +156,23 @@ public:
     Status downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork& cpuNet) const;
     Result<float> readLastLoss(VkQueue queue, VkCommandPool cmdPool) const; // last trained network
 
+    // Non-blocking weight readback (v0.3): record the copy into a host-visible buffer of at least
+    // weightsReadbackBytes(set) bytes, wait for the submission yourself, then apply it to a compatible
+    // CpuNetwork (checkCompatible + syncDerivedWeights). Layout: per set (Master, then Ema), the MLP
+    // parameters of every network (padded to 16 floats each), then the encoding parameters.
+    [[nodiscard]] uint64_t weightsReadbackBytes(WeightSet set = WeightSet::Master) const noexcept;
+    Status recordWeightsReadback(VkCommandBuffer cmd, BufferSlice dst, WeightSet set = WeightSet::Master) const;
+    Status applyWeightsReadback(const void* data, uint64_t bytes, CpuNetwork& cpuNet,
+                                WeightSet set = WeightSet::Master) const;
+
+    // Replaces one MLP layer of one network (row-major [outDim][inDim] weights, outDim biases) and
+    // re-derives its FP16 / INT8 / CoopMat / CoopVec copies. Synchronous. Moments are left unchanged.
+    Status uploadMlpLayer(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId, uint32_t layer,
+                          std::span<const float> weights, std::span<const float> bias, bool updateEma = true);
+    // Re-initialises every network exactly like CpuNetwork::create with `seed` (weights, EMA, Adam
+    // moments, step counters, loss scale). Synchronous.
+    Status reinitialize(VkQueue queue, VkCommandPool cmdPool, uint64_t seed);
+
     // Synchronous state readback (submits a host barrier and waits).
     Result<TrainState> readTrainState(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId = 0) const;
     Result<uint64_t> readStepCount(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId = 0) const;
@@ -171,6 +192,9 @@ public:
     [[nodiscard]] BufferSlice mlpInt8WeightsBuffer(bool useEma = true) const noexcept;
     [[nodiscard]] BufferSlice mlpInt8ScalesBuffer(bool useEma = true) const noexcept;
     [[nodiscard]] BufferSlice mlpFloatParamsBuffer(bool useEma = true) const noexcept;
+    // Exact per-network slices of the FP32 parameters (v0.3).
+    [[nodiscard]] BufferSlice mlpFloatParamsSlice(uint32_t networkId, bool useEma = true) const noexcept;
+    [[nodiscard]] BufferSlice encodingParamsSlice(uint32_t networkId, bool useEma = true) const noexcept;
     [[nodiscard]] BufferSlice mlpCoopVecLayerDescsBuffer() const noexcept;
     [[nodiscard]] BufferSlice mlpCoopVecWeightsBuffer(bool useEma = true) const noexcept;
     [[nodiscard]] BufferSlice mlpCoopVecBiasesBuffer(bool useEma = true) const noexcept;
