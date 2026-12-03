@@ -65,6 +65,7 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Pass `enabledFeatureChain` in `ExternalVkContext` so capabilities match the device you created.
 - Use `cynnlLinearGroupIndex` / `cynnlLinearThreadIndex` from `import cynnl;` for folded dispatches.
 - Use `queryRequirements` to size buffers before creation.
+- Use `RetireQueue` for hot-swapping networks: retire the old `VkNetwork` with the frame index and call `collectGarbage(completedFrame)`.
 
 ### CyNAC
 
@@ -79,6 +80,7 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Replace the 1.46 GB range with `queryRequirements` (`maxSamplesPerRange`, `maxInferChunkSamples`); unfused inference is chunked internally.
 - Delete the custom SlangCompile step: use `cynnl_add_slang_shader`.
 - Use the public `ComputeKernel` for its own kernels.
+- Replace the submission and staging code with `SubmitContext` / `StagingRing`, and per-buffer allocations with `DeviceAllocator` + `GpuBuffer::createSuballocated` (see [vk-utilities](vk-utilities.md)).
 
 ### CyNM
 
@@ -109,3 +111,4 @@ CMake 3.23 or later is required. Prefer `find_package(CyNNL 0.3 CONFIG REQUIRED)
 - Use `find_package(CyNNL)` instead of the `execute_process` build.
 - Use the reference QAT fake quantization in `<cynnl/core/qat.hpp>` (CPU/DP4a scheme).
 - Hidden width 48 is now valid.
+- Use `DeviceAllocator` and `SubmitContext` instead of one allocation and one blocking submit per buffer.

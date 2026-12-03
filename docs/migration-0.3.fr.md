@@ -65,6 +65,7 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Passez `enabledFeatureChain` dans `ExternalVkContext` pour que les capacités correspondent au device créé.
 - Utilisez `cynnlLinearGroupIndex` / `cynnlLinearThreadIndex` de `import cynnl;` pour les dispatchs repliés.
 - Utilisez `queryRequirements` pour dimensionner les buffers avant la création.
+- Utilisez `RetireQueue` pour le remplacement à chaud des réseaux : retirez l’ancien `VkNetwork` avec l’index de frame et appelez `collectGarbage(completedFrame)`.
 
 ### CyNAC
 
@@ -79,6 +80,7 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Remplacez la plage de 1,46 Go par `queryRequirements` (`maxSamplesPerRange`, `maxInferChunkSamples`) ; l’inférence non fusionnée est découpée en interne.
 - Supprimez l’étape SlangCompile maison : utilisez `cynnl_add_slang_shader`.
 - Utilisez le `ComputeKernel` public pour vos propres kernels.
+- Remplacez le code de soumission et de staging par `SubmitContext` / `StagingRing`, et les allocations par buffer par `DeviceAllocator` + `GpuBuffer::createSuballocated` (voir [vk-utilities](vk-utilities.fr.md)).
 
 ### CyNM
 
@@ -109,3 +111,4 @@ CMake 3.23 ou plus est requis. Préférez `find_package(CyNNL 0.3 CONFIG REQUIRE
 - Utilisez `find_package(CyNNL)` au lieu du build par `execute_process`.
 - Utilisez la fake-quantization QAT de référence de `<cynnl/core/qat.hpp>` (schéma CPU/DP4a).
 - La largeur cachée 48 est désormais valide.
+- Utilisez `DeviceAllocator` et `SubmitContext` au lieu d’une allocation et d’une soumission bloquante par buffer.

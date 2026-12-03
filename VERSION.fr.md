@@ -21,7 +21,8 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 - Les compteurs indirects peuvent se trouver à n’importe quel offset multiple de 4 ; les grands dispatchs sont repliés sous `maxComputeWorkGroupCount[0]` ; l’inférence non fusionnée est découpée en interne.
 - `DescriptorArena`, avec `beginFrame(slot)` explicite, remplace l’anneau implicite de descripteurs quand `VK_KHR_push_descriptor` n’est pas activé (`VkNetworkCreateInfo::maxFramesInFlight`).
 - L’entraînement par matrices coopératives accepte `outputDim > hiddenWidth` ; la largeur cachée peut être tout multiple de 16 dans [16, 128] sur tous les backends.
-- `VkContext` est un handle partagé ; les accès hôte aux buffers et au profileur sont vérifiés.
+- `VkContext` est un handle partagé ; les accès hôte aux buffers et au profileur sont vérifiés. Les appels Vulkan en échec renvoient `StatusCode::DeviceError` avec le `VkResult` brut dans `Status::vkResult`.
+- Les métadonnées en lecture seule du réseau utilisent de la mémoire device-local visible par l’hôte quand le device en propose.
 
 ### API d’intégration
 
@@ -30,6 +31,7 @@ La 0.3.0 est une version de correction et d’intégration, guidée par les rapp
 - `recordWeightsReadback` / `applyWeightsReadback` (non bloquants, `WeightSet::Master|Ema|Both`), `recordLossReadback`, `lossBuffer(id)` par réseau, `mlpFloatParamsSlice(id)`, `encodingParamsSlice(id)`, `uploadMlpLayer`, `reinitialize(seed)`.
 - `queryDeviceRequirements` liste les extensions et la chaîne de features à activer ; `ExternalVkContext::enabledFeatureChain` / `enabledExtensionNames` restreignent les capacités détectées à ce que l’hôte a réellement activé.
 - `ComputeKernel` (pipeline, layout, push constants, liaison par push descriptors ou arena) est public pour les kernels des consommateurs ; `VkNetworkCreateInfo::pipelineCache` est utilisé.
+- Utilitaires de soumission et de mémoire ([guide](docs/vk-utilities.fr.md)) : `SubmitContext` (soumission asynchrone par tickets sur une queue de l’hôte), `StagingRing` (anneau de staging mappé en permanence, recyclé par tickets), `DeviceAllocator` + `GpuBuffer::createSuballocated` (sous-allocateur par blocs, sans VMA) et `RetireQueue` (destruction différée des ressources encore en vol).
 - `HeadlessHost` (bibliothèque d’aide optionnelle) crée une instance et un device avec les couches de validation pour les tests ; CyNNL lui-même ne crée ni ne détruit jamais `VkInstance`, `VkDevice` ou `VkQueue`.
 
 ### Référence CPU et parité numérique

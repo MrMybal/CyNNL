@@ -21,7 +21,8 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 - Indirect counts may sit at any 4-byte offset; large dispatches are folded over the device's `maxComputeWorkGroupCount[0]`; unfused inference is chunked internally.
 - `DescriptorArena` with explicit `beginFrame(slot)` replaces the implicit descriptor ring when `VK_KHR_push_descriptor` is not enabled (`VkNetworkCreateInfo::maxFramesInFlight`).
 - Cooperative-matrix training supports `outputDim > hiddenWidth`; hidden widths are any multiple of 16 in [16, 128] on every backend.
-- `VkContext` is a shared handle; buffer and profiler host access are checked.
+- `VkContext` is a shared handle; buffer and profiler host access are checked. Failed Vulkan calls return `StatusCode::DeviceError` with the raw `VkResult` in `Status::vkResult`.
+- Read-only network metadata prefers device-local host-visible memory when the device exposes it.
 
 ### Integration API
 
@@ -30,6 +31,7 @@ This source snapshot uses **0.3.0**, as declared by CMake and exposed by the gen
 - `recordWeightsReadback` / `applyWeightsReadback` (non-blocking, `WeightSet::Master|Ema|Both`), `recordLossReadback`, per-network `lossBuffer(id)`, `mlpFloatParamsSlice(id)`, `encodingParamsSlice(id)`, `uploadMlpLayer`, `reinitialize(seed)`.
 - `queryDeviceRequirements` lists the extensions and feature chain to enable; `ExternalVkContext::enabledFeatureChain` / `enabledExtensionNames` intersect the detected capabilities with what the host actually enabled.
 - `ComputeKernel` (pipeline + layout + push constants + push-descriptor or arena binding) is public for consumer kernels; `VkNetworkCreateInfo::pipelineCache` is honoured.
+- Submission and memory utilities ([guide](docs/vk-utilities.md)): `SubmitContext` (ticketed asynchronous submission over a host queue), `StagingRing` (persistently mapped upload/download ring reclaimed by tickets), `DeviceAllocator` + `GpuBuffer::createSuballocated` (block sub-allocator, no VMA) and `RetireQueue` (deferred destruction of resources still in flight).
 - `HeadlessHost` (opt-in helper library) creates an instance/device with validation layers for tests; CyNNL itself still never creates or destroys `VkInstance`, `VkDevice` or `VkQueue`.
 
 ### CPU reference and numeric parity

@@ -42,7 +42,7 @@ if (!submit.isComplete(ticket.value())) {
 
 - `submitAsync` enregistre le callback entre `vkBeginCommandBuffer` et `vkEndCommandBuffer` (soumission unique) puis le soumet avec la fence du slot. Les tickets sont monotones : 1, 2, 3… ; le ticket nul (`value == 0`) est toujours terminé.
 - Un slot de l’anneau n’est réutilisé qu’une fois sa fence signalée : `submitAsync` attend donc quand `ringSize` soumissions sont encore en vol.
-- `wait(ticket, timeoutNs)` renvoie `StatusCode::OutOfRange` en cas de délai dépassé, `InvalidArgument` pour un ticket jamais émis et `IoError` pour tout autre `VkResult` (par exemple `VK_ERROR_DEVICE_LOST`).
+- `wait(ticket, timeoutNs)` renvoie `StatusCode::OutOfRange` en cas de délai dépassé, `InvalidArgument` pour un ticket jamais émis et `DeviceError` (avec `Status::vkResult`) pour tout autre `VkResult` (par exemple `VK_ERROR_DEVICE_LOST`).
 - `completedValue()` est la plus grande valeur V telle que tous les tickets ≤ V sont terminés ; c’est un token tout prêt pour `RetireQueue::collectGarbage`.
 - Si le pool hôte a été créé sans `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, laissez `poolAllowsCommandBufferReset = false` : un slot réutilisé libère alors son command buffer et en alloue un nouveau.
 - Le destructeur attend les soumissions de ce contexte, puis libère ses command buffers et ses fences. `submitOneShot()` est inchangé.
