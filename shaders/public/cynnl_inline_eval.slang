@@ -137,8 +137,8 @@ public void cynnlEvalInlineFp16(
     out float outVec[CYNNL_MAX_HIDDEN])
 {
     cynnlInlineEncodeFp16(desc, networkId, gSlices, gGridLevels, gEncParamsFp16, inVec, outVec);
-    cynnlMlpEvalFp16(desc.numLayers, cynnlInlineMlpParamOffset(desc, networkId), gLayers, gMlpFp16,
-                     cynnlInlineActivationParams(desc), outVec);
+    cynnlMlpEvalFp16Auto(desc.hiddenWidth, desc.numLayers, cynnlInlineMlpParamOffset(desc, networkId),
+                         gLayers, gMlpFp16, cynnlInlineActivationParams(desc), outVec);
 }
 
 // Encoding + INT8 DP4a MLP for one sample (VK_KHR_shader_integer_dot_product; compile with the
@@ -158,10 +158,11 @@ public void cynnlEvalInlineDp4a(
     out float outVec[CYNNL_MAX_HIDDEN])
 {
     cynnlInlineEncodeFp16(desc, networkId, gSlices, gGridLevels, gEncParamsFp16, inVec, outVec);
-    cynnlMlpEvalDp4a(desc.numLayers,
-                     networkId * desc.int8WeightByteStride,
-                     networkId * desc.int8ScaleStride,
-                     cynnlInlineMlpParamOffset(desc, networkId),
-                     gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams,
-                     cynnlInlineActivationParams(desc), outVec);
+    cynnlMlpEvalDp4aAuto(desc.hiddenWidth,
+                         desc.numLayers,
+                         networkId * desc.int8WeightByteStride,
+                         networkId * desc.int8ScaleStride,
+                         cynnlInlineMlpParamOffset(desc, networkId),
+                         gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams,
+                         cynnlInlineActivationParams(desc), outVec);
 }

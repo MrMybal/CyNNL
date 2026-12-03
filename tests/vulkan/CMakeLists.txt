@@ -53,6 +53,28 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
+# v0.3 fixed hidden width MLP evaluators (P1): dynamic vs width dispatcher in one client kernel
+cynnl_add_slang_shader(
+    NAME mlp_fixed_width_fp16_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mlp_fixed_width_fp16_test.slang"
+    ENTRY mainFixedWidthFp16
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
+    NAME mlp_fixed_width_dp4a_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mlp_fixed_width_dp4a_test.slang"
+    ENTRY mainFixedWidthDp4a
+    STAGE compute
+    PROFILE spirv_1_6
+    CAPABILITIES sm_6_4
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 # v0.3 public optimizer module (N1)
 cynnl_add_slang_shader(
     NAME optim_test
@@ -90,12 +112,15 @@ add_executable(cynnl-tests-vulkan
     test_v03_optim_module.cpp
     test_v03_gather_kernel.cpp
     test_v03_shader_types.cpp
+    test_v03_mlp_fixed_width.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_coopvec_test_spv.hpp"
     "${_vk_test_gen_dir}/optim_test_spv.hpp"
     "${_vk_test_gen_dir}/shader_types_test_spv.hpp"
+    "${_vk_test_gen_dir}/mlp_fixed_width_fp16_test_spv.hpp"
+    "${_vk_test_gen_dir}/mlp_fixed_width_dp4a_test_spv.hpp"
 )
 
 target_include_directories(cynnl-tests-vulkan
