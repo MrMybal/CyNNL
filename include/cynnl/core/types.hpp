@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "cynnl/core/thread_pool.hpp" // parallelFor / parallelReduce (moved from this header in 0.3)
+
 namespace cynnl {
 
 // ---------------------------------------------------------------------------
@@ -153,7 +155,8 @@ public:
         return static_cast<float>(nextU64() >> 40) * (1.0f / 16777216.0f);
     }
 
-    // Uniform float in [lo, hi]
+    // lo + (hi - lo) * u with u = nextUniform01() in [0, 1): mathematically in [lo, hi);
+    // float rounding of the product can return exactly hi.
     float nextUniform(float lo, float hi) noexcept {
         return lo + (hi - lo) * nextUniform01();
     }
@@ -161,40 +164,5 @@ public:
 private:
     uint64_t state_;
 };
-
-// ---------------------------------------------------------------------------
-// Lightweight C++20 parallel-for helper (deterministic work partitioning)
-// ---------------------------------------------------------------------------
-template <typename Fn>
-void parallelFor(uint32_t count, Fn&& fn, uint32_t minGrain = 512u) {
-    if (count == 0u) {
-        return;
-    }
-    const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-    if (hwThreads <= 1u || count < minGrain * 2u) {
-        fn(0u, count, 0u);
-        return;
-    }
-
-    const uint32_t numWorkers = std::min(hwThreads, (count + minGrain - 1u) / minGrain);
-    const uint32_t chunk = (count + numWorkers - 1u) / numWorkers;
-
-    std::vector<std::thread> threads;
-    threads.reserve(numWorkers - 1u);
-
-    for (uint32_t t = 1u; t < numWorkers; ++t) {
-        const uint32_t begin = t * chunk;
-        const uint32_t end = std::min(count, begin + chunk);
-        if (begin >= end) {
-            break;
-        }
-        threads.emplace_back([&, begin, end, t]() { fn(begin, end, t); });
-    }
-
-    fn(0u, std::min(count, chunk), 0u);
-    for (auto& th : threads) {
-        th.join();
-    }
-}
 
 } // namespace cynnl

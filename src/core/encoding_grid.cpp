@@ -130,9 +130,11 @@ public:
             return;
         }
 
-        const bool useAtomics = needParams && (sampleCount >= 1024u);
+        // Atomics are needed only when this call really runs on several workers.
+        const uint32_t workers = parallelWorkerCount(sampleCount);
+        const bool useAtomics = needParams && workers > 1u;
 
-        parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
+        parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
@@ -350,9 +352,11 @@ public:
             return;
         }
 
-        const bool useAtomics = needParams && (sampleCount >= 1024u);
+        // Atomics are needed only when this call really runs on several workers.
+        const uint32_t workers = parallelWorkerCount(sampleCount);
+        const bool useAtomics = needParams && workers > 1u;
 
-        parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
+        parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;

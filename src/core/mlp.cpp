@@ -486,11 +486,11 @@ void CpuMlp::backward(std::span<const float> inputs,
         }
     }
 
-    const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-    const uint32_t maxWorkers = (sampleCount < 1024u) ? 1u : hwThreads;
+    // Per-worker gradient buffers are allocated for the chunks actually used by this call.
+    const uint32_t workers = parallelWorkerCount(sampleCount);
     std::vector<std::vector<float>> localDParams;
-    if (needParams && maxWorkers > 1u) {
-        localDParams.resize(maxWorkers);
+    if (needParams && workers > 1u) {
+        localDParams.resize(workers);
         for (auto& buf : localDParams) {
             buf.assign(paramsPerNetwork_, 0.0f);
         }
@@ -501,7 +501,7 @@ void CpuMlp::backward(std::span<const float> inputs,
         ? (dAllParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_)
         : nullptr;
 
-    parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t workerId) {
+    const uint32_t usedWorkers = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t workerId) {
         std::vector<float> gradA(maxDim);
         std::vector<float> gradB(maxDim);
         std::vector<float> dPre(maxDim);
@@ -509,7 +509,7 @@ void CpuMlp::backward(std::span<const float> inputs,
 
         float* dNet = nullptr;
         if (needParams) {
-            dNet = (maxWorkers > 1u) ? localDParams[workerId].data() : globalDNet;
+            dNet = (workers > 1u) ? localDParams[workerId].data() : globalDNet;
         }
 
         for (uint32_t s = begin; s < end; ++s) {
@@ -575,8 +575,10 @@ void CpuMlp::backward(std::span<const float> inputs,
         }
     });
 
-    if (needParams && maxWorkers > 1u) {
-        for (const auto& buf : localDParams) {
+    if (needParams && workers > 1u) {
+        // Ordered (deterministic) reduction over the chunks that ran
+        for (uint32_t w = 0; w < usedWorkers; ++w) {
+            const auto& buf = localDParams[w];
             for (uint32_t i = 0; i < paramsPerNetwork_; ++i) {
                 globalDNet[i] += buf[i];
             }
