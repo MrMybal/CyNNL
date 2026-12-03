@@ -37,6 +37,7 @@ target_include_directories(cynnl-tests-vulkan
 target_link_libraries(cynnl-tests-vulkan
     PRIVATE
         cynnl::vk
+        cynnl::vk_headless
         doctest::doctest
 )
 

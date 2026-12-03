@@ -5,14 +5,16 @@
 
 #include "cynnl/vk/buffer.hpp"
 #include "cynnl/vk/context.hpp"
+#include "cynnl/vk/headless_host.hpp"
 
 #include <memory>
 #include <string>
 
 namespace cynnl::vk::test {
 
-// Host-side Vulkan 1.3 fixture that OWNS VkInstance & VkDevice and injects a
-// non-owning ExternalVkContext into cynnl::vk::VkContext (verifying non-ownership).
+// Host-side Vulkan 1.3 fixture: thin wrapper over cynnl::vk::HeadlessHost, which OWNS VkInstance &
+// VkDevice and injects a non-owning ExternalVkContext (with the exact enabled feature chain) into
+// cynnl::vk::VkContext. Honours CYNNL_VK_VALIDATION / CYNNL_VK_DEVICE / CYNNL_VK_DISABLE.
 class VkTestHarness {
 public:
     VkTestHarness() = default;
@@ -27,10 +29,14 @@ public:
     void shutdown() noexcept;
 
     [[nodiscard]] bool ok() const noexcept { return initialized_; }
-    [[nodiscard]] const VkContext& ctx() const noexcept { return *cynnlCtx_; }
-    [[nodiscard]] VkQueue queue() const noexcept { return computeQueue_; }
-    [[nodiscard]] VkCommandPool commandPool() const noexcept { return cmdPool_; }
+    [[nodiscard]] const VkContext& ctx() const noexcept { return host_->ctx(); }
+    [[nodiscard]] VkQueue queue() const noexcept { return host_->queue(); }
+    [[nodiscard]] VkCommandPool commandPool() const noexcept { return host_->commandPool(); }
     [[nodiscard]] const std::string& initError() const noexcept { return initError_; }
+    [[nodiscard]] HeadlessHost* host() const noexcept { return host_.get(); }
+    [[nodiscard]] uint32_t validationErrorCount() const noexcept {
+        return host_ ? host_->validationErrorCount() : 0u;
+    }
 
     // Helper: create host-visible storage buffer initialized with vector data
     template <typename T>
@@ -38,7 +44,7 @@ public:
                                     VkBufferUsageFlags extraUsage = 0) const {
         const VkDeviceSize bytes = std::max<VkDeviceSize>(16, data.size() * sizeof(T));
         auto res = GpuBuffer::create(
-            *cynnlCtx_, bytes,
+            host_->ctx(), bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | extraUsage,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -54,7 +60,7 @@ public:
 
     GpuBuffer makeEmptyHostStorageBuffer(VkDeviceSize bytes) const {
         auto res = GpuBuffer::create(
-            *cynnlCtx_, std::max<VkDeviceSize>(16, bytes),
+            host_->ctx(), std::max<VkDeviceSize>(16, bytes),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -64,13 +70,7 @@ public:
 private:
     bool initialized_ = false;
     std::string initError_;
-    VkInstance instance_ = VK_NULL_HANDLE;
-    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
-    VkDevice device_ = VK_NULL_HANDLE;
-    uint32_t computeQueueFamily_ = 0;
-    VkQueue computeQueue_ = VK_NULL_HANDLE;
-    VkCommandPool cmdPool_ = VK_NULL_HANDLE;
-    std::unique_ptr<VkContext> cynnlCtx_;
+    std::unique_ptr<HeadlessHost> host_;
 };
 
 } // namespace cynnl::vk::test

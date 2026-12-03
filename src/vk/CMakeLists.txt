@@ -362,3 +362,9 @@ set_target_properties(cynnl_vk PROPERTIES
 )
 
 cynnl_configure_target(cynnl_vk)
+
+# Optional headless host (owns VkInstance/VkDevice) for tests, tools, benchmarks and consumer CI.
+add_library(cynnl_vk_headless STATIC headless_host.cpp)
+add_library(cynnl::vk_headless ALIAS cynnl_vk_headless)
+target_link_libraries(cynnl_vk_headless PUBLIC cynnl::vk)
+cynnl_configure_target(cynnl_vk_headless)
