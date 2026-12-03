@@ -21,13 +21,15 @@ struct TrainMlpPC {
     uint lossType;
     uint needDEncoded;
     uint indirectCountOffsetU32;
-    uint pad0;
+    uint deterministic;   // 1: write partials to gPartials (optim_ordered_reduce), no float atomics
     float lossEpsilon;
     float huberDelta;
     float gradScale;      // CYNNL_LOSS_EXTERNAL only (the loss scale comes from the train state)
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
+    uint partialStride;   // deterministic mode: floats per split-K slice
+    uint lossSlots;       // deterministic mode: loss partial slots before the first slice
 };
 
 [[vk::push_constant]]
@@ -43,6 +45,16 @@ ConstantBuffer<TrainMlpPC> pc;
 [[vk::binding(7, 0)]] RWStructuredBuffer<float>        gDEncodedOut;
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint>         gLossAccumU32;
 [[vk::binding(9, 0)]] StructuredBuffer<uint>           gIndirectCount;
+[[vk::binding(10, 0)]] RWStructuredBuffer<float>       gPartials;  // deterministic mode only
+
+// MLP gradient contribution of split-K slice `split` (atomic, or a plain partial store).
+void addMlpGradPartial(uint globalIdx, uint split, float v) {
+    if (pc.deterministic != 0u) {
+        gPartials[pc.lossSlots + split * pc.partialStride + (globalIdx - pc.netMlpParamOffset)] = v;
+    } else {
+        cynnlAtomicAddFloat(gMlpGradsU32, globalIdx, v);
+    }
+}
 
 // Act storage stride per sample per layer = max(hiddenWidth, outputDim)
 uint actLayerStride() {
@@ -207,7 +219,11 @@ public void mainTrainBackward(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThrea
         for (uint k = 0u; k < BWD_GROUP; ++k) {
             sumL += sDPre[0][k];
         }
-        cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, sumL);
+        if (pc.deterministic != 0u) {
+            gPartials[cynnlLinearGroupIndex(gid)] = sumL;
+        } else {
+            cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, sumL);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (!active) {
@@ -364,7 +380,7 @@ public void mainTrainBackwardDw(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThr
             for (uint b = 0u; b < 4u; ++b) {
                 uint i = iBase + ti + b;
                 if (i < lay.inDim) {
-                    cynnlAtomicAddFloat(gMlpGradsU32, wBase + o * lay.inDim + i, acc[a][b]);
+                    addMlpGradPartial(wBase + o * lay.inDim + i, split, acc[a][b]);
                 }
             }
         }
@@ -377,7 +393,7 @@ public void mainTrainBackwardDw(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThr
         for (uint a = 0u; a < 4u; ++a) {
             uint o = oBase + to + a;
             if (o < lay.outDim) {
-                cynnlAtomicAddFloat(gMlpGradsU32, bBase + o, accB[a]);
+                addMlpGradPartial(bBase + o, split, accB[a]);
             }
         }
     }

@@ -47,6 +47,12 @@ struct VkNetworkCreateInfo {
     uint32_t maxFramesInFlight = 0;
     // v0.3: pipeline cache for this network's kernels (VK_NULL_HANDLE = ExternalVkContext::pipelineCache).
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    // v0.3: sum the training loss and the MLP gradients in a fixed order (per-workgroup / per-split
+    // partials + an ordered reduction pass) instead of float atomics, so identical inputs give
+    // bit-identical MLP updates on one device. Costs one extra buffer of about
+    // 64 x mlp parameters x 4 bytes and two small dispatches per step. Gradients of trainable
+    // encodings (grids) still use atomics: use encodings without parameters for full reproducibility.
+    bool deterministicReductions = false;
 };
 
 // What VkNetwork::create would select and allocate for a create info on a given device (v0.3).

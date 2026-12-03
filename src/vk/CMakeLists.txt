@@ -150,6 +150,26 @@ cynnl_add_slang_shader(
 )
 
 cynnl_add_slang_shader(
+    NAME optim_reduce_grads
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_ordered_reduce.slang"
+    ENTRY mainReduceGrads
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
+    NAME optim_reduce_loss
+    SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_ordered_reduce.slang"
+    ENTRY mainReduceLoss
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${CYNNL_SHADER_GEN_DIR}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
+cynnl_add_slang_shader(
     NAME optim_begin_step
     SOURCE "${PROJECT_SOURCE_DIR}/shaders/kernels/optim_begin_step.slang"
     ENTRY mainBeginStep
@@ -380,6 +400,8 @@ set(CYNNL_GENERATED_SHADER_HEADERS
     "${CYNNL_SHADER_GEN_DIR}/optim_adam_ema_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_scan_nonfinite_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/optim_begin_step_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/optim_reduce_grads_spv.hpp"
+    "${CYNNL_SHADER_GEN_DIR}/optim_reduce_loss_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/quantize_int8_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/sync_coop_weights_spv.hpp"
     "${CYNNL_SHADER_GEN_DIR}/mlp_infer_coopmat_spv.hpp"

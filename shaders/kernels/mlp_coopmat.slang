@@ -58,12 +58,14 @@ struct CoopMatPC {
     uint layerStrideSamples; // rows per layer plane in the activation caches (>= maxSamples, 32-aligned)
     float lossEpsilon;
     float huberDelta;
-    float lossScale;         // unused since 0.3: read from the train state (dynamic loss scale)
+    uint deterministic;      // 1: write partials to gPartials (optim_ordered_reduce), no float atomics
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
     uint actStride;          // halves per sample row: max(hidden, align16(outputDim), 16)
     float gradScale;         // CYNNL_LOSS_EXTERNAL only: scale applied to the host-supplied dL/dOut
+    uint partialStride;      // deterministic mode: floats per split-K slice
+    uint lossSlots;          // deterministic mode: loss partial slots before the first slice
 };
 
 [[vk::push_constant]]
@@ -86,6 +88,7 @@ ConstantBuffer<CoopMatPC> pc;
 #endif
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint>       gLossAccumU32;
 [[vk::binding(12, 0)]] StructuredBuffer<uint>         gIndirectCount;
+[[vk::binding(13, 0)]] RWStructuredBuffer<float>      gPartials; // deterministic mode only
 
 #if CYNNL_COOP_MAX_W <= 64
 // Single 4.5 KB buffer (32 rows x (64 + 8) halves) -> 12+ warps/SM on RTX 3090!
@@ -115,7 +118,11 @@ uint actHalfStride() {
     return pc.actStride;
 }
 
-void addMlpGrad(uint idx, float delta) {
+void addMlpGrad(uint idx, float delta, uint split) {
+    if (pc.deterministic != 0u) {
+        gPartials[pc.lossSlots + split * pc.partialStride + (idx - pc.netMlpParamOffset)] = delta;
+        return;
+    }
     if (delta == 0.0) return;
 #ifdef CYNNL_USE_HW_FLOAT_ATOMIC
     InterlockedAdd(gMlpGrads[idx], delta);
@@ -552,7 +559,9 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     }
 
     float warpLoss = WaveActiveSum(sampleLoss);
-    if (lane == 0u && warpLoss != 0.0) {
+    if (pc.deterministic != 0u) {
+        if (lane == 0u) gPartials[cynnlLinearGroupIndex(gid)] = warpLoss;
+    } else if (lane == 0u && warpLoss != 0.0) {
         cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, warpLoss);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -680,7 +689,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 // ===========================================================================
 groupshared float sDwTileF32[256];
 
-void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, uint lane) {
+void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, uint lane, uint split) {
     GroupMemoryBarrierWithGroupSync();
     for (uint idx = lane; idx < 256u; idx += 32u) {
         uint r = idx >> 4u;
@@ -688,7 +697,7 @@ void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, ui
         uint globalR = nOff + r;
         uint globalC = kOff + c;
         if (globalR < m.outDim && globalC < m.inDim) {
-            addMlpGrad(wGradBase + globalR * m.inDim + globalC, sDwTileF32[idx]);
+            addMlpGrad(wGradBase + globalR * m.inDim + globalC, sDwTileF32[idx], split);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -764,17 +773,17 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     uint lane = ltid.x;
     uint wGradBase = pc.netMlpParamOffset + m.srcWeightOffset;
     c00.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-    flushDwSharedTile(nBase, kBase, m, wGradBase, lane);
+    flushDwSharedTile(nBase, kBase, m, wGradBase, lane, splitIdx);
     if (hasK1) {
         c01.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-        flushDwSharedTile(nBase, kBase + 16u, m, wGradBase, lane);
+        flushDwSharedTile(nBase, kBase + 16u, m, wGradBase, lane, splitIdx);
     }
     if (hasN1) {
         c10.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-        flushDwSharedTile(nBase + 16u, kBase, m, wGradBase, lane);
+        flushDwSharedTile(nBase + 16u, kBase, m, wGradBase, lane, splitIdx);
         if (hasK1) {
             c11.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-            flushDwSharedTile(nBase + 16u, kBase + 16u, m, wGradBase, lane);
+            flushDwSharedTile(nBase + 16u, kBase + 16u, m, wGradBase, lane, splitIdx);
         }
     }
 
@@ -788,7 +797,7 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
             for (uint s = sStart; s < sEnd; ++s) {
                 sumB += float(gDPreActsHalf[dPreLayerBase + s * aStride + globalR]);
             }
-            addMlpGrad(pc.netMlpParamOffset + m.srcBiasOffset + globalR, sumB);
+            addMlpGrad(pc.netMlpParamOffset + m.srcBiasOffset + globalR, sumB, splitIdx);
         }
     }
 }

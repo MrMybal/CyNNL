@@ -31,6 +31,8 @@
 #include "mlp_train_fwd_fp16_spv.hpp"
 #include "optim_adam_ema_spv.hpp"
 #include "optim_begin_step_spv.hpp"
+#include "optim_reduce_grads_spv.hpp"
+#include "optim_reduce_loss_spv.hpp"
 #include "optim_scan_nonfinite_spv.hpp"
 #include "quantize_int8_spv.hpp"
 #include "sync_coop_weights_spv.hpp"
@@ -166,13 +168,26 @@ struct TrainMlpPC {
     uint32_t lossType;
     uint32_t needDEncoded;
     uint32_t indirectCountOffsetU32;
-    uint32_t pad0;
+    uint32_t deterministic; // deterministicReductions: partial stores instead of float atomics
     float lossEpsilon;
     float huberDelta;
     float gradScale; // LossType external (split train API) only
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
+    uint32_t partialStride;
+    uint32_t lossSlots;
+};
+
+struct OrderedReducePC {
+    uint32_t paramCount;
+    uint32_t netParamOffset;
+    uint32_t splitK;
+    uint32_t lossSlots;
+    uint32_t partialStride;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
 
 struct OptimStepPC {
@@ -249,14 +264,16 @@ struct CoopMatPC {
     uint32_t layerStrideSamples; // sample stride of the per-layer activation caches (coopMaxTrainSamples)
     float lossEpsilon;
     float huberDelta;
-    float lossScale;
+    uint32_t deterministic;      // deterministicReductions: partial stores instead of float atomics
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
     uint32_t actStride;          // max(hidden, align16(outputDim), 16): row stride of the half caches
     float gradScale;             // external-gradient scale (LossType::External), else unused
+    uint32_t partialStride;      // deterministic mode: floats per split-K slice
+    uint32_t lossSlots;          // deterministic mode: loss partial slots before the first slice
 };
-static_assert(sizeof(CoopMatPC) == 96);
+static_assert(sizeof(CoopMatPC) == 104);
 
 struct CoopVecInferPC {
     uint32_t sampleCount;
@@ -498,6 +515,8 @@ struct VkNetwork::Impl {
     ComputeKernel pipeOptimAdamEma;
     ComputeKernel pipeScanNonFinite;
     ComputeKernel pipeBeginStep;
+    ComputeKernel pipeReduceGrads;  // deterministicReductions
+    ComputeKernel pipeReduceLoss;
     ComputeKernel pipeQuantizeInt8;
     ComputeKernel pipeSyncCoop;
     ComputeKernel pipeInferCoopMat;
@@ -558,6 +577,9 @@ struct VkNetwork::Impl {
     GpuBuffer mlpGradsBuf;
     GpuBuffer encGradsBuf;
     GpuBuffer lossAccumBuf;     // per-network train state, kTrainStateStrideU32 words each
+    bool deterministic = false;
+    uint32_t lossSlots = 0;     // deterministic mode: loss partials per step (one per 32-sample group)
+    GpuBuffer partialsBuf;      // deterministic mode: [lossSlots][64 x mlpStrideFloats] partials
     GpuBuffer trainOutputsBuf;  // compact FP32 [maxTrain][outputDim] forward outputs (external gradient API)
     GpuBuffer indirectCmdBuf;   // 64 bytes: [0]=wg64, [16]=wg32, [32]=wg16, [48]=wg64 x maxGridLevels
 
@@ -1059,6 +1081,9 @@ struct VkNetwork::Impl {
             tbl.vkCmdFillBuffer(cmd, stateSlice.buffer, stateSlice.offset + kTrainStateLoss * sizeof(uint32_t),
                                 sizeof(uint32_t), 0u);
         }
+        if (deterministic && doBackward) {
+            tbl.vkCmdFillBuffer(cmd, partialsBuf.handle(), 0, VK_WHOLE_SIZE, 0u); // empty splits read 0
+        }
         if (gradsNeedClear) {
             tbl.vkCmdFillBuffer(cmd, mlpGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
             if (encParamsPerNet > 0) tbl.vkCmdFillBuffer(cmd, encGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
@@ -1079,8 +1104,9 @@ struct VkNetwork::Impl {
         }
 
         // 3 & 4. MLP Forward + Loss + Backward (CoopMat Tensor Cores OR universal FP16)
+        uint32_t usedSplitK = 1u;
         if (useCoopMatTrain) {
-            const uint32_t splitK = (effectiveDirectCount >= 8192u || isIndirect) ? 64u
+            const uint32_t splitK = (effectiveDirectCount >= 8192u || isIndirect || deterministic) ? 64u
                                   : ((effectiveDirectCount >= 1024u) ? 16u : 1u);
 
             CoopMatPC cpc{};
@@ -1104,12 +1130,14 @@ struct VkNetwork::Impl {
             cpc.indirectCountOffsetU32 = isIndirect ? countOffsetU32 : 0u;
             cpc.lossEpsilon = cfg.lossEpsilon;
             cpc.huberDelta = cfg.huberDelta;
-            cpc.lossScale = 1.0f; // unused since 0.3 (train state)
+            cpc.deterministic = deterministic ? 1u : 0u;
+            cpc.partialStride = mlpStrideFloats;
+            cpc.lossSlots = lossSlots;
             cpc.leakyAlpha = cfg.mlp.leakyReluAlpha;
             cpc.softplusBeta = cfg.mlp.softplusBeta;
             cpc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
 
-            const std::array<BufferSlice, 13> cmBufs = {
+            const std::array<BufferSlice, 14> cmBufs = {
                 coopLayersBuf.slice(),
                 mlpCoopWeightsBuf.slice(),
                 mlpCoopBiasesBuf.slice(),
@@ -1122,8 +1150,10 @@ struct VkNetwork::Impl {
                 dPreActsHalfBuf.slice(),
                 mlpGradsBuf.slice(),
                 stateSlice,
-                isIndirect ? countBuf : dummyCountBuf.slice()
+                isIndirect ? countBuf : dummyCountBuf.slice(),
+                partialsBuf.slice()
             };
+            usedSplitK = splitK;
 
             // 3a. CoopMat Fused Forward (binding 4 receives the outputs in the split API)
             if (doForward) {
@@ -1176,8 +1206,11 @@ struct VkNetwork::Impl {
             tpc.leakyAlpha = cfg.mlp.leakyReluAlpha;
             tpc.softplusBeta = cfg.mlp.softplusBeta;
             tpc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
+            tpc.deterministic = deterministic ? 1u : 0u;
+            tpc.partialStride = mlpStrideFloats;
+            tpc.lossSlots = lossSlots;
 
-            const std::array<BufferSlice, 10> trainBufs = {
+            const std::array<BufferSlice, 11> trainBufs = {
                 layersBuf.slice(),
                 mlpMasterBuf.slice(),
                 encodedScratchBuf.slice(),
@@ -1187,7 +1220,8 @@ struct VkNetwork::Impl {
                 mlpGradsBuf.slice(),
                 dEncodedBuf.slice(),
                 stateSlice,
-                isIndirect ? countBuf : dummyCountBuf.slice()
+                isIndirect ? countBuf : dummyCountBuf.slice(),
+                partialsBuf.slice()
             };
 
             if (doForward) { // binding 7 receives the outputs in the split API
@@ -1214,11 +1248,30 @@ struct VkNetwork::Impl {
             ctx->barrierComputeToCompute(cmd);
             { // Split-K dW & dB: 32x32 tiles x (layers * splitK), >= 256 samples per group
                 CYNNL_TRY(bindKernel(pipeTrainBwdDw, cmd, trainBufs, tpc, BindingHint::Transient));
-                const uint32_t splitK = isIndirect ? 64u : std::clamp((effectiveDirectCount + 255u) / 256u, 1u, 64u);
+                const uint32_t splitK = (isIndirect || deterministic) ? 64u
+                                      : std::clamp((effectiveDirectCount + 255u) / 256u, 1u, 64u);
+                usedSplitK = splitK;
                 const uint32_t maxOut = std::max(cfg.mlp.hiddenWidth, outputDim);
                 const uint32_t maxIn = std::max(encodedDim, cfg.mlp.hiddenWidth);
                 tbl.vkCmdDispatch(cmd, (maxOut + 31u) / 32u, (maxIn + 31u) / 32u, numLayers * splitK);
             }
+            ctx->barrierComputeToCompute(cmd);
+        }
+
+        // 4c. Deterministic mode: ordered reduction of the MLP gradient and loss partials.
+        if (deterministic) {
+            ctx->barrierComputeToCompute(cmd);
+            const std::array<BufferSlice, 3> redBufs = {partialsBuf.slice(), mlpGradsBuf.slice(), stateSlice};
+            OrderedReducePC rpc{};
+            rpc.paramCount = mlpParamsPerNet;
+            rpc.netParamOffset = networkId * mlpStrideFloats;
+            rpc.splitK = usedSplitK;
+            rpc.lossSlots = lossSlots;
+            rpc.partialStride = mlpStrideFloats;
+            CYNNL_TRY(bindKernel(pipeReduceGrads, cmd, redBufs, rpc, BindingHint::Transient));
+            cynnl::vk::dispatchLinear(*ctx, cmd, (mlpParamsPerNet + 63u) / 64u);
+            CYNNL_TRY(bindKernel(pipeReduceLoss, cmd, redBufs, rpc, BindingHint::Transient));
+            tbl.vkCmdDispatch(cmd, 1, 1, 1);
             ctx->barrierComputeToCompute(cmd);
         }
 
@@ -1636,17 +1689,21 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
             : shaders::getEncodeBackwardSpv();
         CYNNL_TRY(build(impl->pipeEncodeBwd, encBwdSpv, "mainEncodeBackward", 6, sizeof(EncodePC)));
         CYNNL_TRY(build(impl->pipeTrainFwd, shaders::getMlpTrainFwdFp16Spv(),
-                        "mainTrainForward", 10, sizeof(TrainMlpPC)));
+                        "mainTrainForward", 11, sizeof(TrainMlpPC)));
         CYNNL_TRY(build(impl->pipeTrainBwd, shaders::getMlpTrainBwdFp16Spv(),
-                        "mainTrainBackward", 10, sizeof(TrainMlpPC)));
+                        "mainTrainBackward", 11, sizeof(TrainMlpPC)));
         CYNNL_TRY(build(impl->pipeTrainBwdDw, shaders::getMlpTrainBwdDwFp16Spv(),
-                        "mainTrainBackwardDw", 10, sizeof(TrainMlpPC)));
+                        "mainTrainBackwardDw", 11, sizeof(TrainMlpPC)));
         CYNNL_TRY(build(impl->pipeOptimAdamEma, shaders::getOptimAdamEmaSpv(),
                         "mainAdamEmaStep", 9, sizeof(OptimStepPC)));
         CYNNL_TRY(build(impl->pipeScanNonFinite, shaders::getOptimScanNonfiniteSpv(),
                         "mainScanNonFinite", 2, sizeof(ScanPC)));
         CYNNL_TRY(build(impl->pipeBeginStep, shaders::getOptimBeginStepSpv(),
                         "mainBeginStep", 2, sizeof(BeginStepPC)));
+        CYNNL_TRY(build(impl->pipeReduceGrads, shaders::getOptimReduceGradsSpv(),
+                        "mainReduceGrads", 3, sizeof(OrderedReducePC)));
+        CYNNL_TRY(build(impl->pipeReduceLoss, shaders::getOptimReduceLossSpv(),
+                        "mainReduceLoss", 3, sizeof(OrderedReducePC)));
     }
 
     // Optional kernels: a failure (driver bug, missing feature) only disables that backend.
@@ -1684,9 +1741,9 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
             const auto dwCmSpv  = caps.supportsFloat32AtomicAdd
                 ? shaders::getMlpTrainBwdDwCoopmatAtomicf32Spv()
                 : shaders::getMlpTrainBwdDwCoopmatSpv();
-            optional(impl->pipeTrainFwdCoopMat, fwdCmSpv, "mainTrainForwardCoopMat", 13, sizeof(CoopMatPC), 32u);
-            optional(impl->pipeTrainBwdDxCoopMat, dxCmSpv, "mainTrainBackwardDxCoopMat", 13, sizeof(CoopMatPC), 32u);
-            optional(impl->pipeTrainBwdDwCoopMat, dwCmSpv, "mainTrainBackwardDwCoopMat", 13, sizeof(CoopMatPC), 32u);
+            optional(impl->pipeTrainFwdCoopMat, fwdCmSpv, "mainTrainForwardCoopMat", 14, sizeof(CoopMatPC), 32u);
+            optional(impl->pipeTrainBwdDxCoopMat, dxCmSpv, "mainTrainBackwardDxCoopMat", 14, sizeof(CoopMatPC), 32u);
+            optional(impl->pipeTrainBwdDwCoopMat, dwCmSpv, "mainTrainBackwardDwCoopMat", 14, sizeof(CoopMatPC), 32u);
             if (!impl->pipeTrainFwdCoopMat.valid() || !impl->pipeTrainBwdDxCoopMat.valid() ||
                 !impl->pipeTrainBwdDwCoopMat.valid()) {
                 impl->pipeTrainFwdCoopMat = ComputeKernel{};
@@ -1857,6 +1914,17 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
                                       info.config.optimizer.lossScale, 0u, 0u, 0u);
         }
         CYNNL_TRY(impl->lossAccumBuf.uploadHost(state.data(), stateBytes));
+    }
+    impl->deterministic = info.enableTraining && info.deterministicReductions;
+    {
+        VkDeviceSize partialBytes = 16;
+        if (impl->deterministic) {
+            const uint32_t maxRows = std::max(impl->maxTrainBatchSize, impl->coopMaxTrainSamples);
+            impl->lossSlots = alignUp((maxRows + 31u) / 32u, 16u);
+            partialBytes = (static_cast<VkDeviceSize>(impl->lossSlots) +
+                            64ull * static_cast<VkDeviceSize>(impl->mlpStrideFloats)) * sizeof(float);
+        }
+        CYNNL_TRY(allocDev(impl->partialsBuf, partialBytes));
     }
     if (info.enableTraining) {
         CYNNL_TRY(allocDev(impl->trainOutputsBuf,

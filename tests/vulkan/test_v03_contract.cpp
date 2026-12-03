@@ -845,3 +845,79 @@ TEST_CASE("Vulkan v0.3: CoopVec inference up to 64 outputs, other hidden widths 
         CHECK(net.value().activeInferBackend() != ExecutionBackend::GpuCoopVec);
     }
 }
+
+TEST_CASE("Vulkan v0.3: deterministicReductions gives bit-identical runs") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    // No trainable encoding parameters: the MLP gradients and the loss are the only reductions.
+    NetworkConfig cfg = makeGridConfig(64, 3);
+    cfg.encoding = EncodingConfig::makeFrequency(2, 6, true);
+    cfg.ema.enabled = true;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE_MESSAGE(cpuRes.ok(), cpuRes.status().message);
+
+    constexpr uint32_t N = 4096;
+    constexpr int kSteps = 6;
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 21);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+    const std::vector<uint32_t> countWords = {0u, N - 77u, 0u, 0u};
+    auto countBuf = h.makeHostStorageBuffer(countWords, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+    struct RunResult { std::vector<float> losses; std::vector<float> mlp; std::vector<float> ema; };
+    auto run = [&](ExecutionBackend backend, bool deterministic, bool indirect) {
+        VkNetworkCreateInfo vci{cfg, N, backend, backend};
+        vci.deterministicReductions = deterministic;
+        auto netRes = VkNetwork::create(h.ctx(), vci);
+        REQUIRE(netRes.ok());
+        auto& net = netRes.value();
+        REQUIRE(net.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+        auto lossDst = h.makeEmptyHostStorageBuffer(kSteps * 16);
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            for (int k = 0; k < kSteps; ++k) {
+                if (indirect) {
+                    CHECK(net.recordTrainStepIndirect(cmd, inBuf.slice(), tgtBuf.slice(), countBuf.slice(4, 4), N).ok());
+                } else {
+                    CHECK(net.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+                }
+                CHECK(net.recordLossReadback(cmd, lossDst.slice(static_cast<VkDeviceSize>(k) * 16, 4)).ok());
+            }
+            h.ctx().barrierToHost(cmd);
+        }).ok());
+        RunResult r;
+        std::vector<float> raw(static_cast<size_t>(kSteps) * 4);
+        REQUIRE(lossDst.downloadHost(raw.data(), raw.size() * sizeof(float)).ok());
+        for (int k = 0; k < kSteps; ++k) r.losses.push_back(raw[static_cast<size_t>(k) * 4]);
+        auto snap = CpuNetwork::create(cfg);
+        REQUIRE(snap.ok());
+        REQUIRE(net.downloadToCpu(h.queue(), h.commandPool(), snap.value()).ok());
+        r.mlp = snap.value().mlpMasterParams();
+        r.ema = snap.value().mlpEmaParams();
+        return r;
+    };
+
+    const ExecutionBackend backends[] = {ExecutionBackend::GpuFp16, ExecutionBackend::GpuCoopMat};
+    for (ExecutionBackend backend : backends) {
+        if (backend == ExecutionBackend::GpuCoopMat && !h.ctx().capabilities().supportsCoopMat) continue;
+        for (bool indirect : {false, true}) {
+            CAPTURE(static_cast<int>(backend));
+            CAPTURE(indirect);
+            const RunResult a = run(backend, true, indirect);
+            const RunResult b = run(backend, true, indirect);
+            CHECK(std::memcmp(a.losses.data(), b.losses.data(), a.losses.size() * sizeof(float)) == 0);
+            CHECK(std::memcmp(a.mlp.data(), b.mlp.data(), a.mlp.size() * sizeof(float)) == 0);
+            CHECK(std::memcmp(a.ema.data(), b.ema.data(), a.ema.size() * sizeof(float)) == 0);
+            for (float l : a.losses) CHECK(std::isfinite(l));
+            CHECK(a.losses.back() < a.losses.front());
+
+            // Same arithmetic up to the summation order: close to the atomic mode.
+            const RunResult c = run(backend, false, indirect);
+            for (int k = 0; k < kSteps; ++k) {
+                CHECK(std::fabs(a.losses[k] - c.losses[k]) <= 1e-3f * std::fabs(c.losses[k]) + 1e-6f);
+            }
+            CHECK(maxAbsDiff(a.mlp, c.mlp) < 1e-3f);
+        }
+    }
+}
