@@ -100,6 +100,7 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_infer_workspace.cpp
         tests/cpu/test_alloc_count.cpp
         tests/cpu/test_train_step.cpp
+        tests/cpu/test_parallel_grads.cpp
     )
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
     target_compile_definitions(cynnl-tests-cpu PRIVATE CYNNL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/data")

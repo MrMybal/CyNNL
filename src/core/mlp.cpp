@@ -467,8 +467,9 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
 
     const float* netParams = allParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_;
 
-    // Precompute fake-quantized layer weights if QAT is active
-    std::vector<std::vector<float>> qatWeights;
+    // Fake-quantized layer weights (QAT), cached for backward
+    auto& qatWeights = cache.qatWeights;
+    cache.qatNetworkId = ~0u;
     if (qat.enabled) {
         qatWeights.resize(numLayers);
         for (size_t l = 0; l < numLayers; ++l) {
@@ -476,6 +477,7 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
             qatWeights[l].resize(static_cast<size_t>(lay.outDim) * lay.inDim);
             fakeQuantizeWeights(netParams + lay.weightOffset, qatWeights[l].data(), lay.outDim, lay.inDim);
         }
+        cache.qatNetworkId = networkId;
     }
 
     parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
@@ -552,15 +554,19 @@ void CpuMlp::backwardNetwork(std::span<const float> inputs,
     assert(!needParams || dNetParams.size() >= paramsPerNetwork_);
     const bool needInputs = !dInputs.empty();
 
-    std::vector<std::vector<float>> qatWeights;
-    if (qat.enabled) {
-        qatWeights.resize(numLayers);
+    // Fake-quantized weights: reuse forwardTrain's when they belong to this network
+    std::vector<std::vector<float>> localQat;
+    const std::vector<std::vector<float>>* qatWeightsPtr = &cache.qatWeights;
+    if (qat.enabled && (cache.qatNetworkId != networkId || cache.qatWeights.size() != numLayers)) {
+        localQat.resize(numLayers);
         for (size_t l = 0; l < numLayers; ++l) {
             const auto& lay = layers_[l];
-            qatWeights[l].resize(static_cast<size_t>(lay.outDim) * lay.inDim);
-            fakeQuantizeWeights(netParams + lay.weightOffset, qatWeights[l].data(), lay.outDim, lay.inDim);
+            localQat[l].resize(static_cast<size_t>(lay.outDim) * lay.inDim);
+            fakeQuantizeWeights(netParams + lay.weightOffset, localQat[l].data(), lay.outDim, lay.inDim);
         }
+        qatWeightsPtr = &localQat;
     }
+    const auto& qatWeights = *qatWeightsPtr;
 
     // Per-worker gradient buffers are allocated for the chunks actually used by this call.
     const uint32_t workers = parallelWorkerCount(sampleCount);

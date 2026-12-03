@@ -95,9 +95,6 @@ float referenceTrainStep(CpuNetwork& net, const Batch& b, uint32_t n, uint32_t i
 } // namespace
 
 TEST_CASE("Targeted trainStep is bit-identical to the 0.2 algorithm (no overflow)") {
-    // Grid gradients are still accumulated with unordered atomics when multithreaded.
-    const uint32_t savedThreads = threadCount();
-    setThreadCount(1);
     for (bool qat : {false, true}) {
         CAPTURE(qat);
         auto aRes = CpuNetwork::create(trainConfig(3, qat));
@@ -129,7 +126,6 @@ TEST_CASE("Targeted trainStep is bit-identical to the 0.2 algorithm (no overflow
             CHECK(sameBits(a.encOptimStates()[id].v, b.encOptimStates()[id].v));
         }
     }
-    setThreadCount(savedThreads);
 }
 
 TEST_CASE("trainStep only touches the trained network") {

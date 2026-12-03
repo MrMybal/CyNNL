@@ -5,9 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace cynnl {
 
@@ -15,24 +15,90 @@ std::unique_ptr<IEncoding> createAnalyticEncoding(const EncodingConfig& cfg);
 
 namespace {
 
-// Portable C++20 atomic float add using atomic_ref<uint32_t> CAS loop
 inline void atomicAddFloat(float& target, float delta) noexcept {
-    if (delta == 0.0f) {
-        return;
-    }
-    auto* raw = reinterpret_cast<uint32_t*>(&target);
-    std::atomic_ref<uint32_t> ref(*raw);
-    uint32_t oldBits = ref.load(std::memory_order_relaxed);
-    for (;;) {
-        const float oldVal = std::bit_cast<float>(oldBits);
-        const uint32_t newBits = std::bit_cast<uint32_t>(oldVal + delta);
-        if (ref.compare_exchange_weak(oldBits, newBits,
-                                      std::memory_order_relaxed,
-                                      std::memory_order_relaxed)) {
-            break;
-        }
+    if (delta != 0.0f) {
+        std::atomic_ref<float>(target).fetch_add(delta, std::memory_order_relaxed);
     }
 }
+
+// Per-worker gradient buffers used by the multithreaded grid backward passes.
+constexpr uint64_t kGridGradBufferBudgetBytes = 32ull << 20;
+constexpr uint64_t kNoGradBuffer = ~0ull;
+
+// How the parameter gradients of a grid backward pass are accumulated:
+//  * 1 worker: directly into dParams (deterministic).
+//  * several workers: levels are taken in order (coarse first) while
+//    sum(levelParams) * workers * 4 bytes <= 32 MiB; those levels accumulate into private
+//    per-worker buffers, then dParams[i] += buf[0][i] + buf[1][i] + ... in worker order
+//    (deterministic). The remaining (large) levels use atomic float adds, whose summation
+//    order is not deterministic.
+class GridGradAccumulator {
+public:
+    GridGradAccumulator(std::span<const GridLevelInfo> levels, uint32_t F, uint32_t workers,
+                        std::span<float> dParams)
+        : levels_(levels), F_(F), workers_(workers), dParams_(dParams) {
+        if (workers_ <= 1u || dParams_.empty()) {
+            return;
+        }
+        bufOffset_.assign(levels_.size(), kNoGradBuffer);
+        uint64_t total = 0;
+        for (size_t l = 0; l < levels_.size(); ++l) {
+            const uint64_t count = static_cast<uint64_t>(levels_[l].entryCount) * F_;
+            if ((total + count) * workers_ * sizeof(float) <= kGridGradBufferBudgetBytes) {
+                bufOffset_[l] = total;
+                total += count;
+            }
+        }
+        perWorker_ = total;
+        if (perWorker_ > 0u) {
+            buffers_.assign(static_cast<size_t>(perWorker_ * workers_), 0.0f);
+        }
+    }
+
+    // Destination of level l's gradients for a worker; atomic(l) tells how to add into it.
+    [[nodiscard]] float* levelTarget(size_t l, uint32_t worker) noexcept {
+        if (workers_ > 1u && bufOffset_[l] != kNoGradBuffer) {
+            return buffers_.data() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
+        }
+        return dParams_.data() + levels_[l].paramOffset;
+    }
+    [[nodiscard]] bool atomic(size_t l) const noexcept {
+        return workers_ > 1u && bufOffset_[l] == kNoGradBuffer;
+    }
+
+    // Ordered reduction of the buffers of the chunks that ran (parallel over parameters).
+    void reduce(uint32_t usedWorkers) {
+        if (perWorker_ == 0u) {
+            return;
+        }
+        for (size_t l = 0; l < levels_.size(); ++l) {
+            if (bufOffset_[l] == kNoGradBuffer) {
+                continue;
+            }
+            const uint32_t count = levels_[l].entryCount * F_;
+            float* dst = dParams_.data() + levels_[l].paramOffset;
+            const float* src = buffers_.data() + bufOffset_[l];
+            parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t i = begin; i < end; ++i) {
+                    float acc = dst[i];
+                    for (uint32_t w = 0; w < usedWorkers; ++w) {
+                        acc += src[static_cast<size_t>(w) * perWorker_ + i];
+                    }
+                    dst[i] = acc;
+                }
+            }, 4096u);
+        }
+    }
+
+private:
+    std::span<const GridLevelInfo> levels_;
+    uint32_t F_ = 0;
+    uint32_t workers_ = 1;
+    std::span<float> dParams_;
+    std::vector<uint64_t> bufOffset_;
+    uint64_t perWorker_ = 0;
+    std::vector<float> buffers_;
+};
 
 // ===========================================================================
 // 6. MultiResGrid2DEncoding (trainable 2D multi-res bilinear grids)
@@ -130,11 +196,10 @@ public:
             return;
         }
 
-        // Atomics are needed only when this call really runs on several workers.
         const uint32_t workers = parallelWorkerCount(sampleCount);
-        const bool useAtomics = needParams && workers > 1u;
+        GridGradAccumulator acc(levels_, F, workers, dParams);
 
-        parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t) {
+        const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
@@ -172,8 +237,8 @@ public:
                     const float* g = dOut + l * F;
 
                     if (needParams) {
-                        float* dpBase = dParams.data() + lvl.paramOffset;
-                        if (useAtomics) {
+                        float* dpBase = acc.levelTarget(l, worker);
+                        if (acc.atomic(l)) {
                             for (uint32_t f = 0; f < F; ++f) {
                                 const float gf = g[f];
                                 atomicAddFloat(dpBase[i00 + f], w00 * gf);
@@ -221,6 +286,7 @@ public:
                 }
             }
         });
+        acc.reduce(used);
     }
 
 private:
@@ -352,11 +418,10 @@ public:
             return;
         }
 
-        // Atomics are needed only when this call really runs on several workers.
         const uint32_t workers = parallelWorkerCount(sampleCount);
-        const bool useAtomics = needParams && workers > 1u;
+        GridGradAccumulator acc(levels_, F, workers, dParams);
 
-        parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t) {
+        const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
@@ -397,7 +462,8 @@ public:
                     const float* g = dOut + l * F;
                     const float scaleN = static_cast<float>(N);
 
-                    float* dpBase = needParams ? (dParams.data() + lvl.paramOffset) : nullptr;
+                    float* dpBase = needParams ? acc.levelTarget(l, worker) : nullptr;
+                    const bool useAtomics = needParams && acc.atomic(l);
                     const float* pBase = needInputs ? (params.data() + lvl.paramOffset) : nullptr;
 
                     for (uint32_t dz = 0; dz < 2u; ++dz) {
@@ -444,6 +510,7 @@ public:
                 }
             }
         });
+        acc.reduce(used);
     }
 
 private:

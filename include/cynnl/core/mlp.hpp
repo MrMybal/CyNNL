@@ -50,6 +50,10 @@ struct MlpForwardCache {
     uint32_t sampleCount = 0;
     std::vector<std::vector<float>> preActs;  // [layer][sampleCount * outDim]
     std::vector<std::vector<float>> postActs; // [layer][sampleCount * outDim]
+    // QAT only: fake-quantized weights [layer][outDim * inDim] of network qatNetworkId, computed
+    // by forwardTrain and reused by backward (which must see the same parameters).
+    std::vector<std::vector<float>> qatWeights;
+    uint32_t qatNetworkId = ~0u;
 };
 
 // ---------------------------------------------------------------------------
