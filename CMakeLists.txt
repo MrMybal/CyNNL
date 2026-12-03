@@ -83,9 +83,17 @@ function(cynnl_configure_target target_name)
         endif()
         target_compile_definitions(${target_name} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     else()
-        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+        # -Wno-missing-field-initializers: the Vulkan idiom `VkFooInfo info{VK_STRUCTURE_TYPE_FOO_INFO};`
+        # deliberately value-initializes the remaining members.
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
         if(CYNNL_WARNINGS_AS_ERRORS)
             target_compile_options(${target_name} PRIVATE -Werror)
+            # GCC >= 12 emits false positives from libstdc++ inlining at -O2/-O3 (std::vector copy
+            # assignment, memcpy guarded by a size check): keep them visible, but not fatal.
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+                target_compile_options(${target_name} PRIVATE
+                    -Wno-error=stringop-overflow -Wno-error=array-bounds -Wno-error=stringop-overread)
+            endif()
         endif()
     endif()
     if(_cynnl_sanitize_flags)
