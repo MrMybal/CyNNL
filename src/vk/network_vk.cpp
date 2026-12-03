@@ -425,6 +425,28 @@ struct VkNetwork::Impl {
     uint32_t maxFramesInFlight = 3;
     uint32_t countOffsetU32 = 0;    // uint32 index of the indirect count inside the bound count slice
     uint32_t lastTrainedNetwork = 0;
+    SyncScope sync{};
+
+    // Entry barrier of every public record*: the caller's scope plus CyNNL's own compute/transfer work.
+    void entryBarrier(VkCommandBuffer cmd) const noexcept {
+        ctx->memoryBarrier(cmd,
+                           sync.entrySrcStage | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           sync.entrySrcAccess | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                               VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                               VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    }
+    // Optional exit barrier (SyncScope::emitExitBarrier), only after successfully recorded work.
+    Status finish(VkCommandBuffer cmd, Status st) const noexcept {
+        if (st.ok() && sync.emitExitBarrier) {
+            ctx->memoryBarrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                               VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               sync.exitDstStage, sync.exitDstAccess);
+        }
+        return st;
+    }
     bool gradsNeedClear = true;     // gradients are cleared by the optimizer after the first step
     NetworkConfig cfg{};
     uint32_t maxInferBatchSize = 0;
@@ -1954,23 +1976,25 @@ void VkNetwork::beginFrame(uint32_t frameSlot) noexcept {
 }
 
 uint32_t VkNetwork::maxFramesInFlight() const noexcept { return impl_->maxFramesInFlight; }
+void VkNetwork::setSyncScope(const SyncScope& scope) noexcept { impl_->sync = scope; }
+SyncScope VkNetwork::syncScope() const noexcept { return impl_->sync; }
 
 Status VkNetwork::recordEncode(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice encodedOutBuf,
                                uint32_t sampleCount, bool useEmaWeights, uint32_t networkId) {
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (sampleCount == 0u) return Status::success();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordEncodeInternal(cmd, inBuf, encodedOutBuf, sampleCount, false, {}, sampleCount,
-                                       useEmaWeights, networkId);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordEncodeInternal(cmd, inBuf, encodedOutBuf, sampleCount, false, {}, sampleCount,
+                                       useEmaWeights, networkId));
 }
 
 Status VkNetwork::recordInferMlpOnly(VkCommandBuffer cmd, BufferSlice encodedInBuf, BufferSlice outBuf,
                                      uint32_t sampleCount, bool useEmaWeights, uint32_t networkId) {
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (sampleCount == 0u) return Status::success();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordMlpInferInternal(cmd, encodedInBuf, outBuf, sampleCount, false, {}, sampleCount,
-                                         useEmaWeights, networkId);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordMlpInferInternal(cmd, encodedInBuf, outBuf, sampleCount, false, {}, sampleCount,
+                                         useEmaWeights, networkId));
 }
 
 Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
@@ -1978,7 +2002,7 @@ Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlic
     CYNNL_TRY(validateInfer(inBuf, outBuf, sampleCount, networkId));
     CYNNL_TRY(impl_->checkNetworkId(networkId));
     if (sampleCount == 0u) return Status::success();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->entryBarrier(cmd);
 
     // The fused path has no intermediate buffer. The unfused path goes through encodedScratchBuf and
     // is chunked by its capacity (chunks are multiples of 256 samples so every slice offset satisfies
@@ -1987,8 +2011,8 @@ Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlic
         ? impl_->encodedScratchBuf.size() / (static_cast<uint64_t>(impl_->encodedDim) * sizeof(float))
         : sampleCount;
     if (impl_->enableFusedInference || sampleCount <= scratchSamples) {
-        return impl_->recordInferChunk(cmd, inBuf, outBuf, sampleCount, false, {}, sampleCount,
-                                       useEmaWeights, networkId);
+        return impl_->finish(cmd, impl_->recordInferChunk(cmd, inBuf, outBuf, sampleCount, false, {}, sampleCount,
+                                       useEmaWeights, networkId));
     }
     const uint32_t chunk = static_cast<uint32_t>((scratchSamples / 256u) * 256u);
     if (chunk == 0u) {
@@ -2004,7 +2028,7 @@ Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlic
         if (first != 0u) impl_->ctx->barrierComputeToCompute(cmd); // encodedScratchBuf reuse (WAR)
         CYNNL_TRY(impl_->recordInferChunk(cmd, in, out, n, false, {}, n, useEmaWeights, networkId));
     }
-    return Status::success();
+    return impl_->finish(cmd, Status::success());
 }
 
 Status VkNetwork::recordInferIndirect(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
@@ -2019,11 +2043,11 @@ Status VkNetwork::recordInferIndirect(VkCommandBuffer cmd, BufferSlice inBuf, Bu
         capped = static_cast<uint32_t>(std::min<uint64_t>(capped, scratchSamples));
     }
     if (capped == 0u) return Status::success();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->entryBarrier(cmd);
     CYNNL_TRY(impl_->recordBuildIndirect(cmd, indirectCountBuf, capped));
     impl_->ctx->barrierComputeToIndirectAndCompute(cmd);
-    return impl_->recordInferChunk(cmd, inBuf, outBuf, capped, true, indirectCountBuf, capped,
-                                   useEmaWeights, networkId);
+    return impl_->finish(cmd, impl_->recordInferChunk(cmd, inBuf, outBuf, capped, true, indirectCountBuf, capped,
+                                   useEmaWeights, networkId));
 }
 
 Status VkNetwork::recordTrainStep(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice trainTargetBuf,
@@ -2037,11 +2061,11 @@ Status VkNetwork::recordTrainStep(VkCommandBuffer cmd, BufferSlice trainInBuf, B
         return Status::error(StatusCode::InvalidArgument,
                              "recordTrainStep: LossType::External needs recordTrainForward/recordTrainBackward");
     }
-    impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->entryBarrier(cmd);
     // A zero-sample step is still recorded: the GPU step decision turns it into a no-op (no step,
     // no weight change), exactly like the CPU reference.
-    return impl_->recordTrainInternal(cmd, trainInBuf, trainTargetBuf, sampleCount, false, {},
-                                      std::max(sampleCount, 1u), networkId);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, trainTargetBuf, sampleCount, false, {},
+                                      std::max(sampleCount, 1u), networkId));
 }
 
 Status VkNetwork::recordTrainStepIndirect(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice trainTargetBuf,
@@ -2055,9 +2079,9 @@ Status VkNetwork::recordTrainStepIndirect(VkCommandBuffer cmd, BufferSlice train
                              "recordTrainStepIndirect: LossType::External needs the split train API");
     }
     CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordTrainInternal(cmd, trainInBuf, trainTargetBuf, maxSamples, true, indirectCountBuf,
-                                      maxSamples, networkId);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, trainTargetBuf, maxSamples, true, indirectCountBuf,
+                                      maxSamples, networkId));
 }
 
 // Split train API (external loss): forward writes the outputs, the host computes dL/dOutput, backward
@@ -2070,9 +2094,9 @@ Status VkNetwork::recordTrainForward(VkCommandBuffer cmd, BufferSlice trainInBuf
         return Status::error(StatusCode::InvalidArgument, "recordTrainForward: network created with enableTraining = false");
     }
     if (!outputsBuf.valid()) outputsBuf = impl_->trainOutputsBuf.slice();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), sampleCount, false, {},
-                                      std::max(sampleCount, 1u), networkId, Impl::TrainPhase::Forward, outputsBuf);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), sampleCount, false, {},
+                                      std::max(sampleCount, 1u), networkId, Impl::TrainPhase::Forward, outputsBuf));
 }
 
 Status VkNetwork::recordTrainBackward(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice dLdOutputBuf,
@@ -2084,10 +2108,10 @@ Status VkNetwork::recordTrainBackward(VkCommandBuffer cmd, BufferSlice trainInBu
     if (!dLdOutputBuf.valid()) {
         return Status::error(StatusCode::InvalidArgument, "recordTrainBackward: empty dL/dOutput slice");
     }
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, sampleCount, false, {},
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, sampleCount, false, {},
                                       std::max(sampleCount, 1u), networkId, Impl::TrainPhase::Backward, {},
-                                      gradScale);
+                                      gradScale));
 }
 
 Status VkNetwork::recordTrainForwardIndirect(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice outputsBuf,
@@ -2098,9 +2122,9 @@ Status VkNetwork::recordTrainForwardIndirect(VkCommandBuffer cmd, BufferSlice tr
     }
     CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
     if (!outputsBuf.valid()) outputsBuf = impl_->trainOutputsBuf.slice();
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), maxSamples, true,
-                                      indirectCountBuf, maxSamples, networkId, Impl::TrainPhase::Forward, outputsBuf);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, impl_->dummyCountBuf.slice(), maxSamples, true,
+                                      indirectCountBuf, maxSamples, networkId, Impl::TrainPhase::Forward, outputsBuf));
 }
 
 Status VkNetwork::recordTrainBackwardIndirect(VkCommandBuffer cmd, BufferSlice trainInBuf, BufferSlice dLdOutputBuf,
@@ -2114,9 +2138,9 @@ Status VkNetwork::recordTrainBackwardIndirect(VkCommandBuffer cmd, BufferSlice t
         return Status::error(StatusCode::InvalidArgument, "recordTrainBackwardIndirect: empty dL/dOutput slice");
     }
     CYNNL_TRY(impl_->prepareCountSlice(indirectCountBuf));
-    impl_->ctx->barrierAllComputeTransfer(cmd);
-    return impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, maxSamples, true, indirectCountBuf,
-                                      maxSamples, networkId, Impl::TrainPhase::Backward, {}, gradScale);
+    impl_->entryBarrier(cmd);
+    return impl_->finish(cmd, impl_->recordTrainInternal(cmd, trainInBuf, dLdOutputBuf, maxSamples, true, indirectCountBuf,
+                                      maxSamples, networkId, Impl::TrainPhase::Backward, {}, gradScale));
 }
 
 BufferSlice VkNetwork::trainOutputsBuffer() const noexcept { return impl_->trainOutputsBuf.slice(); }
@@ -2393,7 +2417,7 @@ Status VkNetwork::recordWeightsReadback(VkCommandBuffer cmd, BufferSlice dst, We
     }
     const VkDeviceSize mlpBytes = static_cast<VkDeviceSize>(im.mlpStrideFloats) * im.cfg.networkCount * sizeof(float);
     const VkDeviceSize encBytes = static_cast<VkDeviceSize>(im.encStrideFloats) * im.cfg.networkCount * sizeof(float);
-    im.ctx->barrierAllComputeTransfer(cmd);
+    im.entryBarrier(cmd);
     VkDeviceSize off = dst.offset;
     auto copy = [&](const GpuBuffer& src, VkDeviceSize bytes) {
         if (bytes == 0) return;
@@ -2529,7 +2553,7 @@ Status VkNetwork::recordLossReadback(VkCommandBuffer cmd, BufferSlice dst, uint3
     if (!dst.valid() || dst.size < sizeof(float)) {
         return Status::error(StatusCode::InvalidArgument, "recordLossReadback: destination too small");
     }
-    impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->entryBarrier(cmd);
     const BufferSlice src = impl_->trainStateSlice(networkId);
     VkBufferCopy cp{src.offset + kTrainStateLoss * sizeof(uint32_t), dst.offset, sizeof(float)};
     impl_->ctx->table().vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, &cp);

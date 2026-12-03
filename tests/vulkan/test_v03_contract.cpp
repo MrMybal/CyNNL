@@ -756,3 +756,53 @@ TEST_CASE("Vulkan v0.3: K train steps with distinct batches in one command buffe
         CHECK(maxAbsDiff(a.value().encMasterParams(), b.value().encMasterParams()) < 1e-3f);
     }
 }
+
+TEST_CASE("Vulkan v0.3: SyncScope with a narrowed entry scope and an exit barrier gives the same results") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+
+    const NetworkConfig cfg = makeGridConfig();
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    constexpr uint32_t N = 256;
+    VkNetworkCreateInfo vci{cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16};
+    auto aRes = VkNetwork::create(h.ctx(), vci);
+    auto bRes = VkNetwork::create(h.ctx(), vci);
+    REQUIRE(aRes.ok());
+    REQUIRE(bRes.ok());
+    auto& a = aRes.value();
+    auto& b = bRes.value();
+    REQUIRE(a.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+    REQUIRE(b.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
+
+    SyncScope scope;
+    scope.entrySrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    scope.entrySrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT;
+    scope.emitExitBarrier = true;
+    scope.exitDstStage = VK_PIPELINE_STAGE_2_HOST_BIT;
+    scope.exitDstAccess = VK_ACCESS_2_HOST_READ_BIT;
+    b.setSyncScope(scope);
+    CHECK(b.syncScope().emitExitBarrier);
+    CHECK_FALSE(a.syncScope().emitExitBarrier);
+
+    std::vector<float> inputs, targets;
+    makeData(N, 3, inputs, targets, 77);
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+    auto outA = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+    auto outB = h.makeEmptyHostStorageBuffer(N * 3 * sizeof(float));
+
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        for (int i = 0; i < 3; ++i) CHECK(a.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+        CHECK(a.recordInfer(cmd, inBuf.slice(), outA.slice(), N).ok());
+        h.ctx().barrierToHost(cmd);
+    }).ok());
+    // b relies on its exit barrier for the host read (no barrierToHost).
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        for (int i = 0; i < 3; ++i) CHECK(b.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N).ok());
+        CHECK(b.recordInfer(cmd, inBuf.slice(), outB.slice(), N).ok());
+    }).ok());
+    const auto ya = readFloats(outA, N * 3);
+    const auto yb = readFloats(outB, N * 3);
+    CHECK(maxAbsDiff(ya, yb) < 1e-3f);
+}

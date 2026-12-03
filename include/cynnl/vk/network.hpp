@@ -16,6 +16,21 @@ namespace cynnl::vk {
 // Weight sets for non-blocking readback (v0.3). Ema falls back to Master when EMA is disabled.
 enum class WeightSet : uint32_t { Master = 1, Ema = 2, Both = 3 };
 
+// v0.3: synchronisation scope of the record* calls (see VkNetwork::setSyncScope).
+// Entry: every record* first waits for (entrySrcStage, entrySrcAccess) plus CyNNL's own prior
+// compute/transfer work; the defaults (all commands, all writes) make any host write visible.
+// Narrow them (e.g. COMPUTE_SHADER / SHADER_WRITE) when your inputs come from compute passes to
+// avoid stalling graphics work. Exit: when emitExitBarrier is true, every record* that recorded
+// work ends with a barrier from its compute/transfer writes to (exitDstStage, exitDstAccess), so
+// the next host pass can read the outputs without its own barrier.
+struct SyncScope {
+    VkPipelineStageFlags2 entrySrcStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkAccessFlags2 entrySrcAccess = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    bool emitExitBarrier = false;
+    VkPipelineStageFlags2 exitDstStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkAccessFlags2 exitDstAccess = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+};
+
 struct VkNetworkCreateInfo {
     NetworkConfig config;
     uint32_t maxBatchSize = 65536;
@@ -87,13 +102,17 @@ public:
 
     // Synchronisation contract (v0.3): every record* call starts with an execution + memory barrier
     // from all prior compute/transfer work, so consecutive calls on one queue need no host barrier.
-    // Outputs read by later host passes still need the host's own barrier. All record* calls return
+    // Outputs read by later host passes still need the host's own barrier, unless setSyncScope()
+    // enables the exit barrier (the entry barrier's source scope is also configurable there). All record* calls return
     // a Status: an invalid networkId, count slice or training on an inference-only network is refused
     // without recording anything.
     // When maxFramesInFlight > 0: call once per frame, after the frame that last used `frameSlot`
     // has completed (frameSlot is taken modulo maxFramesInFlight).
     void beginFrame(uint32_t frameSlot) noexcept;
     [[nodiscard]] uint32_t maxFramesInFlight() const noexcept;
+    // Applies to every later record* call on this network (not thread-safe with concurrent recording).
+    void setSyncScope(const SyncScope& scope) noexcept;
+    [[nodiscard]] SyncScope syncScope() const noexcept;
 
     // -----------------------------------------------------------------------
     // Command-buffer recording API (zero ownership of VkDevice / VkQueue)
