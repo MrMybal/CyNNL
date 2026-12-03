@@ -82,6 +82,11 @@ public:
     // Quantize FP32 master weights to per-channel symmetric INT8 (compatible with GpuDp4a)
     void quantizeInt8(std::span<const float> allParams, QuantizedMlpWeights& dst) const;
 
+    // Re-quantizes only networkId's slice of dst (dst must come from quantizeInt8 on this MLP;
+    // otherwise the whole buffer is rebuilt with quantizeInt8).
+    void quantizeInt8Network(std::span<const float> allParams, QuantizedMlpWeights& dst,
+                             uint32_t networkId) const;
+
     // Inference (without cache). Allocates only for Fp16Emulated (one rounded copy of the
     // network's weights per call) and for Int8Dp4aEmulated without quantizedWeights.
     void forward(std::span<const float> inputs,
@@ -128,7 +133,21 @@ public:
                   uint32_t networkId = 0,
                   const QatConfig& qat = {}) const;
 
+    // Same as backward(), but dNetParams (if non-empty) holds only networkId's
+    // paramsPerNetwork() gradients (ACCUMULATED, +=), so callers training one network of many
+    // do not need a gradient buffer for all networks.
+    void backwardNetwork(std::span<const float> inputs,
+                         std::span<const float> allParams,
+                         const MlpForwardCache& cache,
+                         std::span<const float> dOutputs,
+                         std::span<float> dNetParams,
+                         std::span<float> dInputs,
+                         uint32_t networkId = 0,
+                         const QatConfig& qat = {}) const;
+
 private:
+    void quantizeNetworkSlice(const float* srcNet, QuantizedMlpWeights& dst, uint32_t net) const noexcept;
+
     uint32_t inputDim_ = 0;
     uint32_t networkCount_ = 1;
     MlpConfig cfg_{};

@@ -75,6 +75,30 @@ void CpuNetwork::syncDerivedWeights() {
     mlp_.quantizeInt8(mlpEma_, mlpEmaQuant_);
 }
 
+void CpuNetwork::syncDerivedWeightsForNetwork(uint32_t networkId) {
+    if (mlpFp16_.size() != mlpMaster_.size() || mlpEmaFp16_.size() != mlpEma_.size()) {
+        syncDerivedWeights();
+        return;
+    }
+    const size_t per = mlp_.paramsPerNetwork();
+    const size_t off = static_cast<size_t>(networkId) * per;
+    floatToHalfBuffer(std::span<const float>(mlpMaster_).subspan(off, per),
+                      std::span<uint16_t>(mlpFp16_).subspan(off, per));
+    floatToHalfBuffer(std::span<const float>(mlpEma_).subspan(off, per),
+                      std::span<uint16_t>(mlpEmaFp16_).subspan(off, per));
+    mlp_.quantizeInt8Network(mlpMaster_, mlpQuant_, networkId);
+    mlp_.quantizeInt8Network(mlpEma_, mlpEmaQuant_, networkId);
+}
+
+std::span<float> CpuNetwork::encMasterSlice(uint32_t networkId) noexcept {
+    const uint64_t encPerNet = encoding_->paramCount();
+    if (encPerNet == 0u) {
+        return {};
+    }
+    return std::span<float>(encMaster_).subspan(static_cast<size_t>(networkId * encPerNet),
+                                                static_cast<size_t>(encPerNet));
+}
+
 // ===========================================================================
 // CpuInferWorkspace
 // ===========================================================================
@@ -367,6 +391,77 @@ Status CpuNetwork::inferMultiNetwork(std::span<const float> inputs,
     return Status::success();
 }
 
+void CpuNetwork::trainForwardInternal(std::span<const float> inputs, uint32_t n, uint32_t networkId) {
+    const uint32_t encOut = encodedDim();
+    const uint32_t outD = outputDim();
+    scratchEncoded_.resize(static_cast<size_t>(n) * encOut);
+    scratchPred_.resize(static_cast<size_t>(n) * outD);
+    scratchDPred_.resize(static_cast<size_t>(n) * outD);
+    scratchEncWork_.resize(static_cast<size_t>(encoding_->scratchFloatCount(n)));
+
+    const auto encSlice = encMasterSlice(networkId);
+    encoding_->forwardWithScratch(inputs, encSlice, scratchEncoded_, n, scratchEncWork_);
+    mlp_.forwardTrain(scratchEncoded_, mlpMaster_, scratchPred_, scratchCache_, n, networkId, cfg_.qat);
+}
+
+bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t n, uint32_t networkId,
+                                        float lossScale) {
+    const uint64_t encPerNet = encoding_->paramCount();
+    const uint32_t mlpPerNet = mlp_.paramsPerNetwork();
+    const auto encSlice = encMasterSlice(networkId);
+
+    // 1. Gradients of this network only
+    scratchDMlp_.assign(mlpPerNet, 0.0f);
+    std::span<float> dEncoded{};
+    if (encPerNet > 0) {
+        scratchDEncoded_.resize(static_cast<size_t>(n) * encodedDim());
+        dEncoded = scratchDEncoded_;
+    }
+    mlp_.backwardNetwork(scratchEncoded_, mlpMaster_, scratchCache_, scratchDPred_,
+                         scratchDMlp_, dEncoded, networkId, cfg_.qat);
+    if (encPerNet > 0) {
+        scratchDEnc_.assign(static_cast<size_t>(encPerNet), 0.0f);
+        encoding_->backwardWithScratch(inputs, encSlice, scratchDEncoded_, scratchDEnc_, {}, n,
+                                       scratchEncWork_);
+    }
+
+    // 2. One shared loss scale: every gradient must be finite before anything is updated
+    OptimizerState& mlpState = mlpOptim_[networkId];
+    OptimizerState& encState = encOptim_[networkId];
+    const bool finite = allFinite(scratchDMlp_) && (encPerNet == 0u || allFinite(scratchDEnc_));
+    if (!finite) {
+        lossScaleOnOverflow(mlpState, cfg_.optimizer);
+    } else {
+        auto mlpParams = std::span<float>(mlpMaster_)
+                             .subspan(static_cast<size_t>(networkId) * mlpPerNet, mlpPerNet);
+        applyOptimizerStep(mlpParams, scratchDMlp_, mlpState, cfg_.optimizer,
+                           cfg_.optimizer.learningRate, lossScale, mlp_.weightDecayMask());
+        if (encPerNet > 0) {
+            applyOptimizerStep(encSlice, scratchDEnc_, encState, cfg_.optimizer,
+                               cfg_.optimizer.encodingLearningRate, lossScale);
+        }
+        lossScaleOnGoodStep(mlpState, cfg_.optimizer);
+
+        // 3. EMA
+        if (cfg_.ema.enabled) {
+            auto mlpEma = std::span<float>(mlpEma_)
+                              .subspan(static_cast<size_t>(networkId) * mlpPerNet, mlpPerNet);
+            updateEma(mlpEma, mlpParams, cfg_.ema, mlpState.step);
+            if (encPerNet > 0) {
+                auto encEma = std::span<float>(encEma_).subspan(static_cast<size_t>(networkId * encPerNet),
+                                                                static_cast<size_t>(encPerNet));
+                updateEma(encEma, encSlice, cfg_.ema, encState.step);
+            }
+        }
+
+        // 4. Derived inference weights of this network
+        syncDerivedWeightsForNetwork(networkId);
+    }
+    encState.currentLossScale = mlpState.currentLossScale;
+    encState.goodStepsSinceOverflow = mlpState.goodStepsSinceOverflow;
+    return finite;
+}
+
 float CpuNetwork::trainStep(std::span<const float> inputs,
                             std::span<const float> targets,
                             uint32_t sampleCount,
@@ -378,91 +473,19 @@ float CpuNetwork::trainStep(std::span<const float> inputs,
         assert(false && "LossType::External requires trainStepFromOutputGrad");
         return std::numeric_limits<float>::quiet_NaN();
     }
+    assert(networkId < networkCount());
 
-    const uint32_t encOut = encodedDim();
-    const uint32_t outD = outputDim();
-    const uint64_t encPerNet = encoding_->paramCount();
-    const uint32_t mlpPerNet = mlp_.paramsPerNetwork();
+    trainForwardInternal(inputs, sampleCount, networkId);
 
-    scratchEncoded_.resize(static_cast<size_t>(sampleCount) * encOut);
-    scratchPred_.resize(static_cast<size_t>(sampleCount) * outD);
-    scratchDPred_.resize(static_cast<size_t>(sampleCount) * outD);
-
-    std::span<float> encSlice{};
-    if (encPerNet > 0) {
-        encSlice = std::span<float>(encMaster_)
-                       .subspan(static_cast<size_t>(networkId * encPerNet),
-                                static_cast<size_t>(encPerNet));
-    }
-
-    // 1. Encode forward
-    encoding_->forward(inputs, encSlice, scratchEncoded_, sampleCount);
-
-    // 2. MLP forward (with cache & optional QAT STE)
-    mlp_.forwardTrain(scratchEncoded_, mlpMaster_, scratchPred_, scratchCache_,
-                      sampleCount, networkId, cfg_.qat);
-
-    // 3. Loss & dPred (scaled by active lossScale)
     LossParams lp;
     lp.type = cfg_.loss;
     lp.epsilon = cfg_.lossEpsilon;
     lp.huberDelta = cfg_.huberDelta;
     lp.lossScale = mlpOptim_[networkId].currentLossScale;
-
     const float lossValue = computeLossAndGrad(scratchPred_, targets, scratchDPred_,
-                                               sampleCount, outD, lp);
+                                               sampleCount, outputDim(), lp);
 
-    // 4. MLP backward
-    scratchDMlp_.assign(mlpMaster_.size(), 0.0f);
-    std::span<float> dEncodedSpan{};
-    if (encPerNet > 0) {
-        scratchDEncoded_.resize(static_cast<size_t>(sampleCount) * encOut);
-        dEncodedSpan = scratchDEncoded_;
-    }
-
-    mlp_.backward(scratchEncoded_, mlpMaster_, scratchCache_, scratchDPred_,
-                  scratchDMlp_, dEncodedSpan, networkId, cfg_.qat);
-
-    // 5. Encoding backward (if trainable)
-    if (encPerNet > 0) {
-        scratchDEnc_.assign(static_cast<size_t>(encPerNet), 0.0f);
-        encoding_->backward(inputs, encSlice, scratchDEncoded_, scratchDEnc_, {}, sampleCount);
-    }
-
-    // 6. Optimizer steps (master FP32 weights + encoding params)
-    auto mlpParamSlice = std::span<float>(mlpMaster_)
-                             .subspan(static_cast<size_t>(networkId) * mlpPerNet, mlpPerNet);
-    auto mlpGradSlice = std::span<const float>(scratchDMlp_)
-                            .subspan(static_cast<size_t>(networkId) * mlpPerNet, mlpPerNet);
-
-    const bool mlpOk = stepOptimizer(mlpParamSlice, mlpGradSlice, mlpOptim_[networkId],
-                                     cfg_.optimizer, cfg_.optimizer.learningRate,
-                                     mlp_.weightDecayMask());
-
-    if (encPerNet > 0 && mlpOk) {
-        // Keep encoding lossScale synchronized with MLP lossScale
-        encOptim_[networkId].currentLossScale = lp.lossScale;
-        stepOptimizer(encSlice, scratchDEnc_, encOptim_[networkId],
-                      cfg_.optimizer, cfg_.optimizer.encodingLearningRate);
-    }
-
-    // 7. EMA update (only when optimizer step succeeded)
-    if (mlpOk && cfg_.ema.enabled) {
-        auto mlpEmaSlice = std::span<float>(mlpEma_)
-                               .subspan(static_cast<size_t>(networkId) * mlpPerNet, mlpPerNet);
-        updateEma(mlpEmaSlice, mlpParamSlice, cfg_.ema, mlpOptim_[networkId].step);
-
-        if (encPerNet > 0) {
-            auto encEmaSlice = std::span<float>(encEma_)
-                                   .subspan(static_cast<size_t>(networkId * encPerNet),
-                                            static_cast<size_t>(encPerNet));
-            updateEma(encEmaSlice, encSlice, cfg_.ema, encOptim_[networkId].step);
-        }
-    }
-
-    // 8. Sync FP16 & INT8 derived inference weights
-    syncDerivedWeights();
-
+    (void)trainBackwardAndUpdate(inputs, sampleCount, networkId, lp.lossScale);
     return lossValue;
 }
 

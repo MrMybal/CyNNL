@@ -231,38 +231,64 @@ void CpuMlp::quantizeInt8(std::span<const float> allParams, QuantizedMlpWeights&
     dst.biases.resize(static_cast<size_t>(bPerNet) * networkCount_);
 
     for (uint32_t net = 0; net < networkCount_; ++net) {
-        const float* srcBase = allParams.data() + static_cast<size_t>(net) * paramsPerNetwork_;
-        int8_t* wDst = dst.weights.data() + static_cast<size_t>(net) * wPerNet;
-        float* sDst = dst.scales.data() + static_cast<size_t>(net) * sPerNet;
-        float* bDst = cfg_.useBias ? (dst.biases.data() + static_cast<size_t>(net) * bPerNet) : nullptr;
+        quantizeNetworkSlice(allParams.data() + static_cast<size_t>(net) * paramsPerNetwork_, dst, net);
+    }
+}
 
-        uint32_t wOff = 0;
-        uint32_t sOff = 0;
-        uint32_t bOff = 0;
-        for (const auto& lay : layers_) {
-            const float* wSrc = srcBase + lay.weightOffset;
-            for (uint32_t o = 0; o < lay.outDim; ++o) {
-                const float* row = wSrc + static_cast<size_t>(o) * lay.inDim;
-                float maxAbs = 0.0f;
-                for (uint32_t i = 0; i < lay.inDim; ++i) {
-                    maxAbs = std::max(maxAbs, std::fabs(row[i]));
-                }
-                const float scale = (maxAbs > 1e-8f) ? (maxAbs / 127.0f) : 1.0f;
-                const float invScale = 1.0f / scale;
-                sDst[sOff + o] = scale;
+void CpuMlp::quantizeInt8Network(std::span<const float> allParams, QuantizedMlpWeights& dst,
+                                 uint32_t networkId) const {
+    uint32_t wPerNet = 0;
+    uint32_t sPerNet = 0;
+    uint32_t bPerNet = 0;
+    for (const auto& lay : layers_) {
+        wPerNet += lay.outDim * lay.inDim;
+        sPerNet += lay.outDim;
+        bPerNet += cfg_.useBias ? lay.outDim : 0u;
+    }
+    const bool laidOut = dst.weightsPerNetwork == wPerNet && dst.scalesPerNetwork == sPerNet &&
+                         dst.biasesPerNetwork == bPerNet &&
+                         dst.weights.size() == static_cast<size_t>(wPerNet) * networkCount_ &&
+                         dst.scales.size() == static_cast<size_t>(sPerNet) * networkCount_ &&
+                         dst.biases.size() == static_cast<size_t>(bPerNet) * networkCount_;
+    if (!laidOut) {
+        quantizeInt8(allParams, dst);
+        return;
+    }
+    assert(networkId < networkCount_);
+    quantizeNetworkSlice(allParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_, dst, networkId);
+}
 
-                int8_t* qRow = wDst + wOff + static_cast<size_t>(o) * lay.inDim;
-                for (uint32_t i = 0; i < lay.inDim; ++i) {
-                    qRow[i] = clampInt8(row[i] * invScale);
-                }
+void CpuMlp::quantizeNetworkSlice(const float* srcBase, QuantizedMlpWeights& dst, uint32_t net) const noexcept {
+    int8_t* wDst = dst.weights.data() + static_cast<size_t>(net) * dst.weightsPerNetwork;
+    float* sDst = dst.scales.data() + static_cast<size_t>(net) * dst.scalesPerNetwork;
+    float* bDst = cfg_.useBias ? (dst.biases.data() + static_cast<size_t>(net) * dst.biasesPerNetwork) : nullptr;
+
+    uint32_t wOff = 0;
+    uint32_t sOff = 0;
+    uint32_t bOff = 0;
+    for (const auto& lay : layers_) {
+        const float* wSrc = srcBase + lay.weightOffset;
+        for (uint32_t o = 0; o < lay.outDim; ++o) {
+            const float* row = wSrc + static_cast<size_t>(o) * lay.inDim;
+            float maxAbs = 0.0f;
+            for (uint32_t i = 0; i < lay.inDim; ++i) {
+                maxAbs = std::max(maxAbs, std::fabs(row[i]));
             }
-            wOff += lay.outDim * lay.inDim;
-            sOff += lay.outDim;
+            const float scale = (maxAbs > 1e-8f) ? (maxAbs / 127.0f) : 1.0f;
+            const float invScale = 1.0f / scale;
+            sDst[sOff + o] = scale;
 
-            if (cfg_.useBias) {
-                std::memcpy(bDst + bOff, srcBase + lay.biasOffset, lay.outDim * sizeof(float));
-                bOff += lay.outDim;
+            int8_t* qRow = wDst + wOff + static_cast<size_t>(o) * lay.inDim;
+            for (uint32_t i = 0; i < lay.inDim; ++i) {
+                qRow[i] = clampInt8(row[i] * invScale);
             }
+        }
+        wOff += lay.outDim * lay.inDim;
+        sOff += lay.outDim;
+
+        if (cfg_.useBias) {
+            std::memcpy(bDst + bOff, srcBase + lay.biasOffset, lay.outDim * sizeof(float));
+            bOff += lay.outDim;
         }
     }
 }
@@ -500,6 +526,21 @@ void CpuMlp::backward(std::span<const float> inputs,
                       std::span<float> dInputs,
                       uint32_t networkId,
                       const QatConfig& qat) const {
+    std::span<float> dNet{};
+    if (!dAllParams.empty()) {
+        dNet = dAllParams.subspan(static_cast<size_t>(networkId) * paramsPerNetwork_, paramsPerNetwork_);
+    }
+    backwardNetwork(inputs, allParams, cache, dOutputs, dNet, dInputs, networkId, qat);
+}
+
+void CpuMlp::backwardNetwork(std::span<const float> inputs,
+                             std::span<const float> allParams,
+                             const MlpForwardCache& cache,
+                             std::span<const float> dOutputs,
+                             std::span<float> dNetParams,
+                             std::span<float> dInputs,
+                             uint32_t networkId,
+                             const QatConfig& qat) const {
     const uint32_t sampleCount = cache.sampleCount;
     if (sampleCount == 0u) {
         return;
@@ -507,7 +548,8 @@ void CpuMlp::backward(std::span<const float> inputs,
 
     const size_t numLayers = layers_.size();
     const float* netParams = allParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_;
-    const bool needParams = !dAllParams.empty();
+    const bool needParams = !dNetParams.empty();
+    assert(!needParams || dNetParams.size() >= paramsPerNetwork_);
     const bool needInputs = !dInputs.empty();
 
     std::vector<std::vector<float>> qatWeights;
@@ -530,9 +572,7 @@ void CpuMlp::backward(std::span<const float> inputs,
         }
     }
 
-    float* globalDNet = needParams
-        ? (dAllParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_)
-        : nullptr;
+    float* globalDNet = needParams ? dNetParams.data() : nullptr;
 
     const uint32_t usedWorkers = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t workerId) {
         float gradA[kMaxLayerDim];

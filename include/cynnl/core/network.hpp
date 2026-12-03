@@ -153,15 +153,21 @@ public:
                                            bool useEmaWeights = true,
                                            CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
 
-    // Complete training step:
-    //   Encode -> MLP Forward (with optional QAT) -> Loss -> MLP Backward
-    //   -> Encoding Backward -> Adam/SGD step -> Sync FP16/INT8 -> EMA update
+    // Complete training step of network networkId:
+    //   Encode -> MLP Forward (with optional QAT) -> Loss -> MLP Backward -> Encoding Backward
+    //   -> finite check of ALL gradients -> Adam/SGD step (MLP + encoding) -> EMA update
+    //   -> sync FP16/INT8 derived weights of networkId only.
+    // The MLP and the encoding of a network share one loss scale (stored in
+    // mlpOptimStates()[id], mirrored into encOptimStates()[id]). If any gradient is non-finite
+    // nothing is updated (parameters, moments, EMA, step counts) and, with dynamicLossScale,
+    // the shared loss scale backs off. Returns the loss (computed before the update).
     float trainStep(std::span<const float> inputs,
                     std::span<const float> targets,
                     uint32_t sampleCount,
                     uint32_t networkId = 0);
 
-    // Synchronize derived FP16 & INT8 inference buffers from FP32 master & EMA weights
+    // Synchronize derived FP16 & INT8 inference buffers of ALL networks from FP32 master & EMA
+    // weights. Call it after modifying mlpMasterParams() / mlpEmaParams() directly.
     void syncDerivedWeights();
 
     // Serialization (.cynnl binary format)
@@ -214,6 +220,15 @@ private:
                    CpuPrecisionMode mode) const;
     [[nodiscard]] Status checkWorkspace(const CpuInferWorkspace& ws) const;
 
+    void syncDerivedWeightsForNetwork(uint32_t networkId);
+    [[nodiscard]] std::span<float> encMasterSlice(uint32_t networkId) noexcept;
+    // Training building blocks (no validation). trainForwardInternal fills scratchEncoded_,
+    // scratchPred_ and scratchCache_; trainBackwardAndUpdate consumes scratchDPred_ (already
+    // multiplied by lossScale) and returns false if the update was skipped (non-finite grads).
+    void trainForwardInternal(std::span<const float> inputs, uint32_t n, uint32_t networkId);
+    bool trainBackwardAndUpdate(std::span<const float> inputs, uint32_t n, uint32_t networkId,
+                                float lossScale);
+
     NetworkConfig cfg_{};
     std::unique_ptr<IEncoding> encoding_;
     CpuMlp mlp_;
@@ -241,6 +256,7 @@ private:
     std::vector<float> scratchDEncoded_;
     std::vector<float> scratchDMlp_;
     std::vector<float> scratchDEnc_;
+    std::vector<float> scratchEncWork_; // IEncoding::*WithScratch buffer
     MlpForwardCache scratchCache_;
 };
 
