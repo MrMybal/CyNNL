@@ -5,6 +5,7 @@
 
 #include "cynnl/core/encoding.hpp"
 #include "cynnl/core/grad_check.hpp"
+#include "cynnl/core/numerics.hpp"
 
 #include <cmath>
 #include <vector>
@@ -238,4 +239,51 @@ TEST_CASE("Encoding finite-difference gradients: CompositeEncoding (NRC layout a
     auto repParam = checkEncodingParamGradient(enc, inputs, params, 3, opt);
     INFO("Composite params: " << repParam.detail);
     CHECK(repParam.passed);
+}
+
+TEST_CASE("Frequency encoding: exact argument reduction (N4)") {
+    constexpr uint32_t L = 16;
+    auto encRes = createEncoding(EncodingConfig::makeFrequency(1, L, false));
+    REQUIRE(encRes.ok());
+    const auto& enc = *encRes.value();
+
+    std::vector<float> xs;
+    for (int i = -200; i <= 200; ++i) {
+        xs.push_back(static_cast<float>(i) * 0.01037f);
+    }
+    xs.push_back(0.0f);
+    xs.push_back(1.0f);
+    xs.push_back(-1.0f);
+    xs.push_back(1e30f);
+    xs.push_back(-3.0e38f);
+
+    std::vector<float> out(2u * L);
+    double maxErrVsDouble = 0.0;
+    double maxErrVsOldSmallK = 0.0;
+    for (float x : xs) {
+        enc.forward(std::span<const float>(&x, 1), {}, out, 1);
+        for (uint32_t k = 0; k < L; ++k) {
+            // Exactly the documented formula
+            const float r = frequencyPhaseTurns(x, k);
+            CHECK(out[2 * k] == std::sin(kFrequencyTwoPi * r));
+            CHECK(out[2 * k + 1] == std::cos(kFrequencyTwoPi * r));
+            CHECK(std::isfinite(out[2 * k]));
+
+            if (std::fabs(x) < 4.0f) {
+                // Double-precision reference: phase = pi * 2^k * x (exact product in double)
+                const double phase = 3.14159265358979323846 * std::ldexp(static_cast<double>(x), static_cast<int>(k));
+                maxErrVsDouble = std::max(maxErrVsDouble, std::fabs(out[2 * k] - std::sin(phase)));
+                maxErrVsDouble = std::max(maxErrVsDouble, std::fabs(out[2 * k + 1] - std::cos(phase)));
+                if (k < 4u) {
+                    // 0.2 formula: sin(x * (pi * 2^k)) in float
+                    const float oldPhase = x * (kFrequencyPi * static_cast<float>(1u << k));
+                    maxErrVsOldSmallK = std::max(maxErrVsOldSmallK,
+                                                 static_cast<double>(std::fabs(out[2 * k] - std::sin(oldPhase))));
+                }
+            }
+        }
+    }
+    INFO("maxErrVsDouble=" << maxErrVsDouble << " maxErrVsOldSmallK=" << maxErrVsOldSmallK);
+    CHECK(maxErrVsDouble < 2e-6);
+    CHECK(maxErrVsOldSmallK < 2e-5);
 }

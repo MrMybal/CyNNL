@@ -11,7 +11,7 @@ namespace cynnl {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979323846f;
+constexpr float kPi = kFrequencyPi;
 
 // Quartic kernel PDF and exact CDF on [-1, 1] for C2-smooth OneBlob
 inline float quarticPdf(float u) noexcept {
@@ -105,12 +105,12 @@ public:
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
                     const float x = sanitizeInput(in[d]);
-                    float freq = kPi;
+                    float halfScale = 0.5f; // 2^(k-1), exact
                     for (uint32_t k = 0; k < L; ++k) {
-                        const float phase = x * freq;
+                        const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
                         out[o++] = std::sin(phase);
                         out[o++] = std::cos(phase);
-                        freq *= 2.0f;
+                        halfScale *= 2.0f;
                     }
                 }
             }
@@ -144,14 +144,16 @@ public:
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
                     const float x = sanitizeInput(in[d]);
-                    float freq = kPi;
+                    float freq = kPi;       // pi * 2^k
+                    float halfScale = 0.5f; // 2^(k-1)
                     float acc = dIn[d];
                     for (uint32_t k = 0; k < L; ++k) {
-                        const float phase = x * freq;
+                        const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
                         const float dSin = dOut[o++];
                         const float dCos = dOut[o++];
                         acc += freq * (dSin * std::cos(phase) - dCos * std::sin(phase));
                         freq *= 2.0f;
+                        halfScale *= 2.0f;
                     }
                     dIn[d] = std::isfinite(in[d]) ? acc : 0.0f;
                 }

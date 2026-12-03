@@ -43,4 +43,30 @@ namespace cynnl {
     return static_cast<int8_t>(c);
 }
 
+// ---------------------------------------------------------------------------
+// Frequency encoding with exact argument reduction (0.3)
+//
+// For input x (already sanitized) and octave k in [0, numFrequencies):
+//     mathematical phase   = pi * 2^k * x  = 2*pi * t,  with t = x * 2^(k-1)
+//     t     = x * 2^(k-1)                   (exact: multiplication by a power of two; 2^-1 = 0.5)
+//     r     = |t| < 2^24 ? t - floor(t) : 0 (exact; r in [0, 1); |t| >= 2^24 is an integer)
+//     sin_k = sin(2*pi * r),  cos_k = cos(2*pi * r)   with 2*pi * r evaluated in float as
+//             kFrequencyTwoPi * r and sin/cos in float.
+// Derivative: d sin_k / dx = pi * 2^k * cos_k,  d cos_k / dx = -pi * 2^k * sin_k.
+// Output layout per sample: [x_0..x_{D-1} if includeIdentity], then for each dimension d,
+// for each k: (sin_k, cos_k).
+// ---------------------------------------------------------------------------
+inline constexpr float kFrequencyTwoPi = 6.28318530717958647692f;
+inline constexpr float kFrequencyPi = 3.14159265358979323846f;
+
+// r = |t| < 2^24 ? t - floor(t) : 0 (exact). Also maps +/-Inf and NaN to 0.
+[[nodiscard]] inline float frequencyReduceTurns(float t) noexcept {
+    return (std::fabs(t) < 16777216.0f) ? (t - std::floor(t)) : 0.0f;
+}
+
+// Returns r = frac(x * 2^(k-1)) in [0, 1) per the rule above (k <= 16 per validation).
+[[nodiscard]] inline float frequencyPhaseTurns(float x, uint32_t k) noexcept {
+    return frequencyReduceTurns(std::ldexp(x, static_cast<int>(k) - 1));
+}
+
 } // namespace cynnl

@@ -25,6 +25,8 @@ struct GridLevelInfo {
 //  * Non-finite inputs: every encoding first applies x = sanitizeInput(x), i.e.
 //    isfinite(x) ? x : 0.0f, to each input component (see numerics.hpp). The input gradient
 //    of a non-finite component is 0.
+//  * Frequency: exact argument reduction, sin/cos(2*pi * frac(x * 2^(k-1))) for octave k
+//    (exact formula in numerics.hpp, frequencyPhaseTurns).
 //  * Grid encodings clamp the sanitized coordinate to [0, 1]; the input gradient is 0 outside
 //    [0, 1] and one-sided (interior cell) at exactly 0 and 1.
 class IEncoding {
