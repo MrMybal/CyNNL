@@ -51,11 +51,12 @@ public:
     Status downloadHost(void* dst, VkDeviceSize bytes, VkDeviceSize srcOffset = 0) const;
 
 private:
-    const VkContext* ctx_ = nullptr;
+    VkContext ctx_{};          // shared handle (v0.3): survives moves of the host VkContext
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkDeviceSize size_ = 0;
     VkDeviceAddress deviceAddress_ = 0;
+    bool hostCoherent_ = true;
 };
 
 // One-shot synchronous command submission helper (for staging upload/download & tests)

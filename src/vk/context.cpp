@@ -384,17 +384,19 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
     }
 
     VkContext ctx;
-    ctx.ext_ = ext;
-    ctx.ext_.enabledFeatureChain = nullptr; // only valid during create()
-    ctx.ext_.enabledExtensionNames = nullptr;
-    ctx.ext_.enabledExtensionCount = 0;
-    volkLoadDeviceTable(&ctx.table_, ext.device);
+    ctx.s_ = std::make_shared<State>();
+    State& st = *ctx.s_;
+    st.ext = ext;
+    st.ext.enabledFeatureChain = nullptr; // only valid during create()
+    st.ext.enabledExtensionNames = nullptr;
+    st.ext.enabledExtensionCount = 0;
+    volkLoadDeviceTable(&st.table, ext.device);
 
     VkPhysicalDeviceProperties baseProps{};
     vkGetPhysicalDeviceProperties(ext.physicalDevice, &baseProps);
-    vkGetPhysicalDeviceMemoryProperties(ext.physicalDevice, &ctx.memProps_);
+    vkGetPhysicalDeviceMemoryProperties(ext.physicalDevice, &st.memProps);
 
-    auto& caps = ctx.caps_;
+    auto& caps = st.caps;
     caps.deviceName = baseProps.deviceName;
     caps.vendorId = baseProps.vendorID;
     caps.deviceId = baseProps.deviceID;
@@ -428,7 +430,7 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
     const bool atomicFloatExt = extEnabled(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     const bool replExt = extEnabled(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
     const bool pushDescExt = extEnabled(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
-                             ctx.table_.vkCmdPushDescriptorSetKHR != nullptr;
+                             st.table.vkCmdPushDescriptorSetKHR != nullptr;
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
     const bool coopVecExt = extEnabled(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
 #else
@@ -546,8 +548,8 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
         caps.supportsCoopVec = true;
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
         caps.coopVecSupportsOptimalLayout =
-            (ctx.table_.vkConvertCooperativeVectorMatrixNV != nullptr) &&
-            (ctx.table_.vkCmdConvertCooperativeVectorMatrixNV != nullptr) &&
+            (st.table.vkConvertCooperativeVectorMatrixNV != nullptr) &&
+            (st.table.vkCmdConvertCooperativeVectorMatrixNV != nullptr) &&
             caps.supportsBufferDeviceAddress;
 #endif
     }
@@ -571,9 +573,9 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
 }
 
 Result<uint32_t> VkContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required) const {
-    for (uint32_t i = 0; i < memProps_.memoryTypeCount; ++i) {
+    for (uint32_t i = 0; i < s_->memProps.memoryTypeCount; ++i) {
         if ((typeBits & (1u << i)) != 0u &&
-            (memProps_.memoryTypes[i].propertyFlags & required) == required) {
+            (s_->memProps.memoryTypes[i].propertyFlags & required) == required) {
             return i;
         }
     }
@@ -583,8 +585,8 @@ Result<uint32_t> VkContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFl
 Result<uint32_t> VkContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required,
                                            VkMemoryPropertyFlags preferred) const {
     const VkMemoryPropertyFlags both = required | preferred;
-    for (uint32_t i = 0; i < memProps_.memoryTypeCount; ++i) {
-        if ((typeBits & (1u << i)) != 0u && (memProps_.memoryTypes[i].propertyFlags & both) == both) {
+    for (uint32_t i = 0; i < s_->memProps.memoryTypeCount; ++i) {
+        if ((typeBits & (1u << i)) != 0u && (s_->memProps.memoryTypes[i].propertyFlags & both) == both) {
             return i;
         }
     }
@@ -592,8 +594,8 @@ Result<uint32_t> VkContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFl
 }
 
 bool VkContext::isHostCoherent(uint32_t memoryTypeIndex) const noexcept {
-    return memoryTypeIndex < memProps_.memoryTypeCount &&
-           (memProps_.memoryTypes[memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+    return memoryTypeIndex < s_->memProps.memoryTypeCount &&
+           (s_->memProps.memoryTypes[memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
 }
 
 void VkContext::memoryBarrier(VkCommandBuffer cmd,
@@ -608,7 +610,7 @@ void VkContext::memoryBarrier(VkCommandBuffer cmd,
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &mb;
-    table_.vkCmdPipelineBarrier2(cmd, &dep);
+    s_->table.vkCmdPipelineBarrier2(cmd, &dep);
 }
 
 void VkContext::barrierComputeToCompute(VkCommandBuffer cmd) const noexcept {
@@ -645,9 +647,11 @@ void VkContext::barrierComputeToTransfer(VkCommandBuffer cmd) const noexcept {
 }
 
 void VkContext::barrierAllComputeTransfer(VkCommandBuffer cmd) const noexcept {
+    // Source = every prior command (host graphics/compute/transfer writes of the inputs, and the
+    // previous CyNNL record* reading/writing the shared scratch buffers: covers RAW, WAR, WAW).
     memoryBarrier(cmd,
-                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                  VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_MEMORY_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |

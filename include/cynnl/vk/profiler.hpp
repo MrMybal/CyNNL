@@ -31,9 +31,10 @@ public:
     [[nodiscard]] double ticksToMs(uint64_t startTick, uint64_t endTick) const noexcept;
 
 private:
-    const VkContext* ctx_ = nullptr;
+    VkContext ctx_{};          // shared handle (v0.3): survives moves of the host VkContext
     VkQueryPool pool_ = VK_NULL_HANDLE;
     uint32_t maxQueries_ = 0;
+    uint32_t validBits_ = 64;
 };
 
 } // namespace cynnl::vk

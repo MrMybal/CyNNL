@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -155,18 +156,23 @@ Result<DeviceRequirements> queryDeviceRequirements(VkInstance instance,
                                                    const DeviceRequirementsRequest& request = {},
                                                    PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr);
 
+// Lightweight, copyable handle onto shared, immutable context state (v0.3). Every CyNNL object
+// keeps its own copy, so moving or destroying the VkContext the host created first can no longer
+// leave dangling pointers inside buffers/networks (the 0.2 `const VkContext*` pitfall).
 class VkContext {
 public:
+    VkContext() = default;
     static Result<VkContext> create(const ExternalVkContext& ext);
 
-    [[nodiscard]] VkInstance instance() const noexcept { return ext_.instance; }
-    [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return ext_.physicalDevice; }
-    [[nodiscard]] VkDevice device() const noexcept { return ext_.device; }
-    [[nodiscard]] uint32_t computeQueueFamilyIndex() const noexcept { return ext_.computeQueueFamilyIndex; }
-    [[nodiscard]] VkPipelineCache pipelineCache() const noexcept { return ext_.pipelineCache; }
-    [[nodiscard]] const VolkDeviceTable& table() const noexcept { return table_; }
-    [[nodiscard]] const HardwareCapabilities& capabilities() const noexcept { return caps_; }
-    [[nodiscard]] const DeviceLimits& limits() const noexcept { return caps_.limits; }
+    [[nodiscard]] bool valid() const noexcept { return s_ != nullptr; }
+    [[nodiscard]] VkInstance instance() const noexcept { return s_->ext.instance; }
+    [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return s_->ext.physicalDevice; }
+    [[nodiscard]] VkDevice device() const noexcept { return s_->ext.device; }
+    [[nodiscard]] uint32_t computeQueueFamilyIndex() const noexcept { return s_->ext.computeQueueFamilyIndex; }
+    [[nodiscard]] VkPipelineCache pipelineCache() const noexcept { return s_->ext.pipelineCache; }
+    [[nodiscard]] const VolkDeviceTable& table() const noexcept { return s_->table; }
+    [[nodiscard]] const HardwareCapabilities& capabilities() const noexcept { return s_->caps; }
+    [[nodiscard]] const DeviceLimits& limits() const noexcept { return s_->caps.limits; }
 
     [[nodiscard]] Result<uint32_t> findMemoryType(uint32_t typeBits,
                                                   VkMemoryPropertyFlags required) const;
@@ -181,7 +187,7 @@ public:
     void barrierComputeToIndirectAndCompute(VkCommandBuffer cmd) const noexcept;
     void barrierTransferToCompute(VkCommandBuffer cmd) const noexcept;
     void barrierComputeToTransfer(VkCommandBuffer cmd) const noexcept;
-    // Any prior compute/transfer write -> any compute/transfer/indirect access (entry barrier).
+    // Any prior write (any stage) -> compute/transfer/indirect access. Entry barrier of record*.
     void barrierAllComputeTransfer(VkCommandBuffer cmd) const noexcept;
     // Compute/transfer writes -> host reads (before mapping a readback buffer after the fence).
     void barrierToHost(VkCommandBuffer cmd) const noexcept;
@@ -193,10 +199,13 @@ public:
                        VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) const noexcept;
 
 private:
-    ExternalVkContext ext_{};
-    VolkDeviceTable table_{};
-    HardwareCapabilities caps_{};
-    VkPhysicalDeviceMemoryProperties memProps_{};
+    struct State {
+        ExternalVkContext ext{};
+        VolkDeviceTable table{};
+        HardwareCapabilities caps{};
+        VkPhysicalDeviceMemoryProperties memProps{};
+    };
+    std::shared_ptr<State> s_;
 };
 
 } // namespace cynnl::vk

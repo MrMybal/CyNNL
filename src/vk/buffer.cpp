@@ -15,9 +15,9 @@ GpuBuffer::~GpuBuffer() {
 }
 
 GpuBuffer::GpuBuffer(GpuBuffer&& other) noexcept
-    : ctx_(other.ctx_), buffer_(other.buffer_), memory_(other.memory_),
-      size_(other.size_), deviceAddress_(other.deviceAddress_) {
-    other.ctx_ = nullptr;
+    : ctx_(std::move(other.ctx_)), buffer_(other.buffer_), memory_(other.memory_),
+      size_(other.size_), deviceAddress_(other.deviceAddress_), hostCoherent_(other.hostCoherent_) {
+    other.ctx_ = VkContext{};
     other.buffer_ = VK_NULL_HANDLE;
     other.memory_ = VK_NULL_HANDLE;
     other.size_ = 0;
@@ -27,12 +27,13 @@ GpuBuffer::GpuBuffer(GpuBuffer&& other) noexcept
 GpuBuffer& GpuBuffer::operator=(GpuBuffer&& other) noexcept {
     if (this != &other) {
         destroy();
-        ctx_ = other.ctx_;
+        ctx_ = std::move(other.ctx_);
         buffer_ = other.buffer_;
         memory_ = other.memory_;
         size_ = other.size_;
         deviceAddress_ = other.deviceAddress_;
-        other.ctx_ = nullptr;
+        hostCoherent_ = other.hostCoherent_;
+        other.ctx_ = VkContext{};
         other.buffer_ = VK_NULL_HANDLE;
         other.memory_ = VK_NULL_HANDLE;
         other.size_ = 0;
@@ -42,16 +43,16 @@ GpuBuffer& GpuBuffer::operator=(GpuBuffer&& other) noexcept {
 }
 
 void GpuBuffer::destroy() noexcept {
-    if (ctx_ != nullptr) {
-        const auto& tbl = ctx_->table();
+    if (ctx_.valid()) {
+        const auto& tbl = ctx_.table();
         if (buffer_ != VK_NULL_HANDLE) {
-            tbl.vkDestroyBuffer(ctx_->device(), buffer_, nullptr);
+            tbl.vkDestroyBuffer(ctx_.device(), buffer_, nullptr);
         }
         if (memory_ != VK_NULL_HANDLE) {
-            tbl.vkFreeMemory(ctx_->device(), memory_, nullptr);
+            tbl.vkFreeMemory(ctx_.device(), memory_, nullptr);
         }
     }
-    ctx_ = nullptr;
+    ctx_ = VkContext{};
     buffer_ = VK_NULL_HANDLE;
     memory_ = VK_NULL_HANDLE;
     size_ = 0;
@@ -70,7 +71,7 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     GpuBuffer buf;
-    buf.ctx_ = &ctx;
+    buf.ctx_ = ctx;
     buf.size_ = allocSize;
 
     const auto& tbl = ctx.table();
@@ -93,6 +94,7 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memTypeRes.value();
+    buf.hostCoherent_ = ctx.isHostCoherent(memTypeRes.value());
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u) {
         mai.pNext = &flagsInfo;
     }
@@ -118,36 +120,59 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
 }
 
 Status GpuBuffer::uploadHost(const void* data, VkDeviceSize bytes, VkDeviceSize dstOffset) const {
-    if (ctx_ == nullptr || memory_ == VK_NULL_HANDLE) {
+    if (!ctx_.valid() || memory_ == VK_NULL_HANDLE) {
         return Status::error(StatusCode::InvalidArgument, "Buffer not initialized");
     }
     if (bytes == 0) {
         return Status::success();
     }
-    void* mapped = nullptr;
-    const auto& tbl = ctx_->table();
-    if (tbl.vkMapMemory(ctx_->device(), memory_, dstOffset, bytes, 0, &mapped) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkMapMemory failed during uploadHost");
+    if (dstOffset > size_ || bytes > size_ - dstOffset) {
+        return Status::error(StatusCode::OutOfRange, "uploadHost range exceeds buffer size");
     }
-    std::memcpy(mapped, data, static_cast<size_t>(bytes));
-    tbl.vkUnmapMemory(ctx_->device(), memory_);
+    void* mapped = nullptr;
+    const auto& tbl = ctx_.table();
+    // Map the whole allocation: keeps flush ranges trivially aligned to nonCoherentAtomSize.
+    if (const VkResult r = tbl.vkMapMemory(ctx_.device(), memory_, 0, VK_WHOLE_SIZE, 0, &mapped); r != VK_SUCCESS) {
+        return Status::error(StatusCode::IoError,
+                             "vkMapMemory failed during uploadHost (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    std::memcpy(static_cast<char*>(mapped) + dstOffset, data, static_cast<size_t>(bytes));
+    if (!hostCoherent_) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = memory_;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        tbl.vkFlushMappedMemoryRanges(ctx_.device(), 1, &range);
+    }
+    tbl.vkUnmapMemory(ctx_.device(), memory_);
     return Status::success();
 }
 
 Status GpuBuffer::downloadHost(void* dst, VkDeviceSize bytes, VkDeviceSize srcOffset) const {
-    if (ctx_ == nullptr || memory_ == VK_NULL_HANDLE) {
+    if (!ctx_.valid() || memory_ == VK_NULL_HANDLE) {
         return Status::error(StatusCode::InvalidArgument, "Buffer not initialized");
     }
     if (bytes == 0) {
         return Status::success();
     }
-    void* mapped = nullptr;
-    const auto& tbl = ctx_->table();
-    if (tbl.vkMapMemory(ctx_->device(), memory_, srcOffset, bytes, 0, &mapped) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkMapMemory failed during downloadHost");
+    if (srcOffset > size_ || bytes > size_ - srcOffset) {
+        return Status::error(StatusCode::OutOfRange, "downloadHost range exceeds buffer size");
     }
-    std::memcpy(dst, mapped, static_cast<size_t>(bytes));
-    tbl.vkUnmapMemory(ctx_->device(), memory_);
+    void* mapped = nullptr;
+    const auto& tbl = ctx_.table();
+    if (const VkResult r = tbl.vkMapMemory(ctx_.device(), memory_, 0, VK_WHOLE_SIZE, 0, &mapped); r != VK_SUCCESS) {
+        return Status::error(StatusCode::IoError,
+                             "vkMapMemory failed during downloadHost (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    if (!hostCoherent_) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = memory_;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        tbl.vkInvalidateMappedMemoryRanges(ctx_.device(), 1, &range);
+    }
+    std::memcpy(dst, static_cast<const char*>(mapped) + srcOffset, static_cast<size_t>(bytes));
+    tbl.vkUnmapMemory(ctx_.device(), memory_);
     return Status::success();
 }
 
