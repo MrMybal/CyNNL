@@ -3,12 +3,13 @@
 //
 // v0.3 roadmap P1: MLP evaluators specialized for a compile-time hidden width.
 //   1. In one client kernel (tests/vulkan/shaders/mlp_fixed_width_*_test.slang), the dynamic
-//      evaluators (cynnlMlpEvalFp16 / cynnlMlpEvalDp4a) against the width dispatchers
-//      (cynnlMlpEvalFp16Auto / cynnlMlpEvalDp4aAuto) on the same encoded vectors, for every
-//      instantiated hidden width (16 .. 128): the outputs must be BIT-IDENTICAL (the fixed-width
-//      variants run the same operations in the same order), and the dispatcher must really take the
-//      fixed-width variant (cynnlMlp*FixedWidthOk), while rejecting a wrong width or an odd FP16
-//      parameter offset.
+//      evaluators (cynnlMlpEvalFp16 / cynnlMlpEvalDp4a) against the fixed-width variants called
+//      directly (cynnlMlpEvalFp16W<W> / cynnlMlpEvalDp4aW<W>) and the width dispatchers
+//      (cynnlMlpEvalFp16Auto / cynnlMlpEvalDp4aAuto) on the same encoded vectors, for every hidden
+//      width (16 .. 128): the outputs must be BIT-IDENTICAL (the fixed-width variants run the same
+//      operations in the same order). The precondition checks (cynnlMlp*FixedWidthOk) must accept
+//      every network and reject a wrong width or an odd FP16 parameter offset; the dispatchers
+//      cover FP16 widths up to 128 and DP4a widths up to 64 (wider DP4a networks stay dynamic).
 //   2. The batch kernels, which now dispatch on the hidden width too, against the dynamic
 //      evaluator of the client kernel: recordInferMlpOnly (non-fused kernel) on the client's encoded
 //      vectors, bit-identical as well; recordInfer (fused kernel, its own copy of the encoder) on the
@@ -47,6 +48,10 @@ struct FixedWidthTestPC {
 
 constexpr float kTolFusedFp16 = 1e-4f;
 constexpr float kTolFusedDp4a = 1e-3f; // a 1-ulp encoder difference may flip one INT8 rounding
+
+// CYNNL_MLP_FP16_AUTO_MAX_WIDTH / CYNNL_MLP_DP4A_AUTO_MAX_WIDTH (cynnl_mlp_inline.slang)
+constexpr uint32_t kFp16AutoMaxWidth = 128;
+constexpr uint32_t kDp4aAutoMaxWidth = 64;
 
 enum class EncKind {
     Composite,    // HashGrid3D + SH + OneBlob, aligned to 16 (even layer-0 rows)
@@ -156,7 +161,7 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
     kd.spirv = (path == InlinePath::Fp16) ? cynnl::shaders::getMlpFixedWidthFp16TestSpv()
                                           : cynnl::shaders::getMlpFixedWidthDp4aTestSpv();
     kd.entryPoint = (path == InlinePath::Fp16) ? "mainFixedWidthFp16" : "mainFixedWidthDp4a";
-    kd.storageBufferCount = 1u + static_cast<uint32_t>(inlineInferBindings(net, true).forPath(path).size()) + 5u;
+    kd.storageBufferCount = 1u + static_cast<uint32_t>(inlineInferBindings(net, true).forPath(path).size()) + 6u;
     kd.pushConstantBytes = sizeof(FixedWidthTestPC);
     auto kRes = ComputeKernel::create(h.ctx(), kd);
     REQUIRE(kRes.ok());
@@ -183,6 +188,7 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
     auto encBuf = h.makeEmptyHostStorageBuffer(kInferN * encDim * sizeof(float));
     auto dynOutBuf = h.makeEmptyHostStorageBuffer(kInferN * outDim * sizeof(float));
     auto fixedOutBuf = h.makeEmptyHostStorageBuffer(kInferN * outDim * sizeof(float));
+    auto autoOutBuf = h.makeEmptyHostStorageBuffer(kInferN * outDim * sizeof(float));
     auto flagsBuf = h.makeEmptyHostStorageBuffer(kInferN * sizeof(uint32_t));
     auto fusedOutBuf = h.makeEmptyHostStorageBuffer(kInferN * outDim * sizeof(float));
     auto mlpOnlyOutBuf = h.makeEmptyHostStorageBuffer(kInferN * outDim * sizeof(float));
@@ -203,6 +209,7 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
             bufs.push_back(encBuf.slice());
             bufs.push_back(dynOutBuf.slice());
             bufs.push_back(fixedOutBuf.slice());
+            bufs.push_back(autoOutBuf.slice());
             bufs.push_back(flagsBuf.slice());
             REQUIRE(bufs.size() == kd.storageBufferCount);
 
@@ -231,22 +238,28 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
             firstRound = false;
 
             const size_t n = static_cast<size_t>(kInferN) * outDim;
-            std::vector<float> dynOut(n), fixedOut(n), fusedOut(n), mlpOnlyOut(n);
+            std::vector<float> dynOut(n), fixedOut(n), autoOut(n), fusedOut(n), mlpOnlyOut(n);
             std::vector<uint32_t> flags(kInferN);
             REQUIRE(dynOutBuf.downloadHost(dynOut.data(), n * sizeof(float)).ok());
             REQUIRE(fixedOutBuf.downloadHost(fixedOut.data(), n * sizeof(float)).ok());
+            REQUIRE(autoOutBuf.downloadHost(autoOut.data(), n * sizeof(float)).ok());
             REQUIRE(fusedOutBuf.downloadHost(fusedOut.data(), n * sizeof(float)).ok());
             REQUIRE(mlpOnlyOutBuf.downloadHost(mlpOnlyOut.data(), n * sizeof(float)).ok());
             REQUIRE(flagsBuf.downloadHost(flags.data(), flags.size() * sizeof(uint32_t)).ok());
 
-            // The dispatcher took the fixed-width variant for every sample, and the precondition
-            // checks reject a wrong width (bit 1) and an odd FP16 parameter offset (bit 2).
-            CHECK(std::all_of(flags.begin(), flags.end(), [](uint32_t f) { return f == 1u; }));
+            // The precondition checks accept the network (bit 0) and reject a wrong width (bit 1)
+            // and an odd FP16 parameter offset (bit 2); bit 3: the dispatcher covers the width.
+            const uint32_t autoMax = (path == InlinePath::Fp16) ? kFp16AutoMaxWidth : kDp4aAutoMaxWidth;
+            const uint32_t expectedFlags = 1u | ((c.width <= autoMax) ? 8u : 0u);
+            CHECK(std::all_of(flags.begin(), flags.end(), [&](uint32_t f) { return f == expectedFlags; }));
 
-            // Fixed-width variant vs dynamic evaluator, same kernel: bit-identical.
+            // Fixed-width variant and dispatcher vs dynamic evaluator, same kernel: bit-identical.
             const long fixedDiff = firstBitDifference(dynOut, fixedOut);
             CAPTURE(fixedDiff);
             CHECK(fixedDiff == -1);
+            const long autoDiff = firstBitDifference(dynOut, autoOut);
+            CAPTURE(autoDiff);
+            CHECK(autoDiff == -1);
 
             // Non-fused batch kernel (dispatcher) on the same encoded vectors: bit-identical.
             const long mlpOnlyDiff = firstBitDifference(dynOut, mlpOnlyOut);

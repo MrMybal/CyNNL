@@ -147,9 +147,9 @@ public void cynnlMlpEvalDp4a(
 // On return bufA[0, outDim of the last layer) holds the network output; the entries beyond it are
 // unspecified (the dynamic evaluators leave stale hidden values there).
 //
-// Instantiated widths: 16, 32, 48, 64, 80, 96, 112, 128 (every hidden width VkNetwork accepts).
+// W may be 16, 32, 48, 64, 80, 96, 112 or 128 (every hidden width VkNetwork accepts).
 
-// True when hiddenWidth has a fixed-width instantiation in the cynnlMlpEval*Auto dispatchers.
+// True when hiddenWidth is a valid W for cynnlMlpEvalFp16W / cynnlMlpEvalDp4aW.
 public bool cynnlMlpIsFixedWidth(uint hiddenWidth) {
     return (hiddenWidth >= 16u) && (hiddenWidth <= CYNNL_MAX_HIDDEN) && ((hiddenWidth & 15u) == 0u);
 }
@@ -404,7 +404,19 @@ public void cynnlMlpEvalDp4aW<int W>(
 // Dispatchers: fixed-width variant for hiddenWidth when the network satisfies its preconditions,
 // otherwise the dynamic evaluator. Same signature as the dynamic evaluators plus hiddenWidth
 // (CynnlInlineEvalDesc.hiddenWidth, or gLayers[0].outDim for a network with numLayers >= 2).
+//
+// A shader that calls a dispatcher contains every variant it switches over, and the driver
+// allocates registers for the most demanding one, which lowers the occupancy of every width.
+// Measured on an RTX 3090 (cynnl-bench, fused and unfused batch kernels):
+//   FP16: the eight widths are faster than the dynamic evaluator, up to 7x at 128;
+//   DP4a: with the 80..128 variants in the switch, widths 16 and 32 ran 10-30 % slower than the
+//         dynamic evaluator, so the DP4a dispatcher stops at CYNNL_MLP_DP4A_AUTO_MAX_WIDTH and
+//         wider networks use cynnlMlpEvalDp4a.
+// Call cynnlMlpEvalFp16W<W> / cynnlMlpEvalDp4aW<W> directly when W is fixed in your shader.
 // ===========================================================================
+public static const uint CYNNL_MLP_FP16_AUTO_MAX_WIDTH = 128u;
+public static const uint CYNNL_MLP_DP4A_AUTO_MAX_WIDTH = 64u;
+
 public void cynnlMlpEvalFp16Auto(
     uint hiddenWidth,
     uint numLayers,
@@ -414,7 +426,8 @@ public void cynnlMlpEvalFp16Auto(
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
-    if (cynnlMlpFp16FixedWidthOk(hiddenWidth, numLayers, netMlpParamOffset, gLayers)) {
+    if ((hiddenWidth <= CYNNL_MLP_FP16_AUTO_MAX_WIDTH) &&
+        cynnlMlpFp16FixedWidthOk(hiddenWidth, numLayers, netMlpParamOffset, gLayers)) {
         switch (hiddenWidth) {
         case 16u:  cynnlMlpEvalFp16W<16>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
         case 32u:  cynnlMlpEvalFp16W<32>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
@@ -443,16 +456,13 @@ public void cynnlMlpEvalDp4aAuto(
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
-    if (cynnlMlpDp4aFixedWidthOk(hiddenWidth, numLayers, gLayers)) {
+    if ((hiddenWidth <= CYNNL_MLP_DP4A_AUTO_MAX_WIDTH) &&
+        cynnlMlpDp4aFixedWidthOk(hiddenWidth, numLayers, gLayers)) {
         switch (hiddenWidth) {
         case 16u:  cynnlMlpEvalDp4aW<16>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
         case 32u:  cynnlMlpEvalDp4aW<32>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
         case 48u:  cynnlMlpEvalDp4aW<48>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
         case 64u:  cynnlMlpEvalDp4aW<64>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 80u:  cynnlMlpEvalDp4aW<80>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 96u:  cynnlMlpEvalDp4aW<96>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 112u: cynnlMlpEvalDp4aW<112>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
-        case 128u: cynnlMlpEvalDp4aW<128>(numLayers, netQuantWeightByteOffset, netQuantScaleOffset, netBiasFloatOffset, gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA); return;
         default: break;
         }
     }
