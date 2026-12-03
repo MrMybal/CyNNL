@@ -1702,9 +1702,13 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         impl->allocatedDeviceBytes += actual;
         return Status::success();
     };
+    // Read-only metadata (slices, grid levels, layer descs, weight mask, dummy count): written once
+    // here, read by every dispatch. create() has no queue, so prefer device-local host-visible memory
+    // (ReBAR / UMA / the 256 MB BAR heap) and fall back to plain host-visible memory.
     auto allocHostInit = [&](GpuBuffer& dst, const void* data, VkDeviceSize bytes) -> Status {
         const VkDeviceSize actual = std::max<VkDeviceSize>(16, bytes);
-        auto res = GpuBuffer::create(ctx, actual, kStorageUsage, kHostMem);
+        auto res = GpuBuffer::create(ctx, actual, kStorageUsage, kDeviceMem | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (!res.ok()) res = GpuBuffer::create(ctx, actual, kStorageUsage, kHostMem);
         if (!res.ok()) return res.status();
         dst = std::move(res.value());
         return (data != nullptr && bytes > 0) ? dst.uploadHost(data, bytes) : Status::success();
