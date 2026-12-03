@@ -1,0 +1,71 @@
+# CyNNL CMake package configuration.
+#
+#   find_package(CyNNL 0.3 REQUIRED [COMPONENTS core vk])
+#   target_link_libraries(app PRIVATE cynnl::core)   # C++20 CPU reference
+#   target_link_libraries(app PRIVATE cynnl::vk)     # Vulkan 1.3 runtime (if CyNNL_vk_FOUND)
+#
+#   # Slang helpers are included automatically (also available through include(SlangCompile)):
+#   cynnl_add_slang_shader(NAME my_kernel SOURCE my_kernel.slang ENTRY main
+#                          OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/spv NAMESPACE my::spv TARGET app)
+#
+# Variables: CYNNL_PUBLIC_SLANG_DIR, CYNNL_PUBLIC_SLANG_DEPS, CYNNL_SLANG_VERSION (pinned slangc
+# release CyNNL was built with), CYNNL_VULKAN_ENABLED.
+# Targets: cynnl::core, cynnl::vk, cynnl::volk, cynnl::vulkan_headers (the last three only for
+# Vulkan builds). cynnl::core / cynnl::vk carry the CYNNL_PUBLIC_SLANG_DIR and
+# CYNNL_PUBLIC_SLANG_DEPS properties.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+set(CYNNL_VULKAN_ENABLED @_cynnl_cfg_vulkan@)
+
+if(CYNNL_VULKAN_ENABLED)
+    # Vulkan headers / volk are installed with CyNNL ("bundled") unless CyNNL was built against
+    # targets provided by its parent project or by find_package ("external").
+    if("@CYNNL_VULKAN_HEADERS_PROVIDER@" STREQUAL "external" AND NOT TARGET Vulkan::Headers)
+        find_package(VulkanHeaders CONFIG QUIET)
+        if(NOT TARGET Vulkan::Headers)
+            find_dependency(Vulkan)
+        endif()
+    endif()
+    if("@CYNNL_VOLK_PROVIDER@" STREQUAL "external" AND NOT TARGET volk::volk)
+        find_dependency(volk CONFIG)
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/CyNNLTargets.cmake")
+
+set_and_check(CYNNL_PUBLIC_SLANG_DIR "@PACKAGE_CYNNL_INSTALL_SLANGDIR@")
+file(GLOB CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DIR}/*.slang")
+list(SORT CYNNL_PUBLIC_SLANG_DEPS)
+set_property(GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}")
+set_property(GLOBAL PROPERTY CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}")
+foreach(_cynnl_target IN ITEMS cynnl::core cynnl::vk)
+    if(TARGET ${_cynnl_target})
+        set_target_properties(${_cynnl_target} PROPERTIES
+            CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
+            CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}"
+            CYNNL_SLANG_VERSION "@CYNNL_SLANG_VERSION@"
+        )
+    endif()
+endforeach()
+unset(_cynnl_target)
+
+# Consumers compile shaders importing CyNNL's modules with the same pinned Slang release.
+if(NOT DEFINED CACHE{CYNNL_SLANG_VERSION})
+    set(CYNNL_SLANG_VERSION "@CYNNL_SLANG_VERSION@" CACHE STRING
+        "Pinned Slang release (auto-fetched slangc must report this version)")
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+include("${CMAKE_CURRENT_LIST_DIR}/SlangCompile.cmake")
+
+set(CyNNL_core_FOUND TRUE)
+if(TARGET cynnl::vk)
+    set(CyNNL_vk_FOUND TRUE)
+else()
+    set(CyNNL_vk_FOUND FALSE)
+endif()
+check_required_components(CyNNL)

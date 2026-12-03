@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 
 project(CyNNL
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Cy NeuralNetworkLibrary - Cross-vendor real-time neural rendering library (C++20 + Slang + Vulkan 1.3)"
     LANGUAGES C CXX
 )
@@ -13,6 +13,7 @@ option(CYNNL_ENABLE_VULKAN       "Build Vulkan 1.3 + Slang runtime (cynnl_vk)"  
 option(CYNNL_BUILD_TESTS         "Build unit and parity tests"                              ${PROJECT_IS_TOP_LEVEL})
 option(CYNNL_BUILD_BENCHMARKS    "Build Vulkan benchmarks (requires Vulkan)"                ${PROJECT_IS_TOP_LEVEL})
 option(CYNNL_WARNINGS_AS_ERRORS  "Treat compiler warnings as errors on CyNNL targets (/WX, -Werror)" OFF)
+option(CYNNL_INSTALL             "Generate install rules and the CyNNL CMake package"       ${PROJECT_IS_TOP_LEVEL})
 
 set(CYNNL_SANITIZE "" CACHE STRING
     "Sanitizers for CyNNL targets and tests on GCC/Clang: empty, 'address;undefined' or 'thread'")
@@ -110,12 +111,18 @@ add_library(cynnl_core STATIC
 )
 add_library(cynnl::core ALIAS cynnl_core)
 
+# Generated <cynnl/version.hpp> (CYNNL_VERSION_* macros + cynnl::kVersion* constants)
+set(CYNNL_GENERATED_INCLUDE_DIR "${PROJECT_BINARY_DIR}/include")
+configure_file(include/cynnl/version.hpp.in "${CYNNL_GENERATED_INCLUDE_DIR}/cynnl/version.hpp" @ONLY)
+
 target_include_directories(cynnl_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<BUILD_INTERFACE:${CYNNL_GENERATED_INCLUDE_DIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(cynnl_core PUBLIC cxx_std_20)
+set_target_properties(cynnl_core PROPERTIES EXPORT_NAME core DEBUG_POSTFIX d)
 
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)
@@ -161,4 +168,92 @@ endif()
 # ---------------------------------------------------------------------------
 if(CYNNL_BUILD_BENCHMARKS AND CYNNL_ENABLE_VULKAN AND TARGET cynnl::vk AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/CMakeLists.txt")
     add_subdirectory(bench)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install / export: find_package(CyNNL 0.3) -> cynnl::core, cynnl::vk
+# ---------------------------------------------------------------------------
+# Layout (relative to CMAKE_INSTALL_PREFIX):
+#   include/cynnl/...                   public headers + generated version.hpp
+#   include/cynnl/third_party/          bundled Vulkan headers + volk.h (Vulkan builds)
+#   lib/                                cynnl_core, cynnl_vk, cynnl_volk (Debug: *d)
+#   lib/cmake/CyNNL/                    CyNNLConfig*.cmake, CyNNLTargets*.cmake,
+#                                       SlangCompile.cmake, EmbedSpv.cmake
+#   share/cynnl/slang/                  public Slang modules (CYNNL_PUBLIC_SLANG_DIR)
+if(CYNNL_INSTALL)
+    include(CMakePackageConfigHelpers)
+
+    set(CYNNL_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/CyNNL" CACHE STRING
+        "Install directory of the CyNNL CMake package (relative to CMAKE_INSTALL_PREFIX)")
+    set(CYNNL_INSTALL_SLANGDIR "${CMAKE_INSTALL_DATADIR}/cynnl/slang" CACHE STRING
+        "Install directory of the public Slang modules (relative to CMAKE_INSTALL_PREFIX)")
+
+    set(_cynnl_install_targets cynnl_core)
+    set(_cynnl_cfg_vulkan FALSE)
+    if(TARGET cynnl_vk)
+        set(_cynnl_cfg_vulkan TRUE)
+        list(APPEND _cynnl_install_targets cynnl_vk cynnl_volk cynnl_vulkan_headers)
+    endif()
+
+    install(TARGETS ${_cynnl_install_targets}
+        EXPORT CyNNLTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+
+    set(_cynnl_header_excludes "")
+    if(NOT _cynnl_cfg_vulkan)
+        set(_cynnl_header_excludes PATTERN "vk*" EXCLUDE)
+    endif()
+    install(DIRECTORY include/cynnl
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h"
+        ${_cynnl_header_excludes}
+    )
+    install(FILES "${CYNNL_GENERATED_INCLUDE_DIR}/cynnl/version.hpp"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cynnl")
+
+    if(_cynnl_cfg_vulkan AND CYNNL_VULKAN_HEADERS_PROVIDER STREQUAL "bundled")
+        install(DIRECTORY "${CYNNL_VULKAN_HEADERS_INCLUDE_DIR}/vulkan" "${CYNNL_VULKAN_HEADERS_INCLUDE_DIR}/vk_video"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cynnl/third_party"
+            FILES_MATCHING PATTERN "*.h")
+        install(FILES "${vulkan_headers_SOURCE_DIR}/LICENSE.md"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/cynnl/licenses" RENAME Vulkan-Headers-LICENSE.md)
+    endif()
+    if(_cynnl_cfg_vulkan AND CYNNL_VOLK_PROVIDER STREQUAL "bundled")
+        install(FILES "${CYNNL_VOLK_SOURCE_DIR}/volk.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cynnl/third_party")
+        install(FILES "${CYNNL_VOLK_SOURCE_DIR}/LICENSE.md"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/cynnl/licenses" RENAME volk-LICENSE.md)
+    endif()
+    install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/cynnl/licenses" RENAME CyNNL-LICENSE)
+
+    install(DIRECTORY "${CYNNL_PUBLIC_SLANG_DIR}/"
+        DESTINATION "${CYNNL_INSTALL_SLANGDIR}"
+        FILES_MATCHING PATTERN "*.slang")
+
+    install(EXPORT CyNNLTargets
+        NAMESPACE cynnl::
+        FILE CyNNLTargets.cmake
+        DESTINATION "${CYNNL_INSTALL_CMAKEDIR}"
+    )
+
+    configure_package_config_file(cmake/CyNNLConfig.cmake.in
+        "${PROJECT_BINARY_DIR}/CyNNLConfig.cmake"
+        INSTALL_DESTINATION "${CYNNL_INSTALL_CMAKEDIR}"
+        PATH_VARS CYNNL_INSTALL_SLANGDIR
+    )
+    # 0.x: only the same minor release is API compatible.
+    write_basic_package_version_file("${PROJECT_BINARY_DIR}/CyNNLConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion
+    )
+    install(FILES
+        "${PROJECT_BINARY_DIR}/CyNNLConfig.cmake"
+        "${PROJECT_BINARY_DIR}/CyNNLConfigVersion.cmake"
+        cmake/SlangCompile.cmake
+        cmake/EmbedSpv.cmake
+        DESTINATION "${CYNNL_INSTALL_CMAKEDIR}"
+    )
 endif()

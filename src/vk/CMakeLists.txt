@@ -367,7 +367,7 @@ add_library(cynnl::vk ALIAS cynnl_vk)
 target_include_directories(cynnl_vk
     PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         "${CYNNL_SHADER_GEN_DIR}"
 )
@@ -378,6 +378,7 @@ target_link_libraries(cynnl_vk
         cynnl::volk
 )
 target_compile_features(cynnl_vk PUBLIC cxx_std_20)
+set_target_properties(cynnl_vk PROPERTIES EXPORT_NAME vk DEBUG_POSTFIX d)
 
 set_target_properties(cynnl_vk PROPERTIES
     CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
