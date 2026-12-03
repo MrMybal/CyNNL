@@ -38,11 +38,68 @@ enum class SaveFlags : uint32_t {
     return (static_cast<uint32_t>(flags) & static_cast<uint32_t>(bit)) != 0u;
 }
 
+class CpuNetwork;
+
+// ---------------------------------------------------------------------------
+// CpuInferWorkspace: every buffer CpuNetwork inference needs for up to maxBatch samples
+// per internal chunk. Inference calls taking a workspace perform ZERO heap allocation
+// (the thread pool is started when the workspace is created). Larger calls are processed
+// in chunks of maxBatch samples. A workspace must not be used by two threads at the same
+// time; use one workspace per thread (the CpuNetwork itself can be shared).
+// ---------------------------------------------------------------------------
+class CpuInferWorkspace {
+public:
+    CpuInferWorkspace() = default;
+
+    [[nodiscard]] static Result<CpuInferWorkspace> create(const CpuNetwork& network, uint32_t maxBatch);
+    [[nodiscard]] static Result<CpuInferWorkspace> create(const NetworkConfig& cfg, uint32_t maxBatch);
+
+    [[nodiscard]] uint32_t maxBatch() const noexcept { return maxBatch_; }
+    [[nodiscard]] bool valid() const noexcept { return maxBatch_ > 0u; }
+
+private:
+    friend class CpuNetwork;
+
+    struct Dims {
+        uint32_t inputDim = 0;
+        uint32_t encodedDim = 0;
+        uint32_t outputDim = 0;
+        uint32_t networkCount = 0;
+        uint32_t mlpParamsPerNetwork = 0;
+        uint64_t encScratchFloats = 0;
+    };
+    [[nodiscard]] static Result<CpuInferWorkspace> build(const Dims& dims, uint32_t maxBatch);
+
+    uint32_t maxBatch_ = 0;
+    uint32_t inputDim_ = 0;
+    uint32_t encodedDim_ = 0;
+    uint32_t outputDim_ = 0;
+    uint32_t networkCount_ = 0;
+    uint32_t mlpParamsPerNetwork_ = 0;
+    std::vector<float> encoded_;     // maxBatch * encodedDim
+    std::vector<float> encScratch_;  // encoding scratch for maxBatch samples
+    std::vector<float> fp16Params_;  // FP16-rounded copy of one network's MLP parameters
+    std::vector<float> stageIn_;     // maxBatch * inputDim  (gathered / streamed inputs)
+    std::vector<float> stageOut_;    // maxBatch * outputDim (gathered / streamed outputs)
+    std::vector<uint32_t> order_;    // maxBatch sample permutation (grouping by networkId)
+    std::vector<uint32_t> groupStart_; // networkCount + 1
+};
+
+// ---------------------------------------------------------------------------
+// CpuNetwork thread-safety contract
+//  * const member functions (infer, inferMultiNetwork, inferChunked, accessors, save,
+//    serializeNetwork) are reentrant: several threads may run them concurrently on the same
+//    network, provided no thread mutates it at the same time. Workspace overloads need one
+//    CpuInferWorkspace per thread; the workspace-free overloads allocate their scratch per call.
+//  * Non-const member functions (trainStep*, syncDerivedWeights, mutable accessors) require
+//    exclusive access.
+//  * Internally, batches are spread over the shared thread pool (see thread_pool.hpp).
+// ---------------------------------------------------------------------------
 class CpuNetwork {
 public:
     static Result<CpuNetwork> create(const NetworkConfig& cfg);
 
-    // Batched inference on a single networkId
+    // Batched inference on a single networkId. Reentrant (allocates its scratch per call).
     void infer(std::span<const float> inputs,
                std::span<float> outputs,
                uint32_t sampleCount,
@@ -50,13 +107,33 @@ public:
                CpuPrecisionMode mode = CpuPrecisionMode::Fp32,
                uint32_t networkId = 0) const;
 
-    // Batched inference where each sample selects its own networkId (cluster/material MLP)
+    // Zero-allocation batched inference using a caller-owned workspace (any sampleCount:
+    // processed in chunks of ws.maxBatch()). Validates sizes, networkId and the workspace.
+    [[nodiscard]] Status infer(std::span<const float> inputs,
+                               std::span<float> outputs,
+                               uint32_t sampleCount,
+                               CpuInferWorkspace& ws,
+                               bool useEmaWeights = true,
+                               uint32_t networkId = 0,
+                               CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
+
+    // Batched inference where each sample selects its own networkId (cluster/material MLP).
+    // Samples are grouped by networkId and each group runs as one batch. Reentrant.
     void inferMultiNetwork(std::span<const float> inputs,
                            std::span<const uint32_t> networkIds,
                            std::span<float> outputs,
                            uint32_t sampleCount,
                            bool useEmaWeights = true,
                            CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
+
+    // Zero-allocation variant of inferMultiNetwork.
+    [[nodiscard]] Status inferMultiNetwork(std::span<const float> inputs,
+                                           std::span<const uint32_t> networkIds,
+                                           std::span<float> outputs,
+                                           uint32_t sampleCount,
+                                           CpuInferWorkspace& ws,
+                                           bool useEmaWeights = true,
+                                           CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
 
     // Complete training step:
     //   Encode -> MLP Forward (with optional QAT) -> Loss -> MLP Backward
@@ -107,6 +184,18 @@ public:
     [[nodiscard]] const std::vector<OptimizerState>& encOptimStates() const noexcept { return encOptim_; }
 
 private:
+    struct InferScratch {
+        std::span<float> encoded;
+        std::span<float> encScratch;
+        std::span<float> fp16Params;
+    };
+
+    // Inference of n samples (n <= capacity of the scratch spans), no validation.
+    void inferCore(std::span<const float> inputs, std::span<float> outputs, uint32_t n,
+                   const InferScratch& scratch, bool useEma, uint32_t networkId,
+                   CpuPrecisionMode mode) const;
+    [[nodiscard]] Status checkWorkspace(const CpuInferWorkspace& ws) const;
+
     NetworkConfig cfg_{};
     std::unique_ptr<IEncoding> encoding_;
     CpuMlp mlp_;
@@ -127,8 +216,8 @@ private:
     std::vector<OptimizerState> mlpOptim_;
     std::vector<OptimizerState> encOptim_;
 
-    // Scratch buffers reused across train steps
-    mutable std::vector<float> scratchEncoded_;
+    // Scratch buffers reused across train steps (never touched by const member functions)
+    std::vector<float> scratchEncoded_;
     std::vector<float> scratchPred_;
     std::vector<float> scratchDPred_;
     std::vector<float> scratchDEncoded_;

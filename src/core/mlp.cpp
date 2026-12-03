@@ -5,6 +5,7 @@
 #include "cynnl/core/numerics.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 
@@ -266,6 +267,13 @@ void CpuMlp::quantizeInt8(std::span<const float> allParams, QuantizedMlpWeights&
     }
 }
 
+void CpuMlp::roundParamsToFp16(std::span<const float> netParams, std::span<float> dst) const noexcept {
+    const size_t n = std::min(netParams.size(), dst.size());
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = roundToFp16(netParams[i]);
+    }
+}
+
 void CpuMlp::forward(std::span<const float> inputs,
                      std::span<const float> allParams,
                      std::span<float> outputs,
@@ -276,6 +284,7 @@ void CpuMlp::forward(std::span<const float> inputs,
     if (sampleCount == 0u) {
         return;
     }
+    assert(networkId < networkCount_);
 
     QuantizedMlpWeights localQuant;
     const QuantizedMlpWeights* qPtr = quantizedWeights;
@@ -284,14 +293,40 @@ void CpuMlp::forward(std::span<const float> inputs,
         qPtr = &localQuant;
     }
 
-    const float* netParams = allParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_;
-    const uint32_t maxDim = std::max({inputDim_, cfg_.hiddenWidth, cfg_.outputDim});
+    auto netParams = allParams.subspan(static_cast<size_t>(networkId) * paramsPerNetwork_, paramsPerNetwork_);
+    std::vector<float> rounded;
+    if (mode == CpuPrecisionMode::Fp16Emulated) {
+        // FP16-rounded weights computed once per call (not per weight per sample)
+        rounded.resize(paramsPerNetwork_);
+        roundParamsToFp16(netParams, rounded);
+        netParams = rounded;
+    }
+    forwardNetwork(inputs, netParams, outputs, sampleCount, mode, qPtr, networkId);
+}
+
+void CpuMlp::forwardNetwork(std::span<const float> inputs,
+                            std::span<const float> netParamSpan,
+                            std::span<float> outputs,
+                            uint32_t sampleCount,
+                            CpuPrecisionMode mode,
+                            const QuantizedMlpWeights* qPtr,
+                            uint32_t networkId) const {
+    if (sampleCount == 0u) {
+        return;
+    }
+    assert(netParamSpan.size() >= paramsPerNetwork_);
+    assert(mode != CpuPrecisionMode::Int8Dp4aEmulated || qPtr != nullptr);
+    assert(inputs.size() >= static_cast<size_t>(sampleCount) * inputDim_);
+    assert(outputs.size() >= static_cast<size_t>(sampleCount) * cfg_.outputDim);
+
+    const float* netParams = netParamSpan.data();
     const size_t numLayers = layers_.size();
 
     parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
-        std::vector<float> bufA(maxDim);
-        std::vector<float> bufB(maxDim);
-        std::vector<int8_t> qAct(maxDim);
+        // Every dimension is <= kMaxLayerDim (validated in create): no heap allocation.
+        float bufA[kMaxLayerDim];
+        float bufB[kMaxLayerDim];
+        int8_t qAct[kMaxLayerDim];
 
         for (uint32_t s = begin; s < end; ++s) {
             const float* curIn = inputs.data() + static_cast<size_t>(s) * inputDim_;
@@ -300,7 +335,7 @@ void CpuMlp::forward(std::span<const float> inputs,
                 for (uint32_t i = 0; i < inputDim_; ++i) {
                     bufA[i] = roundToFp16(curIn[i]);
                 }
-                curIn = bufA.data();
+                curIn = bufA;
             }
 
             uint32_t qWOff = 0;
@@ -312,7 +347,7 @@ void CpuMlp::forward(std::span<const float> inputs,
                 const bool isLast = (l + 1u == numLayers);
                 float* curOut = isLast
                     ? (outputs.data() + static_cast<size_t>(s) * cfg_.outputDim)
-                    : ((curIn == bufA.data()) ? bufB.data() : bufA.data());
+                    : ((curIn == bufA) ? bufB : bufA);
 
                 if (mode == CpuPrecisionMode::Int8Dp4aEmulated) {
                     const int8_t* wBase = qPtr->weights.data() +
@@ -354,13 +389,14 @@ void CpuMlp::forward(std::span<const float> inputs,
                         qBOff += lay.outDim;
                     }
                 } else if (mode == CpuPrecisionMode::Fp16Emulated) {
+                    // netParams are already FP16-rounded (roundToFp16 is idempotent)
                     const float* wBase = netParams + lay.weightOffset;
                     const float* bBase = cfg_.useBias ? (netParams + lay.biasOffset) : nullptr;
                     for (uint32_t o = 0; o < lay.outDim; ++o) {
                         const float* wRow = wBase + static_cast<size_t>(o) * lay.inDim;
-                        float acc = bBase ? roundToFp16(bBase[o]) : 0.0f;
+                        float acc = bBase ? bBase[o] : 0.0f;
                         for (uint32_t i = 0; i < lay.inDim; ++i) {
-                            acc += roundToFp16(wRow[i]) * curIn[i];
+                            acc += wRow[i] * curIn[i];
                         }
                         const float pre = roundToFp16(acc);
                         const float post = activateForward(lay.activation, pre,
@@ -416,10 +452,8 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
         }
     }
 
-    const uint32_t maxDim = std::max({inputDim_, cfg_.hiddenWidth, cfg_.outputDim});
-
     parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
-        std::vector<float> qActBuf(maxDim);
+        float qActBuf[kMaxLayerDim];
 
         for (uint32_t s = begin; s < end; ++s) {
             const float* curIn = inputs.data() + static_cast<size_t>(s) * inputDim_;
@@ -431,8 +465,8 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
 
                 const float* layerIn = curIn;
                 if (qat.enabled && qat.quantizeHiddenActivations) {
-                    fakeQuantizeVector(curIn, qActBuf.data(), lay.inDim);
-                    layerIn = qActBuf.data();
+                    fakeQuantizeVector(curIn, qActBuf, lay.inDim);
+                    layerIn = qActBuf;
                 }
 
                 float* pre = cache.preActs[l].data() + static_cast<size_t>(s) * lay.outDim;
@@ -496,16 +530,15 @@ void CpuMlp::backward(std::span<const float> inputs,
         }
     }
 
-    const uint32_t maxDim = std::max({inputDim_, cfg_.hiddenWidth, cfg_.outputDim});
     float* globalDNet = needParams
         ? (dAllParams.data() + static_cast<size_t>(networkId) * paramsPerNetwork_)
         : nullptr;
 
     const uint32_t usedWorkers = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t workerId) {
-        std::vector<float> gradA(maxDim);
-        std::vector<float> gradB(maxDim);
-        std::vector<float> dPre(maxDim);
-        std::vector<float> qActBuf(maxDim);
+        float gradA[kMaxLayerDim];
+        float gradB[kMaxLayerDim];
+        float dPre[kMaxLayerDim];
+        float qActBuf[kMaxLayerDim];
 
         float* dNet = nullptr;
         if (needParams) {
@@ -514,8 +547,8 @@ void CpuMlp::backward(std::span<const float> inputs,
 
         for (uint32_t s = begin; s < end; ++s) {
             const float* curDOut = dOutputs.data() + static_cast<size_t>(s) * cfg_.outputDim;
-            float* curGradBuf = gradA.data();
-            float* nextGradBuf = gradB.data();
+            float* curGradBuf = gradA;
+            float* nextGradBuf = gradB;
 
             for (size_t rev = 0; rev < numLayers; ++rev) {
                 const size_t l = numLayers - 1u - rev;
@@ -532,8 +565,8 @@ void CpuMlp::backward(std::span<const float> inputs,
                     : (cache.postActs[l - 1u].data() + static_cast<size_t>(s) * lay.inDim);
 
                 if (qat.enabled && qat.quantizeHiddenActivations) {
-                    fakeQuantizeVector(layerIn, qActBuf.data(), lay.inDim);
-                    layerIn = qActBuf.data();
+                    fakeQuantizeVector(layerIn, qActBuf, lay.inDim);
+                    layerIn = qActBuf;
                 }
 
                 if (needParams) {

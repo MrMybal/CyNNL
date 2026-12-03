@@ -55,8 +55,12 @@ struct MlpForwardCache {
 // ---------------------------------------------------------------------------
 // CpuMlp: Multi-network tiny MLP supporting FP32, FP16-emu, INT8-DP4a-emu & QAT
 // ---------------------------------------------------------------------------
+// Thread safety: all const member functions are reentrant (no internal mutable state).
 class CpuMlp {
 public:
+    // Upper bound of inputDim, hiddenWidth and outputDim (per-sample buffers live on the stack).
+    static constexpr uint32_t kMaxLayerDim = 128u;
+
     static Result<CpuMlp> create(uint32_t inputDim, const MlpConfig& cfg, uint32_t networkCount = 1);
 
     [[nodiscard]] uint32_t inputDim() const noexcept { return inputDim_; }
@@ -78,7 +82,8 @@ public:
     // Quantize FP32 master weights to per-channel symmetric INT8 (compatible with GpuDp4a)
     void quantizeInt8(std::span<const float> allParams, QuantizedMlpWeights& dst) const;
 
-    // Inference (without cache)
+    // Inference (without cache). Allocates only for Fp16Emulated (one rounded copy of the
+    // network's weights per call) and for Int8Dp4aEmulated without quantizedWeights.
     void forward(std::span<const float> inputs,
                  std::span<const float> allParams,
                  std::span<float> outputs,
@@ -86,6 +91,21 @@ public:
                  uint32_t networkId = 0,
                  CpuPrecisionMode mode = CpuPrecisionMode::Fp32,
                  const QuantizedMlpWeights* quantizedWeights = nullptr) const;
+
+    // Zero-allocation inference of a single network.
+    //  - netParams: the paramsPerNetwork() floats of the network. For Fp16Emulated they must
+    //    already be FP16-rounded (see roundParamsToFp16); results are then bit-identical to forward().
+    //  - Int8Dp4aEmulated requires quantizedWeights (slices selected by networkId).
+    void forwardNetwork(std::span<const float> inputs,
+                        std::span<const float> netParams,
+                        std::span<float> outputs,
+                        uint32_t sampleCount,
+                        CpuPrecisionMode mode,
+                        const QuantizedMlpWeights* quantizedWeights,
+                        uint32_t networkId) const;
+
+    // dst[i] = roundToFp16(netParams[i]) for the first min(sizes) entries.
+    void roundParamsToFp16(std::span<const float> netParams, std::span<float> dst) const noexcept;
 
     // Forward with activation cache (for training, supports optional QAT STE)
     void forwardTrain(std::span<const float> inputs,
