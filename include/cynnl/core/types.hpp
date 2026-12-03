@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -11,6 +12,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "cynnl/core/thread_pool.hpp" // parallelFor / parallelReduce (moved from this header in 0.3)
 
 namespace cynnl {
 
@@ -24,22 +27,29 @@ enum class StatusCode : uint32_t {
     ChecksumMismatch,
     IoError,
     Unsupported,
-    OutOfRange
+    OutOfRange,
+    DeviceError // A Vulkan call failed; Status::vkResult carries the raw VkResult (appended in 0.3)
 };
 
 struct Status {
     StatusCode code = StatusCode::Ok;
     std::string message;
+    int32_t vkResult = 0; // Raw VkResult when code == DeviceError, 0 otherwise
 
     [[nodiscard]] bool ok() const noexcept { return code == StatusCode::Ok; }
     explicit operator bool() const noexcept { return ok(); }
 
-    static Status success() { return {}; }
-    static Status error(StatusCode c, std::string msg) { return {c, std::move(msg)}; }
+    [[nodiscard]] static Status success() { return {}; }
+    [[nodiscard]] static Status error(StatusCode c, std::string msg) { return {c, std::move(msg)}; }
+    [[nodiscard]] static Status deviceError(int32_t vkResultCode, std::string msg) {
+        return {StatusCode::DeviceError, std::move(msg), vkResultCode};
+    }
 };
 
+// Value-or-error. Discarding a Result is a compile-time warning; calling value() on an
+// error is a programming bug (asserts in Debug, returns a default-constructed T in Release).
 template <typename T>
-class Result {
+class [[nodiscard]] Result {
 public:
     Result(T value) : status_(Status::success()), hasValue_(true), value_(std::move(value)) {}
     Result(Status err) : status_(std::move(err)), hasValue_(false) {}
@@ -48,9 +58,18 @@ public:
     explicit operator bool() const noexcept { return ok(); }
     [[nodiscard]] const Status& status() const noexcept { return status_; }
 
-    T& value() & { return value_; }
-    const T& value() const& { return value_; }
-    T&& value() && { return std::move(value_); }
+    [[nodiscard]] T& value() & {
+        assert(ok() && "Result::value() called on an error Result");
+        return value_;
+    }
+    [[nodiscard]] const T& value() const& {
+        assert(ok() && "Result::value() called on an error Result");
+        return value_;
+    }
+    [[nodiscard]] T&& value() && {
+        assert(ok() && "Result::value() called on an error Result");
+        return std::move(value_);
+    }
 
 private:
     Status status_;
@@ -136,7 +155,8 @@ public:
         return static_cast<float>(nextU64() >> 40) * (1.0f / 16777216.0f);
     }
 
-    // Uniform float in [lo, hi]
+    // lo + (hi - lo) * u with u = nextUniform01() in [0, 1): mathematically in [lo, hi);
+    // float rounding of the product can return exactly hi.
     float nextUniform(float lo, float hi) noexcept {
         return lo + (hi - lo) * nextUniform01();
     }
@@ -144,40 +164,5 @@ public:
 private:
     uint64_t state_;
 };
-
-// ---------------------------------------------------------------------------
-// Lightweight C++20 parallel-for helper (deterministic work partitioning)
-// ---------------------------------------------------------------------------
-template <typename Fn>
-void parallelFor(uint32_t count, Fn&& fn, uint32_t minGrain = 512u) {
-    if (count == 0u) {
-        return;
-    }
-    const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-    if (hwThreads <= 1u || count < minGrain * 2u) {
-        fn(0u, count, 0u);
-        return;
-    }
-
-    const uint32_t numWorkers = std::min(hwThreads, (count + minGrain - 1u) / minGrain);
-    const uint32_t chunk = (count + numWorkers - 1u) / numWorkers;
-
-    std::vector<std::thread> threads;
-    threads.reserve(numWorkers - 1u);
-
-    for (uint32_t t = 1u; t < numWorkers; ++t) {
-        const uint32_t begin = t * chunk;
-        const uint32_t end = std::min(count, begin + chunk);
-        if (begin >= end) {
-            break;
-        }
-        threads.emplace_back([&, begin, end, t]() { fn(begin, end, t); });
-    }
-
-    fn(0u, std::min(count, chunk), 0u);
-    for (auto& th : threads) {
-        th.join();
-    }
-}
 
 } // namespace cynnl

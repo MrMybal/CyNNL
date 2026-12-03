@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.2.0</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.3.0</strong></a></p>
       <p><sub>Distribution</sub><br>Compilation des sources</p>
     </td>
   </tr>
@@ -18,9 +18,9 @@
 
 CyNNL est une bibliothèque C++20, Slang et Vulkan destinée aux développeurs qui intègrent de petits réseaux neuronaux dans un moteur de rendu. Elle associe encodages graphiques différentiables, inférence fusionnée en une passe et entraînement online de petits MLP, ainsi qu’un backend CPU de référence multithread. Elle ne dépend ni de Python, ni de CUDA, ni d’un moteur particulier.
 
-> **0.2.0 · Distribution des sources**
+> **0.3.0 · Distribution des sources**
 >
-> Compilez les sources et validez le backend choisi sur votre matériel. Consultez les [notes de version et limites](VERSION.fr.md). Aucun statut stable, alpha ou bêta n’a été établi.
+> Compilez les sources et validez le backend choisi sur votre matériel. Consultez les [notes de version et limites](VERSION.fr.md) et, pour passer de la 0.2, le [guide de migration](docs/migration-0.3.fr.md). Aucun statut stable, alpha ou bêta n’a été établi.
 
 ## Ce que vous pouvez construire
 
@@ -31,11 +31,11 @@ Le [manuel bilingue](Documentation/Documentation.html#/fr/overview) couvre les e
 ## Fonctionnalités
 
 - **Huit encodages :** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D, MultiResHashGrid3D et Composite, avec propagation avant et arrière.
-- **Petits MLP :** 16, 32, 64 ou 128 neurones cachés, 1 à 6 couches cachées, huit activations et plusieurs réseaux de même topologie.
+- **Petits MLP :** tout multiple de 16 entre 16 et 128 neurones cachés, 1 à 6 couches cachées, huit activations et plusieurs réseaux de même topologie.
 - **Référence CPU :** inférence FP32, FP16 émulé et INT8 émulé ; entraînement et vérifications numériques des gradients.
 - **Backends Vulkan :** inférence fusionnée en une passe Encodage + MLP (avec tables `half2` FP16 `HashGrid3D`/`Grid2D` synchronisées après Adam/EMA), calcul FP16, inférence INT8 DP4a, inférence/entraînement `VK_KHR_cooperative_matrix` cross-vendor et inférence NVIDIA `VK_NV_cooperative_vector` (`InferencingOptimal`). Le choix dépend du matériel et de la forme du réseau ; vérifiez le backend actif après création.
-- **Entraînement :** cinq pertes, Adam ou SGD avec momentum, grilles entraînables, poids d’inférence EMA et entraînement conscient de la quantification.
-- **Intégration :** contexte Vulkan sans possession du périphérique, dimensionnement VRAM séparé `maxInferBatchSize` / `maxTrainBatchSize`, enregistrement direct/indirect, accesseurs `BufferSlice` lecture seule zéro-copie pour modules Slang inline (`import cynnl;` / `import cynnl_coopvec;`), intégration CMake `add_subdirectory()` native (`CYNNL_PUBLIC_SLANG_DIR`) et sauvegarde `.cynnl` versionnée avec CRC32.
+- **Entraînement :** cinq pertes et gradients de sortie calculés par l’hôte (API forward/backward séparée), Adam ou SGD avec momentum, grilles entraînables, poids d’inférence EMA, entraînement conscient de la quantification (CPU), loss scaling dynamique avec saut sur GPU des pas vides ou non finis.
+- **Intégration :** contexte Vulkan sans possession du périphérique avec `queryDeviceRequirements` et prise en compte des features réellement activées, `queryRequirements` / `validateInfer` avant l’enregistrement, appels `record*` renvoyant un `Status` avec barrières d’entrée, push descriptors ou `DescriptorArena` par frame, `ComputeKernel` public, relecture non bloquante des poids et de la perte, dimensionnement VRAM séparé `maxInferBatchSize` / `maxTrainBatchSize`, enregistrement direct/indirect, accesseurs `BufferSlice` lecture seule zéro-copie pour modules Slang inline (`import cynnl;` / `import cynnl_coopvec;`), intégration CMake par `find_package(CyNNL)` ou `add_subdirectory()` native (`CYNNL_PUBLIC_SLANG_DIR`) et sauvegarde `.cynnl` versionnée avec CRC32.
 
 ---
 
@@ -64,7 +64,9 @@ ctest --test-dir build/vk-release --output-on-failure
 
 Passez `-DCYNNL_SLANGC_PATH=/path/to/slangc` à la configuration pour choisir votre compilateur. `CYNNL_VK_DEVICE=AMD` ou `NVIDIA` filtre les périphériques des tests et benchmarks ; cette variable ne choisit pas le périphérique fourni par l’hôte à la bibliothèque.
 
-Pour intégrer les sources via `add_subdirectory`, liez simplement `cynnl::core` ou `cynnl::vk` (les tests et benchmarks passent automatiquement à `OFF` lorsque CyNNL est un sous-projet, et `CYNNL_PUBLIC_SLANG_DIR` est exposé en variable cache et propriété de cible) :
+Après `cmake --install`, utilisez le paquet avec `find_package(CyNNL 0.3 CONFIG REQUIRED)` et liez `cynnl::core` ou `cynnl::vk` ; `cynnl_add_slang_shader` permet de compiler vos propres kernels Slang avec les modules publics.
+
+Pour intégrer plutôt les sources via `add_subdirectory`, liez simplement `cynnl::core` ou `cynnl::vk` (les tests et benchmarks passent automatiquement à `OFF` lorsque CyNNL est un sous-projet, et `CYNNL_PUBLIC_SLANG_DIR` est exposé en variable cache et propriété de cible) :
 
 ```cmake
 add_subdirectory(external/CyNNL)

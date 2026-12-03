@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // High-occupancy VK_KHR_cooperative_matrix (16x16x16 FP16 Tensor Cores / WMMA / XMX)
-// - For CYNNL_COOP_MAX_W == 64: single 4 KB groupshared buffer + compile-time unrolled
+// - For CYNNL_COOP_MAX_W == 64: single 4.5 KB groupshared buffer (rows padded by 8 halves) + compile-time unrolled
 //   4-tile register accumulators (zero dynamic CoopMat array indexing, 12+ warps/SM!).
 // - For CYNNL_COOP_MAX_W == 128: ping-pong 16 KB groupshared (zero register pressure).
 // Pure cross-vendor KHR (zero NV-only cooperative matrix conversions).
@@ -55,13 +55,17 @@ struct CoopMatPC {
     uint needDEncoded;
     uint splitK;
     uint indirectCountOffsetU32;
-    uint pad0;
+    uint layerStrideSamples; // rows per layer plane in the activation caches (>= maxSamples, 32-aligned)
     float lossEpsilon;
     float huberDelta;
-    float lossScale;
+    uint deterministic;      // 1: write partials to gPartials (optim_ordered_reduce), no float atomics
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
+    uint actStride;          // halves per sample row: max(hidden, align16(outputDim), 16)
+    float gradScale;         // CYNNL_LOSS_EXTERNAL only: scale applied to the host-supplied dL/dOut
+    uint partialStride;      // deterministic mode: floats per split-K slice
+    uint lossSlots;          // deterministic mode: loss partial slots before the first slice
 };
 
 [[vk::push_constant]]
@@ -84,21 +88,41 @@ ConstantBuffer<CoopMatPC> pc;
 #endif
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint>       gLossAccumU32;
 [[vk::binding(12, 0)]] StructuredBuffer<uint>         gIndirectCount;
+[[vk::binding(13, 0)]] RWStructuredBuffer<float>      gPartials; // deterministic mode only
 
 #if CYNNL_COOP_MAX_W <= 64
-// Single 4 KB buffer -> 12+ warps/SM on RTX 3090!
-groupshared half sBuf[32 * 64];
+// Single 4.5 KB buffer (32 rows x (64 + 8) halves) -> 12+ warps/SM on RTX 3090!
+groupshared half sBuf[32 * 72];
 #else
 // Ping-pong 16 KB for width 128 (zero register spill)
 groupshared half sPing[32 * 128];
 groupshared half sPong[32 * 128];
 #endif
 
-uint actHalfStride() {
-    return max(pc.hiddenWidth, 16u);
+// Groupshared row stride: +8 halves (16 B) per row so consecutive rows start 4 banks apart; the
+// 16x16 CoopMat loads/stores and the per-lane row accesses no longer pile onto the same banks.
+// 64-wide variant: 32 x 72 halves (4.5 KB). 128-wide variant: the 2 x 8 KB ping-pong already fills
+// the 16 KB Vulkan minimum, so rows are padded only while they still fit in 128 halves.
+static const uint kSharedRowPad = 8u;
+#if CYNNL_COOP_MAX_W <= 64
+static const uint kSharedRowCap = 72u;
+#else
+static const uint kSharedRowCap = 128u;
+#endif
+
+uint sharedRowStride(uint rowHalves) {
+    return (rowHalves + kSharedRowPad <= kSharedRowCap) ? (rowHalves + kSharedRowPad) : rowHalves;
 }
 
-void addMlpGrad(uint idx, float delta) {
+uint actHalfStride() {
+    return pc.actStride;
+}
+
+void addMlpGrad(uint idx, float delta, uint split) {
+    if (pc.deterministic != 0u) {
+        gPartials[pc.lossSlots + split * pc.partialStride + (idx - pc.netMlpParamOffset)] = delta;
+        return;
+    }
     if (delta == 0.0) return;
 #ifdef CYNNL_USE_HW_FLOAT_ATOMIC
     InterlockedAdd(gMlpGrads[idx], delta);
@@ -179,13 +203,13 @@ public void mainInferCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThread
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
 
     uint lane = ltid.x;
-    uint stride = max(pc.paddedInputDim, actHalfStride());
+    uint stride = sharedRowStride(max(pc.paddedInputDim, actHalfStride()));
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -306,15 +330,15 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
 
     uint lane = ltid.x;
     uint aStride = actHalfStride();
-    uint stride = max(pc.paddedInputDim, aStride);
-    uint layerPlane = pc.maxSamples * aStride;
+    uint stride = sharedRowStride(max(pc.paddedInputDim, aStride));
+    uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -330,7 +354,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
         float v = (s < count && col < pc.inputDim) ? gEncodedIn[s * pc.inputDim + col] : 0.0;
         half hv = half(v);
         sBuf[row * stride + col] = hv;
-        if (s < pc.maxSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
+        if (s < pc.layerStrideSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -352,10 +376,13 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
             half hPre = half(pre);
             half hPost = half(post);
             sBuf[sIdx] = hPost;
-            if (s < pc.maxSamples) {
+            if (s < pc.layerStrideSamples) {
                 uint cacheIdx = l * layerPlane + s * aStride + col;
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
+            }
+            if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers && s < count && col < m.outDim) {
+                gOutputsOrDEnc[s * pc.outputDim + col] = float(hPost); // split train API: forward outputs
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -369,7 +396,7 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
         float v = (s < count && col < pc.inputDim) ? gEncodedIn[s * pc.inputDim + col] : 0.0;
         half hv = half(v);
         sPing[row * stride + col] = hv;
-        if (s < pc.maxSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
+        if (s < pc.layerStrideSamples) gEncodedHalf[s * pc.paddedInputDim + col] = hv;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -414,10 +441,13 @@ public void mainTrainForwardCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_Grou
             half hPost = half(post);
             if (pingIsSrc) sPong[sIdx] = hPost;
             else           sPing[sIdx] = hPost;
-            if (s < pc.maxSamples) {
+            if (s < pc.layerStrideSamples) {
                 uint cacheIdx = l * layerPlane + s * aStride + col;
                 gPreActsHalf[cacheIdx] = hPre;
                 gPostActsHalf[cacheIdx] = hPost;
+            }
+            if (pc.lossType == CYNNL_LOSS_EXTERNAL && l + 1u == pc.numLayers && s < count && col < m.outDim) {
+                gOutputsOrDEnc[s * pc.outputDim + col] = float(hPost); // split train API: forward outputs
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -435,15 +465,15 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
 
     uint lane = ltid.x;
     uint aStride = actHalfStride();
-    uint stride = max(pc.paddedInputDim, aStride);
-    uint layerPlane = pc.maxSamples * aStride;
+    uint stride = sharedRowStride(max(pc.paddedInputDim, aStride));
+    uint layerPlane = pc.layerStrideSamples * aStride;
 
     CynnlActivationParams ap;
     ap.leakyAlpha = pc.leakyAlpha;
@@ -457,7 +487,8 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 
     float sampleLoss = 0.0;
     float invN = (count > 0u) ? (1.0 / float(count * pc.outputDim)) : 0.0;
-    float gradNorm = invN * pc.lossScale;
+    float stateScale = asfloat(gLossAccumU32[CYNNL_TRAIN_STATE_LOSS_SCALE]);
+    float gradNorm = invN * stateScale;
 
     for (uint o = 0u; o < lastMeta.paddedOut; ++o) {
         float dPre = 0.0;
@@ -494,6 +525,9 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 dOut = (sgn / denom) * gradNorm;
                 break;
             }
+            case CYNNL_LOSS_EXTERNAL:
+                dOut = t * pc.gradScale * stateScale; // t = host dL/dOut
+                break;
             case CYNNL_LOSS_HUBER: {
                 float absD = abs(diff);
                 if (absD <= pc.huberDelta) {
@@ -519,14 +553,16 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 #else
         sPing[lane * stride + o] = hDPre;
 #endif
-        if (s < pc.maxSamples) {
+        if (s < pc.layerStrideSamples) {
             gDPreActsHalf[lastLayer * layerPlane + s * aStride + o] = hDPre;
         }
     }
 
     float warpLoss = WaveActiveSum(sampleLoss);
-    if (lane == 0u && warpLoss != 0.0) {
-        cynnlAtomicAddFloat(gLossAccumU32, 0u, warpLoss);
+    if (pc.deterministic != 0u) {
+        if (lane == 0u) gPartials[cynnlLinearGroupIndex(gid)] = warpLoss;
+    } else if (lane == 0u && warpLoss != 0.0) {
+        cynnlAtomicAddFloat(gLossAccumU32, CYNNL_TRAIN_STATE_LOSS, warpLoss);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -556,7 +592,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 }
                 half hDPre = half(dPrePrev);
                 sBuf[sIdx] = hDPre;
-                if (smpl < pc.maxSamples) {
+                if (smpl < pc.layerStrideSamples) {
                     gDPreActsHalf[prevL * layerPlane + smpl * aStride + col] = hDPre;
                 }
             }
@@ -623,7 +659,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
                 half hDPre = half(dPrePrev);
                 if (pingIsSrc) sPong[sIdx] = hDPre;
                 else           sPing[sIdx] = hDPre;
-                if (smpl < pc.maxSamples) {
+                if (smpl < pc.layerStrideSamples) {
                     gDPreActsHalf[prevL * layerPlane + smpl * aStride + col] = hDPre;
                 }
             }
@@ -653,7 +689,7 @@ public void mainTrainBackwardDxCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
 // ===========================================================================
 groupshared float sDwTileF32[256];
 
-void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, uint lane) {
+void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, uint lane, uint split) {
     GroupMemoryBarrierWithGroupSync();
     for (uint idx = lane; idx < 256u; idx += 32u) {
         uint r = idx >> 4u;
@@ -661,7 +697,7 @@ void flushDwSharedTile(uint nOff, uint kOff, CoopLayerMeta m, uint wGradBase, ui
         uint globalR = nOff + r;
         uint globalC = kOff + c;
         if (globalR < m.outDim && globalC < m.inDim) {
-            addMlpGrad(wGradBase + globalR * m.inDim + globalC, sDwTileF32[idx]);
+            addMlpGrad(wGradBase + globalR * m.inDim + globalC, sDwTileF32[idx], split);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -699,7 +735,7 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     }
 
     uint aStride = actHalfStride();
-    uint layerPlane = pc.maxSamples * aStride;
+    uint layerPlane = pc.layerStrideSamples * aStride;
     uint dPreLayerBase = layerIdx * layerPlane;
     uint inLayerBase = (layerIdx > 0u) ? ((layerIdx - 1u) * layerPlane) : 0u;
     uint inStride = (layerIdx > 0u) ? aStride : pc.paddedInputDim;
@@ -737,17 +773,17 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
     uint lane = ltid.x;
     uint wGradBase = pc.netMlpParamOffset + m.srcWeightOffset;
     c00.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-    flushDwSharedTile(nBase, kBase, m, wGradBase, lane);
+    flushDwSharedTile(nBase, kBase, m, wGradBase, lane, splitIdx);
     if (hasK1) {
         c01.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-        flushDwSharedTile(nBase, kBase + 16u, m, wGradBase, lane);
+        flushDwSharedTile(nBase, kBase + 16u, m, wGradBase, lane, splitIdx);
     }
     if (hasN1) {
         c10.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-        flushDwSharedTile(nBase + 16u, kBase, m, wGradBase, lane);
+        flushDwSharedTile(nBase + 16u, kBase, m, wGradBase, lane, splitIdx);
         if (hasK1) {
             c11.Store<CoopMatMatrixLayout.RowMajor>(sDwTileF32, 0u, 16u);
-            flushDwSharedTile(nBase + 16u, kBase + 16u, m, wGradBase, lane);
+            flushDwSharedTile(nBase + 16u, kBase + 16u, m, wGradBase, lane, splitIdx);
         }
     }
 
@@ -761,7 +797,7 @@ public void mainTrainBackwardDwCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_G
             for (uint s = sStart; s < sEnd; ++s) {
                 sumB += float(gDPreActsHalf[dPreLayerBase + s * aStride + globalR]);
             }
-            addMlpGrad(pc.netMlpParamOffset + m.srcBiasOffset + globalR, sumB);
+            addMlpGrad(pc.netMlpParamOffset + m.srcBiasOffset + globalR, sumB, splitIdx);
         }
     }
 }

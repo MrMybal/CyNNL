@@ -3,11 +3,21 @@
 
 #include "cynnl/core/serializer.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <string>
+#include <system_error>
 
 namespace cynnl {
+
+// The .cynnl format stores every integer and float in little-endian byte order and this
+// implementation reads/writes them with memcpy. A big-endian port needs explicit byte swaps.
+static_assert(std::endian::native == std::endian::little,
+              "CyNNL .cynnl (de)serialization requires a little-endian host");
 
 namespace {
 
@@ -59,13 +69,14 @@ public:
     }
 
     template <typename T>
-    bool readVec(std::vector<T>& out, size_t count) {
+    bool readVec(std::vector<T>& out, uint64_t count) {
         static_assert(std::is_trivially_copyable_v<T>);
-        const size_t byteCount = count * sizeof(T);
-        if (pos_ + byteCount > data_.size()) {
+        // Bound check before any allocation (count may come from an untrusted file)
+        if (count > remaining() / sizeof(T)) {
             return false;
         }
-        out.resize(count);
+        const size_t byteCount = static_cast<size_t>(count) * sizeof(T);
+        out.resize(static_cast<size_t>(count));
         if (byteCount > 0u) {
             std::memcpy(out.data(), data_.data() + pos_, byteCount);
             pos_ += byteCount;
@@ -74,6 +85,7 @@ public:
     }
 
     [[nodiscard]] size_t remaining() const noexcept { return data_.size() - pos_; }
+    [[nodiscard]] bool atEnd() const noexcept { return pos_ == data_.size(); }
 
 private:
     std::span<const uint8_t> data_;
@@ -111,6 +123,9 @@ bool readEncodingConfig(ByteReader& r, EncodingConfig& cfg, uint32_t depth = 0) 
     if (!r.readPod(typeU8) || !r.readPod(incId) || !r.readPod(normIn) || !r.readPod(align16)) {
         return false;
     }
+    if (typeU8 > static_cast<uint8_t>(EncodingType::Composite) || incId > 1u || normIn > 1u || align16 > 1u) {
+        return false;
+    }
     cfg.type = static_cast<EncodingType>(typeU8);
     cfg.includeIdentity = (incId != 0u);
     cfg.normalizeInput = (normIn != 0u);
@@ -124,7 +139,7 @@ bool readEncodingConfig(ByteReader& r, EncodingConfig& cfg, uint32_t depth = 0) 
     }
 
     uint32_t sliceCount = 0;
-    if (!r.readPod(sliceCount) || sliceCount > 64u) {
+    if (!r.readPod(sliceCount) || sliceCount > kMaxCompositeSlices) {
         return false;
     }
     cfg.slices.resize(sliceCount);
@@ -156,9 +171,52 @@ bool tagEquals(const char a[4], const char b[4]) noexcept {
     return std::memcmp(a, b, 4) == 0;
 }
 
-} // namespace
+constexpr uint32_t kKnownSaveFlags = static_cast<uint32_t>(SaveFlags::FullWithOptim);
 
-Result<std::vector<uint8_t>> serializeNetwork(const CpuNetwork& network, SaveFlags flags) {
+// Every section tag a version-1 writer can emit, in writer order.
+constexpr char kKnownTags[][4] = {
+    {'M', 'E', 'T', 'A'}, {'E', 'N', 'C', 'D'}, {'M', 'L', 'P', 'C'}, {'W', '3', '2', 'M'},
+    {'W', '1', '6', 'I'}, {'W', '8', 'Q', 'T'}, {'W', 'E', 'M', 'A'}, {'E', 'P', 'R', 'M'},
+    {'E', 'E', 'M', 'A'}, {'O', 'P', 'T', 'M'}};
+constexpr size_t kKnownTagCount = sizeof(kKnownTags) / sizeof(kKnownTags[0]);
+
+int knownTagIndex(const char tag[4]) noexcept {
+    for (size_t i = 0; i < kKnownTagCount; ++i) {
+        if (tagEquals(tag, kKnownTags[i])) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::string pathText(const std::filesystem::path& p) {
+    try {
+        return p.string();
+    } catch (...) {
+        return "<unprintable path>";
+    }
+}
+
+Status checkSaveFlags(const CpuNetwork& network, SaveFlags flags) {
+    const uint32_t bits = static_cast<uint32_t>(flags);
+    if ((bits & ~kKnownSaveFlags) != 0u) {
+        return Status::error(StatusCode::InvalidArgument, "SaveFlags contains unknown bits");
+    }
+    if (!hasFlag(flags, SaveFlags::Fp32Weights) && !hasFlag(flags, SaveFlags::Fp16Weights)) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "SaveFlags must include Fp32Weights or Fp16Weights (file could not be reloaded)");
+    }
+    if (network.encParamsPerNetwork() > 0 && !hasFlag(flags, SaveFlags::EncodingParams)) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "SaveFlags must include EncodingParams for an encoding with trainable parameters");
+    }
+    return Status::success();
+}
+
+Result<std::vector<uint8_t>> serializeNetworkImpl(const CpuNetwork& network, SaveFlags flags) {
+    if (auto st = checkSaveFlags(network, flags); !st.ok()) {
+        return st;
+    }
     const auto& cfg = network.config();
     std::vector<PendingSection> sections;
 
@@ -332,30 +390,61 @@ Result<std::vector<uint8_t>> serializeNetwork(const CpuNetwork& network, SaveFla
     return out;
 }
 
-Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
+
+Status formatError(std::string msg) {
+    return Status::error(StatusCode::InvalidFormat, std::move(msg));
+}
+
+bool allZero(const uint8_t* p, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct OptimExpectation {
+    uint64_t mSize = 0;
+    uint64_t vSize = 0;
+};
+
+Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
+    // ---------------------------------------------------------------------
+    // 1. Header
+    // ---------------------------------------------------------------------
     if (bytes.size() < sizeof(CynnlFileHeader)) {
-        return Status::error(StatusCode::InvalidFormat, "File smaller than .cynnl header");
+        return formatError("File smaller than .cynnl header");
     }
 
     CynnlFileHeader hdr{};
     std::memcpy(&hdr, bytes.data(), sizeof(CynnlFileHeader));
 
     if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0) {
-        return Status::error(StatusCode::InvalidFormat, "Invalid .cynnl magic bytes");
+        return formatError("Invalid .cynnl magic bytes");
     }
+    // The format carries a single version number (no major/minor split): any layout change
+    // bumps it, so readers require strict equality.
     if (hdr.formatVersion != kCynnlFormatVersion) {
         return Status::error(StatusCode::Unsupported, "Unsupported .cynnl format version");
     }
     if (hdr.headerSize != sizeof(CynnlFileHeader)) {
-        return Status::error(StatusCode::InvalidFormat, "Unexpected .cynnl headerSize");
+        return formatError("Unexpected .cynnl headerSize");
     }
     if (hdr.totalFileSize != bytes.size()) {
-        return Status::error(StatusCode::InvalidFormat, "File size mismatch in .cynnl header");
+        return formatError("File size mismatch in .cynnl header");
     }
 
     const uint32_t expectedHdrCrc = crc32(bytes.subspan(0, offsetof(CynnlFileHeader, headerCrc32)));
     if (expectedHdrCrc != hdr.headerCrc32) {
         return Status::error(StatusCode::ChecksumMismatch, "Header CRC32 mismatch");
+    }
+    // Every writer zero-fills the reserved bytes (they are not covered by the header CRC).
+    if (!allZero(hdr.reserved, sizeof(hdr.reserved))) {
+        return formatError("Non-zero reserved bytes in .cynnl header");
+    }
+    if ((hdr.flags & ~kKnownSaveFlags) != 0u) {
+        return formatError("Unknown flag bits in .cynnl header");
     }
 
     const uint32_t expectedPayloadCrc = crc32(bytes.subspan(sizeof(CynnlFileHeader)));
@@ -363,44 +452,88 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
         return Status::error(StatusCode::ChecksumMismatch, "Payload CRC32 mismatch");
     }
 
+    // ---------------------------------------------------------------------
+    // 2. Section table: bounds, alignment, duplicates, overlap, CRC
+    // ---------------------------------------------------------------------
+    if (hdr.sectionCount > kKnownTagCount) {
+        return formatError("Too many sections in .cynnl file");
+    }
     const uint64_t tableEnd = sizeof(CynnlFileHeader) +
                               static_cast<uint64_t>(hdr.sectionCount) * sizeof(CynnlSectionEntry);
     if (tableEnd > bytes.size()) {
-        return Status::error(StatusCode::InvalidFormat, "Truncated section table");
+        return formatError("Truncated section table");
     }
 
-    std::vector<CynnlSectionEntry> entries(hdr.sectionCount);
+    CynnlSectionEntry entries[kKnownTagCount]{};
     if (hdr.sectionCount > 0u) {
-        std::memcpy(entries.data(), bytes.data() + sizeof(CynnlFileHeader),
+        std::memcpy(entries, bytes.data() + sizeof(CynnlFileHeader),
                     static_cast<size_t>(hdr.sectionCount) * sizeof(CynnlSectionEntry));
     }
 
-    auto findSection = [&](const char tag[4]) -> Result<std::span<const uint8_t>> {
-        for (const auto& e : entries) {
-            if (tagEquals(e.tag, tag)) {
-                if (e.offset + e.byteSize > bytes.size()) {
-                    return Status::error(StatusCode::InvalidFormat, "Section out of bounds");
-                }
-                auto slice = bytes.subspan(static_cast<size_t>(e.offset), static_cast<size_t>(e.byteSize));
-                if (crc32(slice) != e.crc32) {
-                    return Status::error(StatusCode::ChecksumMismatch,
-                                         std::string("Section CRC32 mismatch: ") + std::string(tag, 4));
-                }
-                return slice;
+    const uint64_t fileSize = bytes.size();
+    std::span<const uint8_t> sectionData[kKnownTagCount]{};
+    bool present[kKnownTagCount]{};
+    for (uint32_t i = 0; i < hdr.sectionCount; ++i) {
+        const auto& e = entries[i];
+        const std::string tagName(e.tag, 4);
+        const int idx = knownTagIndex(e.tag);
+        if (idx < 0) {
+            return formatError("Unknown section tag");
+        }
+        if (present[idx]) {
+            return formatError("Duplicate section: " + tagName);
+        }
+        if (e.flags != 0u || e.reserved != 0u) {
+            return formatError("Non-zero reserved fields in section entry: " + tagName);
+        }
+        if (e.offset > fileSize || e.byteSize > fileSize - e.offset) {
+            return formatError("Section out of bounds: " + tagName);
+        }
+        if (e.offset < tableEnd) {
+            return formatError("Section overlaps the header or section table: " + tagName);
+        }
+        if ((e.offset % kCynnlSectionAlignment) != 0u) {
+            return formatError("Misaligned section offset: " + tagName);
+        }
+        auto slice = bytes.subspan(static_cast<size_t>(e.offset), static_cast<size_t>(e.byteSize));
+        if (crc32(slice) != e.crc32) {
+            return Status::error(StatusCode::ChecksumMismatch, "Section CRC32 mismatch: " + tagName);
+        }
+        present[idx] = true;
+        sectionData[idx] = slice;
+    }
+
+    // Sections must not overlap each other (sort by offset, compare neighbours).
+    {
+        uint32_t order[kKnownTagCount]{};
+        for (uint32_t i = 0; i < hdr.sectionCount; ++i) {
+            order[i] = i;
+        }
+        std::sort(order, order + hdr.sectionCount,
+                  [&](uint32_t a, uint32_t b) { return entries[a].offset < entries[b].offset; });
+        for (uint32_t k = 1; k < hdr.sectionCount; ++k) {
+            const auto& prev = entries[order[k - 1u]];
+            const auto& cur = entries[order[k]];
+            if (prev.offset + prev.byteSize > cur.offset) { // both terms <= fileSize: no overflow
+                return formatError("Overlapping sections in .cynnl file");
             }
         }
-        return Status::error(StatusCode::InvalidFormat,
-                             std::string("Missing section: ") + std::string(tag, 4));
-    };
+    }
 
+    enum Tag : size_t { META = 0, ENCD, MLPC, W32M, W16I, W8QT, WEMA, EPRM, EEMA, OPTM };
+    for (size_t required : {META, ENCD, MLPC}) {
+        if (!present[required]) {
+            return formatError("Missing section: " + std::string(kKnownTags[required], 4));
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Configuration sections (META, ENCD, MLPC)
+    // ---------------------------------------------------------------------
     NetworkConfig cfg;
-
-    // 1. META
     uint32_t fileInDim = 0, fileEncDim = 0, fileOutDim = 0;
     {
-        auto sec = findSection("META");
-        if (!sec.ok()) return sec.status();
-        ByteReader r(sec.value());
+        ByteReader r(sectionData[META]);
         uint8_t lossU8 = 0, emaEn = 0, emaWarmup = 0, optU8 = 0, dynLs = 0, pad8 = 0;
         uint16_t pad16 = 0;
         if (!r.readPod(cfg.networkCount) || !r.readPod(fileInDim) || !r.readPod(fileEncDim) ||
@@ -411,8 +544,15 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
             !r.readPod(cfg.optimizer.beta1) || !r.readPod(cfg.optimizer.beta2) ||
             !r.readPod(cfg.optimizer.epsilon) || !r.readPod(cfg.optimizer.momentum) ||
             !r.readPod(cfg.optimizer.weightDecay) || !r.readPod(cfg.optimizer.lossScale) ||
-            !r.readPod(dynLs) || !r.readPod(pad8) || !r.readPod(pad16)) {
-            return Status::error(StatusCode::InvalidFormat, "Malformed META section");
+            !r.readPod(dynLs) || !r.readPod(pad8) || !r.readPod(pad16) || !r.atEnd()) {
+            return formatError("Malformed META section");
+        }
+        if (emaEn > 1u || emaWarmup > 1u || dynLs > 1u || pad8 != 0u || pad16 != 0u) {
+            return formatError("Malformed META section");
+        }
+        if (lossU8 > static_cast<uint8_t>(LossType::External) ||
+            optU8 > static_cast<uint8_t>(OptimizerType::Adam)) {
+            return formatError("Invalid enum value in META section");
         }
         cfg.loss = static_cast<LossType>(lossU8);
         cfg.ema.enabled = (emaEn != 0u);
@@ -420,22 +560,14 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
         cfg.optimizer.type = static_cast<OptimizerType>(optU8);
         cfg.optimizer.dynamicLossScale = (dynLs != 0u);
     }
-
-    // 2. ENCD
     {
-        auto sec = findSection("ENCD");
-        if (!sec.ok()) return sec.status();
-        ByteReader r(sec.value());
-        if (!readEncodingConfig(r, cfg.encoding)) {
-            return Status::error(StatusCode::InvalidFormat, "Malformed ENCD section");
+        ByteReader r(sectionData[ENCD]);
+        if (!readEncodingConfig(r, cfg.encoding) || !r.atEnd()) {
+            return formatError("Malformed ENCD section");
         }
     }
-
-    // 3. MLPC
     {
-        auto sec = findSection("MLPC");
-        if (!sec.ok()) return sec.status();
-        ByteReader r(sec.value());
+        ByteReader r(sectionData[MLPC]);
         uint8_t hAct = 0, oAct = 0, useBias = 0, qatEn = 0, qatAct = 0, pad8 = 0;
         uint16_t pad16 = 0;
         if (!r.readPod(cfg.mlp.hiddenWidth) || !r.readPod(cfg.mlp.hiddenLayers) ||
@@ -443,8 +575,14 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
             !r.readPod(useBias) || !r.readPod(qatEn) || !r.readPod(qatAct) ||
             !r.readPod(pad8) || !r.readPod(pad16) ||
             !r.readPod(cfg.mlp.leakyReluAlpha) || !r.readPod(cfg.mlp.softplusBeta) ||
-            !r.readPod(cfg.mlp.safeExpMaxLog)) {
-            return Status::error(StatusCode::InvalidFormat, "Malformed MLPC section");
+            !r.readPod(cfg.mlp.safeExpMaxLog) || !r.atEnd()) {
+            return formatError("Malformed MLPC section");
+        }
+        if (useBias > 1u || qatEn > 1u || qatAct > 1u || pad8 != 0u || pad16 != 0u) {
+            return formatError("Malformed MLPC section");
+        }
+        if (hAct > static_cast<uint8_t>(Activation::SafeExp) || oAct > static_cast<uint8_t>(Activation::SafeExp)) {
+            return formatError("Invalid activation in MLPC section");
         }
         cfg.mlp.hiddenActivation = static_cast<Activation>(hAct);
         cfg.mlp.outputActivation = static_cast<Activation>(oAct);
@@ -453,111 +591,181 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
         cfg.qat.quantizeHiddenActivations = (qatAct != 0u);
     }
 
+    if (auto st = validateNetworkConfig(cfg); !st.ok()) {
+        return Status::error(st.code, "Invalid network configuration in .cynnl file: " + st.message);
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Expected sizes, computed without allocating any parameter storage
+    // ---------------------------------------------------------------------
+    auto encRes = createEncoding(cfg.encoding);
+    if (!encRes.ok()) {
+        return encRes.status();
+    }
+    const auto& enc = *encRes.value();
+    auto mlpRes = CpuMlp::create(enc.outputDim(), cfg.mlp, cfg.networkCount);
+    if (!mlpRes.ok()) {
+        return mlpRes.status();
+    }
+    const auto& mlp = mlpRes.value();
+
+    if (enc.inputDim() != fileInDim || enc.outputDim() != fileEncDim || mlp.outputDim() != fileOutDim) {
+        return formatError("Dimensions in META do not match topology");
+    }
+
+    const uint64_t nets = cfg.networkCount;
+    const uint64_t mlpPerNet = mlp.paramsPerNetwork();
+    const uint64_t encPerNet = enc.paramCount();
+    const uint64_t mlpCount = mlpPerNet * nets;
+    const uint64_t encCount = encPerNet * nets;
+
+    // Header flags must describe exactly the sections that are present.
+    const SaveFlags flags = static_cast<SaveFlags>(hdr.flags);
+    const bool emaOn = cfg.ema.enabled;
+    const bool hasEnc = encPerNet > 0u;
+    struct Expect { size_t tag; bool expected; };
+    const Expect expectations[] = {
+        {W32M, hasFlag(flags, SaveFlags::Fp32Weights)},
+        {W16I, hasFlag(flags, SaveFlags::Fp16Weights)},
+        {W8QT, hasFlag(flags, SaveFlags::Int8Weights)},
+        {WEMA, hasFlag(flags, SaveFlags::EmaWeights) && emaOn},
+        {EPRM, hasFlag(flags, SaveFlags::EncodingParams) && hasEnc},
+        {EEMA, hasFlag(flags, SaveFlags::EncodingParams) && hasFlag(flags, SaveFlags::EmaWeights) && emaOn && hasEnc},
+        {OPTM, hasFlag(flags, SaveFlags::OptimizerState)},
+    };
+    for (const auto& ex : expectations) {
+        if (present[ex.tag] != ex.expected) {
+            return formatError(std::string(ex.expected ? "Missing section: " : "Unexpected section: ") +
+                               std::string(kKnownTags[ex.tag], 4) + " (header flags mismatch)");
+        }
+    }
+    if (!present[W32M] && !present[W16I]) {
+        return formatError("Missing section: W32M or W16I (no MLP weights)");
+    }
+    if (hasEnc && !present[EPRM]) {
+        return formatError("Missing section: EPRM (encoding has trainable parameters)");
+    }
+
+    auto checkSize = [&](size_t tag, uint64_t count, uint64_t elemSize) -> Status {
+        if (present[tag] && sectionData[tag].size() != count * elemSize) { // count <= 2^32: no overflow
+            return formatError(std::string(kKnownTags[tag], 4) + " byte size mismatch");
+        }
+        return Status::success();
+    };
+    for (auto st : {checkSize(W32M, mlpCount, 4), checkSize(W16I, mlpCount, 2), checkSize(WEMA, mlpCount, 4),
+                    checkSize(EPRM, encCount, 4), checkSize(EEMA, encCount, 4)}) {
+        if (!st.ok()) {
+            return st;
+        }
+    }
+
+    if (present[W8QT]) {
+        uint64_t wPerNet = 0, sPerNet = 0, bPerNet = 0;
+        for (const auto& lay : mlp.layers()) {
+            wPerNet += static_cast<uint64_t>(lay.outDim) * lay.inDim;
+            sPerNet += lay.outDim;
+            bPerNet += cfg.mlp.useBias ? lay.outDim : 0u;
+        }
+        ByteReader r(sectionData[W8QT]);
+        uint32_t fw = 0, fs = 0, fb = 0, pad = 0;
+        if (!r.readPod(fw) || !r.readPod(fs) || !r.readPod(fb) || !r.readPod(pad) ||
+            fw != wPerNet || fs != sPerNet || fb != bPerNet || pad != 0u ||
+            r.remaining() != nets * (wPerNet + 4u * sPerNet + 4u * bPerNet)) {
+            return formatError("W8QT layout does not match topology");
+        }
+    }
+
+    // OPTM: parse into temporaries with exact size expectations (validated before allocation).
+    std::vector<OptimizerState> mlpOptim;
+    std::vector<OptimizerState> encOptim;
+    if (present[OPTM]) {
+        const bool adam = cfg.optimizer.type == OptimizerType::Adam;
+        ByteReader r(sectionData[OPTM]);
+        auto readOptimVec = [&](std::vector<OptimizerState>& vec, OptimExpectation ex) -> bool {
+            uint32_t count = 0;
+            if (!r.readPod(count) || count != nets) {
+                return false;
+            }
+            vec.resize(count);
+            for (auto& st : vec) {
+                uint64_t mSize = 0, vSize = 0;
+                if (!r.readPod(st.step) || !r.readPod(st.currentLossScale) ||
+                    !r.readPod(st.goodStepsSinceOverflow) || !r.readPod(mSize) || !r.readPod(vSize)) {
+                    return false;
+                }
+                if (mSize != ex.mSize || vSize != ex.vSize ||
+                    !std::isfinite(st.currentLossScale) || !(st.currentLossScale > 0.0f)) {
+                    return false;
+                }
+                if (!r.readVec(st.m, mSize) || !r.readVec(st.v, vSize)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!readOptimVec(mlpOptim, {mlpPerNet, adam ? mlpPerNet : 0u}) ||
+            !readOptimVec(encOptim, {encPerNet, (adam && hasEnc) ? encPerNet : 0u}) || !r.atEnd()) {
+            return formatError("Malformed OPTM section");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 5. Build the network and restore parameters
+    // ---------------------------------------------------------------------
     auto netRes = CpuNetwork::create(cfg);
     if (!netRes.ok()) {
         return netRes.status();
     }
     CpuNetwork net = std::move(netRes.value());
 
-    if (net.inputDim() != fileInDim || net.encodedDim() != fileEncDim || net.outputDim() != fileOutDim) {
-        return Status::error(StatusCode::InvalidFormat, "Dimensions in META do not match topology");
-    }
-
-    // 4. Restore MLP weights (prefer W32M, fallback to W16I)
-    const size_t expectedMlpCount = net.mlpMasterParams().size();
-    auto w32 = findSection("W32M");
-    if (w32.ok()) {
-        if (w32.value().size() != expectedMlpCount * sizeof(float)) {
-            return Status::error(StatusCode::InvalidFormat, "W32M byte size mismatch");
-        }
-        std::memcpy(net.mlpMasterParams().data(), w32.value().data(), w32.value().size());
-        net.mlpEmaParams() = net.mlpMasterParams();
-    } else if (w32.status().code == StatusCode::ChecksumMismatch) {
-        return w32.status();
+    auto& master = net.mlpMasterParams();
+    if (present[W32M]) {
+        std::memcpy(master.data(), sectionData[W32M].data(), sectionData[W32M].size());
     } else {
-        auto w16 = findSection("W16I");
-        if (!w16.ok()) {
-            return w16.status();
-        }
-        if (w16.value().size() != expectedMlpCount * sizeof(uint16_t)) {
-            return Status::error(StatusCode::InvalidFormat, "W16I byte size mismatch");
-        }
-        std::vector<uint16_t> tmp(expectedMlpCount);
-        std::memcpy(tmp.data(), w16.value().data(), w16.value().size());
-        halfToFloatBuffer(tmp, net.mlpMasterParams());
-        net.mlpEmaParams() = net.mlpMasterParams();
+        std::vector<uint16_t> tmp(static_cast<size_t>(mlpCount));
+        std::memcpy(tmp.data(), sectionData[W16I].data(), sectionData[W16I].size());
+        halfToFloatBuffer(tmp, master);
+    }
+    net.mlpEmaParams() = master;
+    if (present[WEMA]) {
+        std::memcpy(net.mlpEmaParams().data(), sectionData[WEMA].data(), sectionData[WEMA].size());
     }
 
-    // Verify optional W16I / W8QT CRC even if W32M was loaded
-    if (auto w16 = findSection("W16I"); !w16.ok() && w16.status().code == StatusCode::ChecksumMismatch) {
-        return w16.status();
-    }
-    if (auto w8 = findSection("W8QT"); !w8.ok() && w8.status().code == StatusCode::ChecksumMismatch) {
-        return w8.status();
-    }
-
-    // 5. WEMA
-    if (auto wema = findSection("WEMA"); wema.ok()) {
-        if (wema.value().size() != expectedMlpCount * sizeof(float)) {
-            return Status::error(StatusCode::InvalidFormat, "WEMA byte size mismatch");
-        }
-        std::memcpy(net.mlpEmaParams().data(), wema.value().data(), wema.value().size());
-    } else if (wema.status().code == StatusCode::ChecksumMismatch) {
-        return wema.status();
-    }
-
-    // 6. EPRM / EEMA
-    if (net.encParamsPerNetwork() > 0) {
-        const size_t expectedEncCount = net.encMasterParams().size();
-        if (auto eprm = findSection("EPRM"); eprm.ok()) {
-            if (eprm.value().size() != expectedEncCount * sizeof(float)) {
-                return Status::error(StatusCode::InvalidFormat, "EPRM byte size mismatch");
-            }
-            std::memcpy(net.encMasterParams().data(), eprm.value().data(), eprm.value().size());
-            net.encEmaParams() = net.encMasterParams();
-        } else if (eprm.status().code == StatusCode::ChecksumMismatch) {
-            return eprm.status();
-        }
-
-        if (auto eema = findSection("EEMA"); eema.ok()) {
-            if (eema.value().size() != expectedEncCount * sizeof(float)) {
-                return Status::error(StatusCode::InvalidFormat, "EEMA byte size mismatch");
-            }
-            std::memcpy(net.encEmaParams().data(), eema.value().data(), eema.value().size());
-        } else if (eema.status().code == StatusCode::ChecksumMismatch) {
-            return eema.status();
+    if (hasEnc) {
+        std::memcpy(net.encMasterParams().data(), sectionData[EPRM].data(), sectionData[EPRM].size());
+        net.encEmaParams() = net.encMasterParams();
+        if (present[EEMA]) {
+            std::memcpy(net.encEmaParams().data(), sectionData[EEMA].data(), sectionData[EEMA].size());
         }
     }
 
-    // 7. OPTM
-    if (auto optm = findSection("OPTM"); optm.ok()) {
-        ByteReader r(optm.value());
-        auto readOptimVec = [&](std::vector<OptimizerState>& vec) -> bool {
-            uint32_t count = 0;
-            if (!r.readPod(count) || count != vec.size()) {
-                return false;
-            }
-            for (uint32_t i = 0; i < count; ++i) {
-                uint64_t mSize = 0, vSize = 0;
-                if (!r.readPod(vec[i].step) || !r.readPod(vec[i].currentLossScale) ||
-                    !r.readPod(vec[i].goodStepsSinceOverflow) ||
-                    !r.readPod(mSize) || !r.readPod(vSize) ||
-                    !r.readVec(vec[i].m, static_cast<size_t>(mSize)) ||
-                    !r.readVec(vec[i].v, static_cast<size_t>(vSize))) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (!readOptimVec(net.mlpOptimStates()) || !readOptimVec(net.encOptimStates())) {
-            return Status::error(StatusCode::InvalidFormat, "Malformed OPTM section");
-        }
-    } else if (optm.status().code == StatusCode::ChecksumMismatch) {
-        return optm.status();
+    if (present[OPTM]) {
+        net.mlpOptimStates() = std::move(mlpOptim);
+        net.encOptimStates() = std::move(encOptim);
     }
 
     net.syncDerivedWeights();
     return net;
+}
+
+} // namespace
+
+Result<std::vector<uint8_t>> serializeNetwork(const CpuNetwork& network, SaveFlags flags) {
+    try {
+        return serializeNetworkImpl(network, flags);
+    } catch (const std::bad_alloc&) {
+        return Status::error(StatusCode::OutOfRange, "Out of memory while serializing network");
+    }
+}
+
+Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
+    try {
+        return deserializeNetworkImpl(bytes);
+    } catch (const std::bad_alloc&) {
+        return Status::error(StatusCode::OutOfRange, "Out of memory while deserializing .cynnl data");
+    } catch (const std::exception& e) {
+        return Status::error(StatusCode::InvalidFormat, std::string("Failed to deserialize .cynnl data: ") + e.what());
+    }
 }
 
 Status saveNetworkToFile(const CpuNetwork& network,
@@ -567,34 +775,79 @@ Status saveNetworkToFile(const CpuNetwork& network,
     if (!bytesRes.ok()) {
         return bytesRes.status();
     }
-
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        return Status::error(StatusCode::IoError, "Failed to open file for writing: " + path.string());
-    }
     const auto& buf = bytesRes.value();
-    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    if (!ofs) {
-        return Status::error(StatusCode::IoError, "Failed to write .cynnl payload: " + path.string());
+
+    try {
+        // Atomic replace: write "<path>.tmp", close and verify, then rename over the target.
+        std::filesystem::path tmpPath = path;
+        tmpPath += ".tmp";
+        std::error_code ec;
+        {
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                return Status::error(StatusCode::IoError, "Failed to open file for writing: " + pathText(tmpPath));
+            }
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            ofs.flush();
+            ofs.close();
+            if (ofs.fail()) {
+                std::filesystem::remove(tmpPath, ec);
+                return Status::error(StatusCode::IoError, "Failed to write .cynnl payload: " + pathText(tmpPath));
+            }
+        }
+
+        std::filesystem::rename(tmpPath, path, ec);
+        if (ec) {
+            // Some platforms/filesystems refuse to rename over an existing file: remove it and retry.
+            std::error_code removeEc;
+            std::filesystem::remove(path, removeEc);
+            ec.clear();
+            std::filesystem::rename(tmpPath, path, ec);
+        }
+        if (ec) {
+            std::error_code removeEc;
+            std::filesystem::remove(tmpPath, removeEc);
+            return Status::error(StatusCode::IoError,
+                                 "Failed to move .cynnl file into place: " + pathText(path) + " (" + ec.message() + ")");
+        }
+    } catch (const std::bad_alloc&) {
+        return Status::error(StatusCode::OutOfRange, "Out of memory while saving .cynnl file");
+    } catch (const std::exception& e) {
+        return Status::error(StatusCode::IoError, std::string("Failed to save .cynnl file: ") + e.what());
     }
     return Status::success();
 }
 
 Result<CpuNetwork> loadNetworkFromFile(const std::filesystem::path& path) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        return Status::error(StatusCode::IoError, "Failed to open .cynnl file: " + path.string());
+    std::vector<uint8_t> bytes;
+    try {
+        std::error_code ec;
+        const uintmax_t size = std::filesystem::file_size(path, ec);
+        if (ec) {
+            return Status::error(StatusCode::IoError, "Failed to open .cynnl file: " + pathText(path));
+        }
+        if (size > kCynnlMaxFileSize) {
+            return Status::error(StatusCode::OutOfRange, ".cynnl file exceeds the 4 GiB size limit: " + pathText(path));
+        }
+        if (size < sizeof(CynnlFileHeader)) {
+            return Status::error(StatusCode::InvalidFormat, "File smaller than .cynnl header: " + pathText(path));
+        }
+
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            return Status::error(StatusCode::IoError, "Failed to open .cynnl file: " + pathText(path));
+        }
+        bytes.resize(static_cast<size_t>(size));
+        if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) ||
+            ifs.gcount() != static_cast<std::streamsize>(size)) {
+            return Status::error(StatusCode::IoError, "Failed to read .cynnl file: " + pathText(path));
+        }
+    } catch (const std::bad_alloc&) {
+        return Status::error(StatusCode::OutOfRange, "Out of memory while reading .cynnl file");
+    } catch (const std::exception& e) {
+        return Status::error(StatusCode::IoError, std::string("Failed to read .cynnl file: ") + e.what());
     }
-    const std::streamsize size = ifs.tellg();
-    if (size < 0) {
-        return Status::error(StatusCode::IoError, "Failed to determine file size: " + path.string());
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
-    ifs.seekg(0, std::ios::beg);
-    if (size > 0 && !ifs.read(reinterpret_cast<char*>(bytes.data()), size)) {
-        return Status::error(StatusCode::IoError, "Failed to read .cynnl file: " + path.string());
-    }
-    return deserializeNetwork(bytes);
+    return deserializeNetwork(std::span<const uint8_t>(bytes));
 }
 
 } // namespace cynnl

@@ -33,6 +33,9 @@ std::vector<float> makeRandomWeights(size_t n, uint64_t seed) {
 std::vector<size_t> selectIndices(std::span<const float> analytical, uint32_t maxChecks, uint64_t seed) {
     const size_t n = analytical.size();
     std::vector<size_t> indices;
+    if (maxChecks == 0u) {
+        return indices; // reported as "nothing checked" (not passed)
+    }
     if (n <= maxChecks) {
         indices.resize(n);
         for (size_t i = 0; i < n; ++i) indices[i] = i;
@@ -74,11 +77,12 @@ std::vector<size_t> selectIndices(std::span<const float> analytical, uint32_t ma
 void updateReport(GradCheckReport& rep, size_t idx, double analytical, double numerical,
                   const GradCheckOptions& opt) {
     const double absErr = std::fabs(analytical - numerical);
-    const double denom = std::max({1.0, std::fabs(analytical), std::fabs(numerical)});
-    const double relErr = absErr / denom;
+    const double magnitude = std::max(std::fabs(analytical), std::fabs(numerical));
+    const double relErr = absErr / std::max(1.0, magnitude);
     ++rep.checkedCount;
 
-    const bool failedThis = (absErr > opt.absTol && relErr > opt.relTol);
+    // Mixed tolerance: both absTol and relTol contribute (NaN errors always fail).
+    const bool failedThis = !(absErr <= opt.absTol + opt.relTol * magnitude);
     if (absErr > rep.maxAbsError) {
         rep.maxAbsError = absErr;
         rep.worstIndex = idx;
@@ -93,8 +97,14 @@ void updateReport(GradCheckReport& rep, size_t idx, double analytical, double nu
     }
 }
 
-void finalizeReport(GradCheckReport& rep) {
+void finalizeReport(GradCheckReport& rep, const char* nothingCheckedReason = nullptr) {
     std::ostringstream oss;
+    if (rep.checkedCount == 0u) {
+        // An empty check proves nothing: never report it as passed.
+        rep.passed = false;
+        oss << "nothing checked"
+            << (nothingCheckedReason ? std::string(": ") + nothingCheckedReason : std::string()) << "; ";
+    }
     oss << "checked=" << rep.checkedCount
         << " maxAbsErr=" << rep.maxAbsError
         << " maxRelErr=" << rep.maxRelError
@@ -203,7 +213,7 @@ GradCheckReport checkEncodingParamGradient(const IEncoding& encoding,
     GradCheckReport rep;
     rep.passed = true;
     if (!encoding.hasTrainableParams()) {
-        finalizeReport(rep);
+        finalizeReport(rep, "encoding has no trainable parameters");
         return rep;
     }
 
@@ -419,7 +429,9 @@ GradCheckReport checkNetworkEndToEndGradient(const CpuNetwork& network,
         }
     }
 
-    finalizeReport(rep);
+    finalizeReport(rep, (checkEncodingParams && encPerNet == 0)
+                            ? "checkEncodingParams requested but the encoding has no trainable parameters"
+                            : nullptr);
     return rep;
 }
 

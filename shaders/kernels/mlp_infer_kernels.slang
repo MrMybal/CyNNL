@@ -32,9 +32,27 @@ ConstantBuffer<MlpInferPC> pc;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float>        gOutputs;
 [[vk::binding(4, 0)]] StructuredBuffer<uint>           gIndirectCount;
 
+// Hidden width fixed at pipeline creation (VkNetwork passes cfg.mlp.hiddenWidth as specialization
+// constant 0), so the driver folds the width dispatch to one variant and sizes registers for it.
+// 0 = read it from the layers (a pipeline built without specialization).
+[vk::constant_id(0)] const uint kCynnlSpecHiddenWidth = 0u;
+
+// Hidden width of the bound network: layer 0 maps the encoded input to the hidden width whenever
+// there is a hidden layer (numLayers >= 2); otherwise the dispatchers fall back to the dynamic
+// evaluators whatever this returns.
+uint hiddenWidthFromLayers() {
+    return (kCynnlSpecHiddenWidth != 0u) ? kCynnlSpecHiddenWidth : gLayers[0].outDim;
+}
+
+// Widest DP4a variant the dispatch may pick: all of them once the width is specialized.
+uint dp4aAutoMaxWidth() {
+    return (kCynnlSpecHiddenWidth != 0u) ? 128u : CYNNL_MLP_DP4A_AUTO_MAX_WIDTH;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFp16(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -54,7 +72,7 @@ public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalFp16(pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
+    cynnlMlpEvalFp16Auto(hiddenWidthFromLayers(), pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {
@@ -69,7 +87,8 @@ public void mainInferFp16(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferDp4a(uint3 tid : SV_DispatchThreadID) {
+public void mainInferDp4a(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -89,9 +108,9 @@ public void mainInferDp4a(uint3 tid : SV_DispatchThreadID) {
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalDp4a(pc.numLayers, pc.netQuantWeightByteOffset, pc.netQuantScaleOffset,
-                     pc.netMlpParamOffset, gLayers, gInt8Weights, gInt8Scales,
-                     gMlpFloatParams, ap, buf);
+    cynnlMlpEvalDp4aAutoUpTo(hiddenWidthFromLayers(), dp4aAutoMaxWidth(), pc.numLayers, pc.netQuantWeightByteOffset,
+                         pc.netQuantScaleOffset, pc.netMlpParamOffset, gLayers, gInt8Weights,
+                         gInt8Scales, gMlpFloatParams, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {

@@ -53,7 +53,7 @@ struct FusedCoopMatPC {
     float leakyAlpha;
     float softplusBeta;
     float safeExpMaxLog;
-    uint pad0;
+    uint actStride; // halves per sample row: max(hidden, align16(outputDim), 16)
 };
 
 [[vk::push_constant]]
@@ -70,11 +70,26 @@ ConstantBuffer<FusedCoopMatPC> pc;
 [[vk::binding(8, 0)]] StructuredBuffer<uint>                   gIndirectCount;
 
 #if CYNNL_COOP_MAX_W <= 64
-groupshared half sBuf[32 * 64];
+groupshared half sBuf[32 * 72]; // 32 rows x (64 + 8) halves
 #else
 groupshared half sPing[32 * 128];
 groupshared half sPong[32 * 128];
 #endif
+
+// Groupshared row stride: +8 halves (16 B) per row so consecutive rows start 4 banks apart; the
+// 16x16 CoopMat loads/stores and the per-lane row accesses no longer pile onto the same banks.
+// 64-wide variant: 32 x 72 halves (4.5 KB). 128-wide variant: the 2 x 8 KB ping-pong already fills
+// the 16 KB Vulkan minimum, so rows are padded only while they still fit in 128 halves.
+static const uint kSharedRowPad = 8u;
+#if CYNNL_COOP_MAX_W <= 64
+static const uint kSharedRowCap = 72u;
+#else
+static const uint kSharedRowCap = 128u;
+#endif
+
+uint sharedRowStride(uint rowHalves) {
+    return (rowHalves + kSharedRowPad <= kSharedRowCap) ? (rowHalves + kSharedRowPad) : rowHalves;
+}
 
 void writeSharedEnc(uint rowBase, uint col, float val) {
 #if CYNNL_COOP_MAX_W <= 64
@@ -101,23 +116,23 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         switch (sl.type) {
         case CYNNL_ENC_IDENTITY:
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                writeSharedEnc(rowBase, outBase + d, gInputs[inBase + d]);
+                writeSharedEnc(rowBase, outBase + d, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             break;
 
         case CYNNL_ENC_FREQUENCY: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, gInputs[inBase + d]);
+                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
-                float freq = CYNNL_PI;
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float halfScale = 0.5; // 2^(k-1), exact
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
-                    float phase = x * freq;
+                    float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
                     writeSharedEnc(rowBase, o++, sin(phase));
                     writeSharedEnc(rowBase, o++, cos(phase));
-                    freq *= 2.0;
+                    halfScale *= 2.0;
                 }
             }
             break;
@@ -126,10 +141,10 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         case CYNNL_ENC_TRIANGLE_WAVE: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, gInputs[inBase + d]);
+                for (uint d = 0u; d < sl.inputDim; ++d) writeSharedEnc(rowBase, o++, cynnlSanitizeInput(gInputs[inBase + d]));
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -146,7 +161,7 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
             float invB = 1.0 / float(B);
             float invRadius = 0.5 * float(B);
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
                 for (uint b = 0u; b < B; ++b) {
                     float curCdf = cynnlQuarticCdf((float(b + 1u) * invB - x) * invRadius);
@@ -158,9 +173,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_SPHERICAL_HARMONICS: {
-            float x = gInputs[inBase + 0u];
-            float y = gInputs[inBase + 1u];
-            float z = gInputs[inBase + 2u];
+            float x = cynnlSanitizeInput(gInputs[inBase + 0u]);
+            float y = cynnlSanitizeInput(gInputs[inBase + 1u]);
+            float z = cynnlSanitizeInput(gInputs[inBase + 2u]);
             if (sl.auxFlagOrFeatures != 0u) {
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
@@ -193,8 +208,8 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float v = clamp(gInputs[inBase + 1u], 0.0, 1.0);
+            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -249,9 +264,9 @@ void encodeLaneDirectToShared(uint s, uint count, uint rowBase, uint paddedIn) {
         }
 
         case CYNNL_ENC_HASH_GRID_3D: {
-            float x = clamp(gInputs[inBase + 0u], 0.0, 1.0);
-            float y = clamp(gInputs[inBase + 1u], 0.0, 1.0);
-            float z = clamp(gInputs[inBase + 2u], 0.0, 1.0);
+            float x = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
+            float y = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float z = clamp(cynnlSanitizeInput(gInputs[inBase + 2u]), 0.0, 1.0);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -408,13 +423,13 @@ public void mainInferFusedCoopMat(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupT
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
-    uint baseSample = gid.x * 32u;
+    uint baseSample = cynnlLinearGroupIndex(gid) * 32u;
     if (baseSample >= count) {
         return;
     }
 
     uint lane = ltid.x;
-    uint stride = max(pc.paddedInputDim, max(pc.hiddenWidth, 16u));
+    uint stride = sharedRowStride(max(pc.paddedInputDim, pc.actStride));
 
     // Step 1: Each lane encodes its own sample directly into groupshared half (ZERO VRAM scratch!)
     encodeLaneDirectToShared(baseSample + lane, count, lane * stride, pc.paddedInputDim);

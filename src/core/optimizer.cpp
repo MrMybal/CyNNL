@@ -20,29 +20,45 @@ void OptimizerState::init(size_t paramCount, const OptimizerConfig& cfg) {
     }
 }
 
-bool stepOptimizer(std::span<float> params,
-                   std::span<const float> grads,
-                   OptimizerState& state,
-                   const OptimizerConfig& cfg,
-                   float learningRate,
-                   std::span<const uint8_t> weightDecayMask) {
-    const size_t n = params.size();
-    if (n == 0u) {
-        return true;
-    }
-
-    const float invLossScale = 1.0f / std::max(state.currentLossScale, 1e-12f);
-
-    // Check for NaN / Inf in gradients before mutating weights
-    for (size_t i = 0; i < n; ++i) {
-        if (!std::isfinite(grads[i])) {
-            if (cfg.dynamicLossScale) {
-                state.currentLossScale = std::max(1.0f, state.currentLossScale * 0.5f);
-                state.goodStepsSinceOverflow = 0;
-            }
+bool allFinite(std::span<const float> values) noexcept {
+    for (const float v : values) {
+        if (!std::isfinite(v)) {
             return false;
         }
     }
+    return true;
+}
+
+void lossScaleOnOverflow(OptimizerState& state, const OptimizerConfig& cfg) noexcept {
+    if (cfg.dynamicLossScale) {
+        state.currentLossScale = std::max(1.0f, state.currentLossScale * 0.5f);
+        state.goodStepsSinceOverflow = 0;
+    }
+}
+
+void lossScaleOnGoodStep(OptimizerState& state, const OptimizerConfig& cfg) noexcept {
+    if (cfg.dynamicLossScale) {
+        ++state.goodStepsSinceOverflow;
+        if (state.goodStepsSinceOverflow >= 200u) {
+            state.currentLossScale = std::min(65536.0f, state.currentLossScale * 2.0f);
+            state.goodStepsSinceOverflow = 0;
+        }
+    }
+}
+
+void applyOptimizerStep(std::span<float> params,
+                        std::span<const float> grads,
+                        OptimizerState& state,
+                        const OptimizerConfig& cfg,
+                        float learningRate,
+                        float lossScale,
+                        std::span<const uint8_t> weightDecayMask) noexcept {
+    const size_t n = params.size();
+    if (n == 0u) {
+        return;
+    }
+
+    const float invLossScale = 1.0f / std::max(lossScale, 1e-12f);
 
     ++state.step;
     const bool hasMask = (weightDecayMask.size() == n);
@@ -89,15 +105,23 @@ bool stepOptimizer(std::span<float> params,
             params[i] = p;
         }
     }
+}
 
-    if (cfg.dynamicLossScale) {
-        ++state.goodStepsSinceOverflow;
-        if (state.goodStepsSinceOverflow >= 200u) {
-            state.currentLossScale = std::min(65536.0f, state.currentLossScale * 2.0f);
-            state.goodStepsSinceOverflow = 0;
-        }
+bool stepOptimizer(std::span<float> params,
+                   std::span<const float> grads,
+                   OptimizerState& state,
+                   const OptimizerConfig& cfg,
+                   float learningRate,
+                   std::span<const uint8_t> weightDecayMask) {
+    if (params.empty()) {
+        return true;
     }
-
+    if (!allFinite(grads.first(params.size()))) {
+        lossScaleOnOverflow(state, cfg);
+        return false;
+    }
+    applyOptimizerStep(params, grads, state, cfg, learningRate, state.currentLossScale, weightDecayMask);
+    lossScaleOnGoodStep(state, cfg);
     return true;
 }
 

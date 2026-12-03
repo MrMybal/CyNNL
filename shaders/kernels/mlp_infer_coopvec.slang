@@ -47,7 +47,7 @@ CoopVec<half, N> loadCoopVecInput<int N>(uint inBase, uint validDim) {
     return x;
 }
 
-CoopVec<half, 16> evalCoopVecDirect<int HidN>(uint inBase, CynnlActivationParams ap) {
+CoopVec<half, HidN> evalCoopVecHidden<int HidN>(uint inBase, CynnlActivationParams ap) {
     bool opt = (pc.useOptimalLayout != 0u);
     CynnlCoopLayerMeta l0 = gCoopLayers[0u];
     uint wOff0 = opt
@@ -85,19 +85,33 @@ CoopVec<half, 16> evalCoopVecDirect<int HidN>(uint inBase, CynnlActivationParams
         h = cynnlCoopVecActivate<HidN>(h, lm.activation, ap);
     }
 
-    CynnlCoopLayerMeta lo = gCoopLayers[pc.numLayers - 1u];
-    uint wOffOut = opt
-        ? (pc.netOptWeightByteOff + lo.optWeightByteOff)
-        : ((pc.netRowMajorWeightHalfOff + lo.dstWeightHalfOff) * 2u);
-    uint bOffOut = (pc.netBiasHalfOff + lo.dstBiasHalfOff) * 2u;
-    CoopVec<half, 16> outV = cynnlCoopVecLinear<HidN, 16>(
-        h, gWeightBytes, wOffOut, gBiasBytes, bOffOut, opt);
-    return cynnlCoopVecActivate<16>(outV, lo.activation, ap);
+    return h;
+}
+
+void storeOutputs<int HidN, int OutN>(CoopVec<half, HidN> h, uint s, CynnlActivationParams ap) {
+    CoopVec<half, OutN> y = cynnlCoopVecLayer<HidN, OutN>(h, gCoopLayers[pc.numLayers - 1u], pc.netRowMajorWeightHalfOff,
+                                                          pc.netOptWeightByteOff, pc.netBiasHalfOff,
+                                                          pc.useOptimalLayout != 0u, gWeightBytes, gBiasBytes, ap);
+    uint outBase = s * pc.outputDim;
+    for (uint o = 0u; o < pc.outputDim; ++o) {
+        gOutputs[outBase + o] = float(y[int(o)]);
+    }
+}
+
+// Output width dispatch: paddedOut in {16, 32, 48, 64} (host guarantees outputDim <= 64).
+void evalAndStore<int HidN>(uint inBase, uint s, CynnlActivationParams ap) {
+    CoopVec<half, HidN> h = evalCoopVecHidden<HidN>(inBase, ap);
+    uint paddedOut = (pc.outputDim + 15u) & ~15u;
+    if (paddedOut <= 16u)      storeOutputs<HidN, 16>(h, s, ap);
+    else if (paddedOut == 32u) storeOutputs<HidN, 32>(h, s, ap);
+    else if (paddedOut == 48u) storeOutputs<HidN, 48>(h, s, ap);
+    else                       storeOutputs<HidN, 64>(h, s, ap);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferCoopVec(uint3 tid : SV_DispatchThreadID) {
+public void mainInferCoopVec(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -112,14 +126,9 @@ public void mainInferCoopVec(uint3 tid : SV_DispatchThreadID) {
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
     uint inBase = s * pc.inputDim;
-    CoopVec<half, 16> outVec;
-    if (pc.hiddenWidth == 16u)      outVec = evalCoopVecDirect<16>(inBase, ap);
-    else if (pc.hiddenWidth == 32u) outVec = evalCoopVecDirect<32>(inBase, ap);
-    else if (pc.hiddenWidth == 64u) outVec = evalCoopVecDirect<64>(inBase, ap);
-    else                            outVec = evalCoopVecDirect<128>(inBase, ap);
-
-    uint outBase = s * pc.outputDim;
-    for (uint o = 0u; o < pc.outputDim; ++o) {
-        gOutputs[outBase + o] = float(outVec[int(o)]);
-    }
+    // Host guarantees hiddenWidth in {16, 32, 64, 128}.
+    if (pc.hiddenWidth == 16u)      evalAndStore<16>(inBase, s, ap);
+    else if (pc.hiddenWidth == 32u) evalAndStore<32>(inBase, s, ap);
+    else if (pc.hiddenWidth == 64u) evalAndStore<64>(inBase, s, ap);
+    else                            evalAndStore<128>(inBase, s, ap);
 }

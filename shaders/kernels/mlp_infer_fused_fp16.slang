@@ -43,6 +43,23 @@ ConstantBuffer<FusedUniversalPC> pc;
 [[vk::binding(9, 0)]] StructuredBuffer<float>                  gInt8Scales;
 [[vk::binding(10, 0)]] StructuredBuffer<float>                 gMlpFloatParams;
 
+// Hidden width fixed at pipeline creation (VkNetwork passes cfg.mlp.hiddenWidth as specialization
+// constant 0), so the driver folds the width dispatch to one variant and sizes registers for it.
+// 0 = read it from the layers (a pipeline built without specialization).
+[vk::constant_id(0)] const uint kCynnlSpecHiddenWidth = 0u;
+
+// Hidden width of the bound network: layer 0 maps the encoded input to the hidden width whenever
+// there is a hidden layer (numLayers >= 2); otherwise the dispatchers fall back to the dynamic
+// evaluators whatever this returns.
+uint hiddenWidthFromLayers() {
+    return (kCynnlSpecHiddenWidth != 0u) ? kCynnlSpecHiddenWidth : gLayers[0].outDim;
+}
+
+// Widest DP4a variant the dispatch may pick: all of them once the width is specialized.
+uint dp4aAutoMaxWidth() {
+    return (kCynnlSpecHiddenWidth != 0u) ? 128u : CYNNL_MLP_DP4A_AUTO_MAX_WIDTH;
+}
+
 void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HIDDEN]) {
     for (uint i = 0u; i < pc.encodedDim; ++i) {
         buf[i] = 0.0;
@@ -55,22 +72,22 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
 
         switch (sl.type) {
         case CYNNL_ENC_IDENTITY:
-            for (uint d = 0u; d < sl.inputDim; ++d) buf[outBase + d] = gInputs[inBase + d];
+            for (uint d = 0u; d < sl.inputDim; ++d) buf[outBase + d] = cynnlSanitizeInput(gInputs[inBase + d]);
             break;
 
         case CYNNL_ENC_FREQUENCY: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) buf[o++] = gInputs[inBase + d];
+                for (uint d = 0u; d < sl.inputDim; ++d) buf[o++] = cynnlSanitizeInput(gInputs[inBase + d]);
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
-                float freq = CYNNL_PI;
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float halfScale = 0.5; // 2^(k-1), exact
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
-                    float phase = x * freq;
+                    float phase = CYNNL_FREQ_TWO_PI * cynnlFrequencyReduceTurns(x * halfScale);
                     buf[o++] = sin(phase);
                     buf[o++] = cos(phase);
-                    freq *= 2.0;
+                    halfScale *= 2.0;
                 }
             }
             break;
@@ -79,10 +96,10 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
         case CYNNL_ENC_TRIANGLE_WAVE: {
             uint o = outBase;
             if (sl.auxFlagOrFeatures != 0u) {
-                for (uint d = 0u; d < sl.inputDim; ++d) buf[o++] = gInputs[inBase + d];
+                for (uint d = 0u; d < sl.inputDim; ++d) buf[o++] = cynnlSanitizeInput(gInputs[inBase + d]);
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -99,7 +116,7 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
             float invB = 1.0 / float(B);
             float invRadius = 0.5 * float(B);
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = gInputs[inBase + d];
+                float x = cynnlSanitizeInput(gInputs[inBase + d]);
                 float prevCdf = cynnlQuarticCdf((0.0 - x) * invRadius);
                 for (uint b = 0u; b < B; ++b) {
                     float curCdf = cynnlQuarticCdf((float(b + 1u) * invB - x) * invRadius);
@@ -111,9 +128,9 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
         }
 
         case CYNNL_ENC_SPHERICAL_HARMONICS: {
-            float x = gInputs[inBase + 0u];
-            float y = gInputs[inBase + 1u];
-            float z = gInputs[inBase + 2u];
+            float x = cynnlSanitizeInput(gInputs[inBase + 0u]);
+            float y = cynnlSanitizeInput(gInputs[inBase + 1u]);
+            float z = cynnlSanitizeInput(gInputs[inBase + 2u]);
             if (sl.auxFlagOrFeatures != 0u) {
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
@@ -147,12 +164,12 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
 
         case CYNNL_ENC_GRID_2D:
             cynnlEncodeGrid2DFp16(sl, gGridLevels, gEncParamsFp16, pc.netEncBaseOffset,
-                                  float2(gInputs[inBase + 0u], gInputs[inBase + 1u]), buf);
+                                  float2(cynnlSanitizeInput(gInputs[inBase + 0u]), cynnlSanitizeInput(gInputs[inBase + 1u])), buf);
             break;
 
         case CYNNL_ENC_HASH_GRID_3D:
             cynnlEncodeHashGrid3DFp16(sl, gGridLevels, gEncParamsFp16, pc.netEncBaseOffset,
-                                      float3(gInputs[inBase + 0u], gInputs[inBase + 1u], gInputs[inBase + 2u]), buf);
+                                      float3(cynnlSanitizeInput(gInputs[inBase + 0u]), cynnlSanitizeInput(gInputs[inBase + 1u]), cynnlSanitizeInput(gInputs[inBase + 2u])), buf);
             break;
 
         default:
@@ -163,7 +180,8 @@ void encodeSampleDirectToFloatBuf(uint sampleInBase, out float buf[CYNNL_MAX_HID
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFusedFp16(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFusedFp16(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -180,7 +198,7 @@ public void mainInferFusedFp16(uint3 tid : SV_DispatchThreadID) {
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalFp16(pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
+    cynnlMlpEvalFp16Auto(hiddenWidthFromLayers(), pc.numLayers, pc.netMlpParamOffset, gLayers, gFp16Params, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {
@@ -190,7 +208,8 @@ public void mainInferFusedFp16(uint3 tid : SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-public void mainInferFusedDp4a(uint3 tid : SV_DispatchThreadID) {
+public void mainInferFusedDp4a(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_GroupThreadID) {
+    const uint3 tid = uint3(cynnlLinearThreadIndex(cynnlGid, cynnlGtid, 64u), cynnlGid.z, 0u);
     uint count = (pc.useIndirectCount != 0u)
         ? min(gIndirectCount[pc.indirectCountOffsetU32], pc.maxSamples)
         : pc.sampleCount;
@@ -207,9 +226,9 @@ public void mainInferFusedDp4a(uint3 tid : SV_DispatchThreadID) {
     ap.softplusBeta = pc.softplusBeta;
     ap.safeExpMaxLog = pc.safeExpMaxLog;
 
-    cynnlMlpEvalDp4a(pc.numLayers, pc.netQuantWeightByteOffset, pc.netQuantScaleOffset,
-                     pc.netMlpParamOffset, gLayers, gInt8Weights, gInt8Scales,
-                     gMlpFloatParams, ap, buf);
+    cynnlMlpEvalDp4aAutoUpTo(hiddenWidthFromLayers(), dp4aAutoMaxWidth(), pc.numLayers, pc.netQuantWeightByteOffset,
+                         pc.netQuantScaleOffset, pc.netMlpParamOffset, gLayers, gInt8Weights,
+                         gInt8Scales, gMlpFloatParams, ap, buf);
 
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {

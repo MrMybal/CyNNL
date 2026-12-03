@@ -10,8 +10,11 @@
 #endif
 #include <volk.h>
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace cynnl::vk {
 
@@ -23,8 +26,40 @@ struct ExternalVkContext {
     VkDevice device = VK_NULL_HANDLE;
     uint32_t computeQueueFamilyIndex = 0;
     PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr; // Optional (auto-loaded via volk if null)
+
+    // ---- v0.3: what the host REALLY enabled on `device` ----------------------------------
+    // The feature chain exactly as passed to VkDeviceCreateInfo::pNext (VkPhysicalDeviceFeatures2,
+    // VkPhysicalDeviceVulkan11/12/13Features, extension feature structs, in any order). Only read
+    // during VkContext::create(). nullptr keeps the 0.2 behaviour (every SUPPORTED feature is
+    // assumed enabled), which is wrong whenever the host enabled less than the device supports.
+    const void* enabledFeatureChain = nullptr;
+    // Device extensions enabled by the host. nullptr keeps the 0.2 behaviour (every supported
+    // extension is assumed enabled).
+    const char* const* enabledExtensionNames = nullptr;
+    uint32_t enabledExtensionCount = 0;
+    // Optional host pipeline cache used for every CyNNL compute pipeline (not owned).
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 };
 
+// Device limits CyNNL validates dispatches and allocations against.
+struct DeviceLimits {
+    std::array<uint32_t, 3> maxComputeWorkGroupCount{65535u, 65535u, 65535u};
+    std::array<uint32_t, 3> maxComputeWorkGroupSize{128u, 128u, 64u};
+    uint32_t maxComputeWorkGroupInvocations = 128u;
+    uint32_t maxComputeSharedMemorySize = 16384u;
+    uint32_t maxPushConstantsSize = 128u;
+    uint32_t maxStorageBufferRange = 1u << 27;
+    uint32_t maxBoundDescriptorSets = 4u;
+    uint32_t maxPerStageDescriptorStorageBuffers = 4u;
+    uint32_t maxPushDescriptors = 0u;            // 0 when VK_KHR_push_descriptor is not enabled
+    VkDeviceSize minStorageBufferOffsetAlignment = 256u;
+    VkDeviceSize nonCoherentAtomSize = 256u;
+    VkDeviceSize maxMemoryAllocationSize = 1ull << 30;
+    uint32_t maxMemoryAllocationCount = 4096u;
+};
+
+// Capabilities are the INTERSECTION of what the device supports and what the host enabled
+// (see ExternalVkContext::enabledFeatureChain / enabledExtensionNames).
 struct HardwareCapabilities {
     std::string deviceName;
     uint32_t vendorId = 0;
@@ -32,13 +67,21 @@ struct HardwareCapabilities {
     uint32_t apiVersion = 0;
     float timestampPeriodNs = 1.0f;
 
-    bool supportsFp16 = false;
+    bool supportsFp16 = false;                // shaderFloat16 + shaderInt16 (baseline of every MLP kernel)
+    bool supportsStorageBuffer16Bit = false;  // storageBuffer16BitAccess + uniformAndStorageBuffer16BitAccess
+    bool supportsVulkanMemoryModel = false;   // vulkanMemoryModel + vulkanMemoryModelDeviceScope
+    bool supportsSynchronization2 = false;
     bool supportsDp4a = false;                // VK_KHR_shader_integer_dot_product
-    bool supportsCoopMat = false;             // VK_KHR_cooperative_matrix
-    bool supportsCoopVec = false;             // VK_NV_cooperative_vector
+    bool supportsCoopMat = false;             // VK_KHR_cooperative_matrix (+16-bit storage + memory model)
+    bool supportsCoopVec = false;             // VK_NV_cooperative_vector (+replicated composites)
     bool supportsSubgroupSizeControl = false; // VK_EXT_subgroup_size_control
+    bool supportsComputeFullSubgroups = false;
+    bool supportsSubgroupArithmetic = false;
     bool supportsBufferDeviceAddress = false; // Vulkan 1.2 BDA (for GPU CoopVec layout conversion)
     bool supportsFloat32AtomicAdd = false;    // VK_EXT_shader_atomic_float (hardware float atomicAdd)
+    bool supportsPushDescriptor = false;      // VK_KHR_push_descriptor
+    bool supportsReplicatedComposites = false;// VK_EXT_shader_replicated_composites
+    bool enabledFeaturesKnown = false;        // true when the host passed enabledFeatureChain
 
     uint32_t subgroupSize = 32;
     uint32_t minSubgroupSize = 32;
@@ -54,35 +97,115 @@ struct HardwareCapabilities {
 
     bool coopVecSupportsOptimalLayout = false;
 
+    DeviceLimits limits{};
+
     ExecutionBackend bestInferBackend = ExecutionBackend::GpuFp16;
     ExecutionBackend bestTrainBackend = ExecutionBackend::GpuFp16;
 };
 
+// ---------------------------------------------------------------------------------------------
+// Device requirements helper (v0.3): tells the host which extensions/features to enable on its
+// VkDevice so that every CyNNL backend the device supports can be used. CyNNL still never creates
+// the device; the host merges these into its own VkDeviceCreateInfo.
+// ---------------------------------------------------------------------------------------------
+struct DeviceRequirementsRequest {
+    bool dp4a = true;
+    bool coopMat = true;
+    bool coopVec = true;
+    bool floatAtomics = true;
+    bool pushDescriptor = true;
+    bool subgroupSizeControl = true;
+    bool bufferDeviceAddress = true;
+};
+
+class DeviceRequirements {
+public:
+    DeviceRequirements();
+    DeviceRequirements(const DeviceRequirements& other);
+    DeviceRequirements& operator=(const DeviceRequirements& other);
+
+    // Extension names to append to VkDeviceCreateInfo::ppEnabledExtensionNames (static strings).
+    std::vector<const char*> extensions;
+    // Baseline features CyNNL cannot run without that the device does NOT support (empty = usable).
+    std::vector<std::string> missingRequired;
+
+    VkPhysicalDeviceFeatures2 features2{};
+    VkPhysicalDeviceVulkan11Features features11{};
+    VkPhysicalDeviceVulkan12Features features12{};
+    VkPhysicalDeviceVulkan13Features features13{};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopMat{};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloat{};
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicatedComposites{};
+#ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
+    VkPhysicalDeviceCooperativeVectorFeaturesNV coopVec{};
+#endif
+    bool useCoopMat = false;
+    bool useCoopVec = false;
+    bool useFloatAtomics = false;
+
+    [[nodiscard]] bool usable() const noexcept { return missingRequired.empty(); }
+
+    // Links the feature structs (only the ones whose extension is used) and returns the head
+    // (&features2) for VkDeviceCreateInfo::pNext; `next` is appended at the tail. Re-link after
+    // copying the object. Pass the same pointer as ExternalVkContext::enabledFeatureChain.
+    void* featureChain(void* next = nullptr) noexcept;
+};
+
+Result<DeviceRequirements> queryDeviceRequirements(VkInstance instance,
+                                                   VkPhysicalDevice physicalDevice,
+                                                   const DeviceRequirementsRequest& request = {},
+                                                   PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr);
+
+// Lightweight, copyable handle onto shared, immutable context state (v0.3). Every CyNNL object
+// keeps its own copy, so moving or destroying the VkContext the host created first can no longer
+// leave dangling pointers inside buffers/networks (the 0.2 `const VkContext*` pitfall).
 class VkContext {
 public:
+    VkContext() = default;
     static Result<VkContext> create(const ExternalVkContext& ext);
 
-    [[nodiscard]] VkInstance instance() const noexcept { return ext_.instance; }
-    [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return ext_.physicalDevice; }
-    [[nodiscard]] VkDevice device() const noexcept { return ext_.device; }
-    [[nodiscard]] uint32_t computeQueueFamilyIndex() const noexcept { return ext_.computeQueueFamilyIndex; }
-    [[nodiscard]] const VolkDeviceTable& table() const noexcept { return table_; }
-    [[nodiscard]] const HardwareCapabilities& capabilities() const noexcept { return caps_; }
+    [[nodiscard]] bool valid() const noexcept { return s_ != nullptr; }
+    [[nodiscard]] VkInstance instance() const noexcept { return s_->ext.instance; }
+    [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return s_->ext.physicalDevice; }
+    [[nodiscard]] VkDevice device() const noexcept { return s_->ext.device; }
+    [[nodiscard]] uint32_t computeQueueFamilyIndex() const noexcept { return s_->ext.computeQueueFamilyIndex; }
+    [[nodiscard]] VkPipelineCache pipelineCache() const noexcept { return s_->ext.pipelineCache; }
+    [[nodiscard]] const VolkDeviceTable& table() const noexcept { return s_->table; }
+    [[nodiscard]] const HardwareCapabilities& capabilities() const noexcept { return s_->caps; }
+    [[nodiscard]] const DeviceLimits& limits() const noexcept { return s_->caps.limits; }
 
     [[nodiscard]] Result<uint32_t> findMemoryType(uint32_t typeBits,
                                                   VkMemoryPropertyFlags required) const;
+    // Prefers a type that also has `preferred` flags (e.g. HOST_CACHED for readback).
+    [[nodiscard]] Result<uint32_t> findMemoryType(uint32_t typeBits,
+                                                  VkMemoryPropertyFlags required,
+                                                  VkMemoryPropertyFlags preferred) const;
+    [[nodiscard]] bool isHostCoherent(uint32_t memoryTypeIndex) const noexcept;
 
     // Vulkan 1.3 vkCmdPipelineBarrier2 helpers
     void barrierComputeToCompute(VkCommandBuffer cmd) const noexcept;
     void barrierComputeToIndirectAndCompute(VkCommandBuffer cmd) const noexcept;
     void barrierTransferToCompute(VkCommandBuffer cmd) const noexcept;
     void barrierComputeToTransfer(VkCommandBuffer cmd) const noexcept;
+    // Any prior write (any stage) -> compute/transfer/indirect access. Entry barrier of record*.
+    void barrierAllComputeTransfer(VkCommandBuffer cmd) const noexcept;
+    // Compute/transfer writes -> host reads (before mapping a readback buffer after the fence).
+    void barrierToHost(VkCommandBuffer cmd) const noexcept;
+    // Host writes -> compute/transfer reads (host-written buffers used in this submission).
+    void barrierHostToCompute(VkCommandBuffer cmd) const noexcept;
+    // Generic helper.
+    void memoryBarrier(VkCommandBuffer cmd,
+                       VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                       VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) const noexcept;
 
 private:
-    ExternalVkContext ext_{};
-    VolkDeviceTable table_{};
-    HardwareCapabilities caps_{};
-    VkPhysicalDeviceMemoryProperties memProps_{};
+    struct State {
+        ExternalVkContext ext{};
+        VolkDeviceTable table{};
+        HardwareCapabilities caps{};
+        VkPhysicalDeviceMemoryProperties memProps{};
+    };
+    std::shared_ptr<State> s_;
 };
 
 } // namespace cynnl::vk

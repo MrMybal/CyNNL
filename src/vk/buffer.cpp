@@ -3,6 +3,11 @@
 
 #include "cynnl/vk/buffer.hpp"
 
+#include "cynnl/vk/allocator.hpp"
+
+#include <algorithm>
+#include <string>
+
 #include <cstring>
 #include <utility>
 
@@ -13,47 +18,59 @@ GpuBuffer::~GpuBuffer() {
 }
 
 GpuBuffer::GpuBuffer(GpuBuffer&& other) noexcept
-    : ctx_(other.ctx_), buffer_(other.buffer_), memory_(other.memory_),
-      size_(other.size_), deviceAddress_(other.deviceAddress_) {
-    other.ctx_ = nullptr;
+    : ctx_(std::move(other.ctx_)), buffer_(other.buffer_), memory_(other.memory_),
+      size_(other.size_), deviceAddress_(other.deviceAddress_), hostCoherent_(other.hostCoherent_),
+      memoryOffset_(other.memoryOffset_), mapped_(other.mapped_), subAllocation_(std::move(other.subAllocation_)) {
+    other.ctx_ = VkContext{};
     other.buffer_ = VK_NULL_HANDLE;
     other.memory_ = VK_NULL_HANDLE;
     other.size_ = 0;
     other.deviceAddress_ = 0;
+    other.memoryOffset_ = 0;
+    other.mapped_ = nullptr;
 }
 
 GpuBuffer& GpuBuffer::operator=(GpuBuffer&& other) noexcept {
     if (this != &other) {
         destroy();
-        ctx_ = other.ctx_;
+        ctx_ = std::move(other.ctx_);
         buffer_ = other.buffer_;
         memory_ = other.memory_;
         size_ = other.size_;
         deviceAddress_ = other.deviceAddress_;
-        other.ctx_ = nullptr;
+        hostCoherent_ = other.hostCoherent_;
+        memoryOffset_ = other.memoryOffset_;
+        mapped_ = other.mapped_;
+        subAllocation_ = std::move(other.subAllocation_);
+        other.ctx_ = VkContext{};
         other.buffer_ = VK_NULL_HANDLE;
         other.memory_ = VK_NULL_HANDLE;
         other.size_ = 0;
         other.deviceAddress_ = 0;
+        other.memoryOffset_ = 0;
+        other.mapped_ = nullptr;
     }
     return *this;
 }
 
 void GpuBuffer::destroy() noexcept {
-    if (ctx_ != nullptr) {
-        const auto& tbl = ctx_->table();
+    if (ctx_.valid()) {
+        const auto& tbl = ctx_.table();
         if (buffer_ != VK_NULL_HANDLE) {
-            tbl.vkDestroyBuffer(ctx_->device(), buffer_, nullptr);
+            tbl.vkDestroyBuffer(ctx_.device(), buffer_, nullptr);
         }
-        if (memory_ != VK_NULL_HANDLE) {
-            tbl.vkFreeMemory(ctx_->device(), memory_, nullptr);
+        if (memory_ != VK_NULL_HANDLE && !subAllocation_) {
+            tbl.vkFreeMemory(ctx_.device(), memory_, nullptr);
         }
     }
-    ctx_ = nullptr;
+    subAllocation_.reset(); // returns the range to its DeviceAllocator (after the buffer is gone)
+    ctx_ = VkContext{};
     buffer_ = VK_NULL_HANDLE;
     memory_ = VK_NULL_HANDLE;
     size_ = 0;
     deviceAddress_ = 0;
+    memoryOffset_ = 0;
+    mapped_ = nullptr;
 }
 
 Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
@@ -68,12 +85,12 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     GpuBuffer buf;
-    buf.ctx_ = &ctx;
+    buf.ctx_ = ctx;
     buf.size_ = allocSize;
 
     const auto& tbl = ctx.table();
-    if (tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &buf.buffer_) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkCreateBuffer failed");
+    if (const VkResult vr = tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &buf.buffer_); vr != VK_SUCCESS) {
+        return Status::deviceError(vr, "vkCreateBuffer failed");
     }
 
     VkMemoryRequirements req{};
@@ -91,18 +108,19 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memTypeRes.value();
+    buf.hostCoherent_ = ctx.isHostCoherent(memTypeRes.value());
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u) {
         mai.pNext = &flagsInfo;
     }
 
-    if (tbl.vkAllocateMemory(ctx.device(), &mai, nullptr, &buf.memory_) != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkAllocateMemory(ctx.device(), &mai, nullptr, &buf.memory_); vr != VK_SUCCESS) {
         buf.destroy();
-        return Status::error(StatusCode::IoError, "vkAllocateMemory failed");
+        return Status::deviceError(vr, "vkAllocateMemory failed");
     }
 
-    if (tbl.vkBindBufferMemory(ctx.device(), buf.buffer_, buf.memory_, 0) != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkBindBufferMemory(ctx.device(), buf.buffer_, buf.memory_, 0); vr != VK_SUCCESS) {
         buf.destroy();
-        return Status::error(StatusCode::IoError, "vkBindBufferMemory failed");
+        return Status::deviceError(vr, "vkBindBufferMemory failed");
     }
 
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u &&
@@ -115,37 +133,155 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     return buf;
 }
 
+Result<GpuBuffer> GpuBuffer::createSuballocated(const VkContext& ctx,
+                                                DeviceAllocator& allocator,
+                                                VkDeviceSize size,
+                                                VkBufferUsageFlags usage,
+                                                VkMemoryPropertyFlags memProps,
+                                                VkMemoryPropertyFlags preferredMemProps) {
+    if (!ctx.valid() || !allocator.valid()) {
+        return Status::error(StatusCode::InvalidArgument, "createSuballocated: invalid context or allocator");
+    }
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u && !ctx.capabilities().supportsBufferDeviceAddress) {
+        return Status::error(StatusCode::Unsupported,
+                             "createSuballocated: SHADER_DEVICE_ADDRESS usage without bufferDeviceAddress");
+    }
+    const VkDeviceSize allocSize = (size == 0) ? 16 : size;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = allocSize;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    GpuBuffer buf;
+    buf.ctx_ = ctx;
+    buf.size_ = allocSize;
+
+    const auto& tbl = ctx.table();
+    if (const VkResult r = tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &buf.buffer_); r != VK_SUCCESS) {
+        buf.buffer_ = VK_NULL_HANDLE;
+        return Status::deviceError(r,
+                             "vkCreateBuffer failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    VkMemoryRequirements req{};
+    tbl.vkGetBufferMemoryRequirements(ctx.device(), buf.buffer_, &req);
+
+    std::shared_ptr<void> lease;
+    auto allocRes = allocator.allocateLeased(ctx, req, memProps, preferredMemProps, lease);
+    if (!allocRes.ok()) {
+        return allocRes.status(); // ~GpuBuffer destroys the VkBuffer
+    }
+    const DeviceAllocation& a = allocRes.value();
+    buf.subAllocation_ = std::move(lease);
+    buf.memory_ = a.memory;
+    buf.memoryOffset_ = a.offset;
+    buf.mapped_ = a.mapped;
+    buf.hostCoherent_ = a.hostCoherent;
+
+    if (const VkResult r = tbl.vkBindBufferMemory(ctx.device(), buf.buffer_, buf.memory_, buf.memoryOffset_);
+        r != VK_SUCCESS) {
+        return Status::deviceError(r,
+                             "vkBindBufferMemory failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u && tbl.vkGetBufferDeviceAddress != nullptr) {
+        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bdai.buffer = buf.buffer_;
+        buf.deviceAddress_ = tbl.vkGetBufferDeviceAddress(ctx.device(), &bdai);
+    }
+    return buf;
+}
+
+Status GpuBuffer::flushSubAllocation(bool doFlush) const {
+    if (hostCoherent_) {
+        return Status::success();
+    }
+    // The allocator aligns non-coherent sub-allocations to nonCoherentAtomSize and pads them to it.
+    const VkDeviceSize atom = std::max<VkDeviceSize>(ctx_.limits().nonCoherentAtomSize, 1);
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = memory_;
+    range.offset = memoryOffset_;
+    range.size = alignUp64(size_, atom);
+    const auto& tbl = ctx_.table();
+    const VkResult r = doFlush ? tbl.vkFlushMappedMemoryRanges(ctx_.device(), 1, &range)
+                               : tbl.vkInvalidateMappedMemoryRanges(ctx_.device(), 1, &range);
+    if (r != VK_SUCCESS) {
+        return Status::deviceError(r, std::string(doFlush ? "vkFlushMappedMemoryRanges" : "vkInvalidateMappedMemoryRanges") +
+                                                      " failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    return Status::success();
+}
+
 Status GpuBuffer::uploadHost(const void* data, VkDeviceSize bytes, VkDeviceSize dstOffset) const {
-    if (ctx_ == nullptr || memory_ == VK_NULL_HANDLE) {
+    if (!ctx_.valid() || memory_ == VK_NULL_HANDLE) {
         return Status::error(StatusCode::InvalidArgument, "Buffer not initialized");
     }
     if (bytes == 0) {
         return Status::success();
     }
-    void* mapped = nullptr;
-    const auto& tbl = ctx_->table();
-    if (tbl.vkMapMemory(ctx_->device(), memory_, dstOffset, bytes, 0, &mapped) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkMapMemory failed during uploadHost");
+    if (dstOffset > size_ || bytes > size_ - dstOffset) {
+        return Status::error(StatusCode::OutOfRange, "uploadHost range exceeds buffer size");
     }
-    std::memcpy(mapped, data, static_cast<size_t>(bytes));
-    tbl.vkUnmapMemory(ctx_->device(), memory_);
+    if (subAllocation_) {
+        if (mapped_ == nullptr) {
+            return Status::error(StatusCode::InvalidArgument, "uploadHost: buffer memory is not host-visible");
+        }
+        std::memcpy(static_cast<char*>(mapped_) + dstOffset, data, static_cast<size_t>(bytes));
+        return flushSubAllocation(true);
+    }
+    void* mapped = nullptr;
+    const auto& tbl = ctx_.table();
+    // Map the whole allocation: keeps flush ranges trivially aligned to nonCoherentAtomSize.
+    if (const VkResult r = tbl.vkMapMemory(ctx_.device(), memory_, 0, VK_WHOLE_SIZE, 0, &mapped); r != VK_SUCCESS) {
+        return Status::deviceError(r,
+                             "vkMapMemory failed during uploadHost (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    std::memcpy(static_cast<char*>(mapped) + dstOffset, data, static_cast<size_t>(bytes));
+    if (!hostCoherent_) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = memory_;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        tbl.vkFlushMappedMemoryRanges(ctx_.device(), 1, &range);
+    }
+    tbl.vkUnmapMemory(ctx_.device(), memory_);
     return Status::success();
 }
 
 Status GpuBuffer::downloadHost(void* dst, VkDeviceSize bytes, VkDeviceSize srcOffset) const {
-    if (ctx_ == nullptr || memory_ == VK_NULL_HANDLE) {
+    if (!ctx_.valid() || memory_ == VK_NULL_HANDLE) {
         return Status::error(StatusCode::InvalidArgument, "Buffer not initialized");
     }
     if (bytes == 0) {
         return Status::success();
     }
-    void* mapped = nullptr;
-    const auto& tbl = ctx_->table();
-    if (tbl.vkMapMemory(ctx_->device(), memory_, srcOffset, bytes, 0, &mapped) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkMapMemory failed during downloadHost");
+    if (srcOffset > size_ || bytes > size_ - srcOffset) {
+        return Status::error(StatusCode::OutOfRange, "downloadHost range exceeds buffer size");
     }
-    std::memcpy(dst, mapped, static_cast<size_t>(bytes));
-    tbl.vkUnmapMemory(ctx_->device(), memory_);
+    if (subAllocation_) {
+        if (mapped_ == nullptr) {
+            return Status::error(StatusCode::InvalidArgument, "downloadHost: buffer memory is not host-visible");
+        }
+        if (Status st = flushSubAllocation(false); !st.ok()) {
+            return st;
+        }
+        std::memcpy(dst, static_cast<const char*>(mapped_) + srcOffset, static_cast<size_t>(bytes));
+        return Status::success();
+    }
+    void* mapped = nullptr;
+    const auto& tbl = ctx_.table();
+    if (const VkResult r = tbl.vkMapMemory(ctx_.device(), memory_, 0, VK_WHOLE_SIZE, 0, &mapped); r != VK_SUCCESS) {
+        return Status::deviceError(r,
+                             "vkMapMemory failed during downloadHost (VkResult " + std::to_string(static_cast<int>(r)) + ")");
+    }
+    if (!hostCoherent_) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = memory_;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        tbl.vkInvalidateMappedMemoryRanges(ctx_.device(), 1, &range);
+    }
+    std::memcpy(dst, static_cast<const char*>(mapped) + srcOffset, static_cast<size_t>(bytes));
+    tbl.vkUnmapMemory(ctx_.device(), memory_);
     return Status::success();
 }
 
@@ -159,29 +295,29 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
     ai.commandBufferCount = 1;
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (tbl.vkAllocateCommandBuffers(ctx.device(), &ai, &cmd) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkAllocateCommandBuffers failed");
+    if (const VkResult vr = tbl.vkAllocateCommandBuffers(ctx.device(), &ai, &cmd); vr != VK_SUCCESS) {
+        return Status::deviceError(vr, "vkAllocateCommandBuffers failed");
     }
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (tbl.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkBeginCommandBuffer(cmd, &bi); vr != VK_SUCCESS) {
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
-        return Status::error(StatusCode::IoError, "vkBeginCommandBuffer failed");
+        return Status::deviceError(vr, "vkBeginCommandBuffer failed");
     }
 
     recordFn(cmd);
 
-    if (tbl.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkEndCommandBuffer(cmd); vr != VK_SUCCESS) {
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
-        return Status::error(StatusCode::IoError, "vkEndCommandBuffer failed");
+        return Status::deviceError(vr, "vkEndCommandBuffer failed");
     }
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
-    if (tbl.vkCreateFence(ctx.device(), &fci, nullptr, &fence) != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkCreateFence(ctx.device(), &fci, nullptr, &fence); vr != VK_SUCCESS) {
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
-        return Status::error(StatusCode::IoError, "vkCreateFence failed");
+        return Status::deviceError(vr, "vkCreateFence failed");
     }
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -189,16 +325,27 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
     si.pCommandBuffers = &cmd;
 
     const VkResult subRes = tbl.vkQueueSubmit(queue, 1, &si, fence);
+    VkResult waitRes = VK_SUCCESS;
     if (subRes == VK_SUCCESS) {
-        tbl.vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+        waitRes = tbl.vkWaitForFences(ctx.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+
+    if (subRes != VK_SUCCESS) {
+        tbl.vkDestroyFence(ctx.device(), fence, nullptr);
+        tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
+        return Status::deviceError(subRes,
+                             "vkQueueSubmit failed (VkResult " + std::to_string(static_cast<int>(subRes)) + ")");
+    }
+    if (waitRes != VK_SUCCESS) {
+        // Device lost / timeout: the command buffer may still be pending, so it is NOT freed here
+        // (freeing a pending command buffer is undefined behaviour). The fence is leaked for the
+        // same reason; the device is unusable anyway after VK_ERROR_DEVICE_LOST.
+        return Status::deviceError(waitRes,
+                             "vkWaitForFences failed (VkResult " + std::to_string(static_cast<int>(waitRes)) + ")");
     }
 
     tbl.vkDestroyFence(ctx.device(), fence, nullptr);
     tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
-
-    if (subRes != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkQueueSubmit failed");
-    }
     return Status::success();
 }
 

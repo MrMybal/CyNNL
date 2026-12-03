@@ -17,11 +17,26 @@ public static const uint CYNNL_ACT_SOFTPLUS   = 6u;
 public static const uint CYNNL_ACT_SAFE_EXP   = 7u;
 
 // Loss IDs (match cynnl::LossType enum)
+// Non-finite encoding inputs (NaN, +-Inf) become 0 before any arithmetic (cynnl::sanitizeInput).
+public float cynnlSanitizeInput(float x) {
+    return isfinite(x) ? x : 0.0;
+}
+
+// Frequency encoding, exact argument reduction (cynnl::frequencyReduceTurns): for octave k,
+// t = x * 2^(k-1), r = |t| < 2^24 ? t - floor(t) : 0, phase = CYNNL_FREQ_TWO_PI * r.
+public static const float CYNNL_FREQ_TWO_PI = 6.28318530717958647692;
+public float cynnlFrequencyReduceTurns(float t) {
+    return (abs(t) < 16777216.0) ? (t - floor(t)) : 0.0;
+}
+
 public static const uint CYNNL_LOSS_L2          = 0u;
 public static const uint CYNNL_LOSS_RELATIVE_L2 = 1u;
 public static const uint CYNNL_LOSS_L1          = 2u;
 public static const uint CYNNL_LOSS_RELATIVE_L1 = 3u;
 public static const uint CYNNL_LOSS_HUBER       = 4u;
+// Split train API (v0.3): the targets binding carries dL/dOutput supplied by the host, already
+// normalised by the host's own loss; it is multiplied by gradScale and the train-state loss scale.
+public static const uint CYNNL_LOSS_EXTERNAL    = 5u;
 
 // Encoding IDs (match cynnl::EncodingType enum)
 public static const uint CYNNL_ENC_IDENTITY            = 0u;
@@ -34,6 +49,20 @@ public static const uint CYNNL_ENC_HASH_GRID_3D        = 6u;
 public static const uint CYNNL_ENC_COMPOSITE           = 7u;
 
 public static const float CYNNL_PI = 3.14159265358979323846;
+
+// Per-network GPU train state (v0.3): uint32 words, 256-byte stride per network, exposed by
+// VkNetwork::trainStateBuffer(networkId). Float values are stored as raw bits (asfloat()).
+public static const uint CYNNL_TRAIN_STATE_LOSS       = 0u; // loss of the last recorded step
+public static const uint CYNNL_TRAIN_STATE_LOSS_SCALE = 1u; // scale the loss kernels apply
+public static const uint CYNNL_TRAIN_STATE_GOOD_STEPS = 2u;
+public static const uint CYNNL_TRAIN_STATE_MLP_STEP   = 3u;
+public static const uint CYNNL_TRAIN_STATE_ENC_STEP   = 4u;
+public static const uint CYNNL_TRAIN_STATE_NON_FINITE = 5u;
+public static const uint CYNNL_TRAIN_STATE_ACTIVE     = 6u;
+public static const uint CYNNL_TRAIN_STATE_INV_SCALE  = 7u;
+public static const uint CYNNL_TRAIN_STATE_SAMPLES    = 8u;
+public static const uint CYNNL_TRAIN_STATE_SKIPPED    = 9u;
+public static const uint CYNNL_TRAIN_STATE_STRIDE_U32 = 64u;
 
 public struct CynnlActivationParams {
     public float leakyAlpha;
@@ -129,9 +158,44 @@ public void cynnlAtomicAddFloat(RWStructuredBuffer<uint> buf, uint idx, float de
     }
 }
 
-// INT8 symmetric quantization helpers for DP4a
+// INT8 symmetric quantization helpers for DP4a.
+// Rounding is half-away-from-zero, bit-identical to std::round on the CPU reference (SPIR-V
+// Round leaves the .5 direction implementation-defined, so it is not used).
+// Exact std::round: v - trunc(v) is exact, unlike floor(abs(v) + 0.5) which rounds 0.49999997 up.
+public float cynnlRoundHalfAwayFromZero(float v) {
+    float t = trunc(v);
+    if (abs(v - t) >= 0.5) t += sign(v);
+    return t;
+}
+
+// Same rule as cynnl::quantizeToInt8: NaN -> 0, round half away from zero, clamp to [-127, 127].
 public int cynnlQuantizeInt8(float val, float invScale) {
-    return clamp(int(round(val * invScale)), -127, 127);
+    float v = val * invScale;
+    if (isnan(v)) return 0;
+    return int(clamp(cynnlRoundHalfAwayFromZero(v), -127.0, 127.0));
+}
+
+// Quantization-aware training, the reference scheme of cynnl/core/qat.hpp: symmetric INT8 with a
+// dynamic scale per vector (weight row or per-sample layer input).
+//   m = 0; for each x: m = cynnlMaxAbsAccumulate(m, x)   (NaN entries ignored, like std::max)
+//   scale = cynnlInt8SymmetricScale(m); invScale = 1 / scale
+//   fq(x) = cynnlFakeQuant(x, scale, invScale)
+// Backward: straight-through estimator, d fq(x) / dx = 1 (cynnlFakeQuantBackward).
+public float cynnlMaxAbsAccumulate(float m, float x) {
+    float a = abs(x);
+    return (m < a) ? a : m;
+}
+
+public float cynnlInt8SymmetricScale(float maxAbs) {
+    return (maxAbs > 1e-8) ? (maxAbs / 127.0) : 1.0;
+}
+
+public float cynnlFakeQuant(float x, float scale, float invScale) {
+    return float(cynnlQuantizeInt8(x, invScale)) * scale;
+}
+
+public float cynnlFakeQuantBackward(float dy) {
+    return dy;
 }
 
 public uint cynnlPackInt8x4(int q0, int q1, int q2, int q3) {
@@ -148,7 +212,52 @@ public float cynnlLoadHalfAsFloat(ByteAddressBuffer buf, uint halfElemIdx) {
     return f16tof32(h16);
 }
 
-public float2 cynnlLoadHalf2AsFloat2(ByteAddressBuffer buf, uint alignedHalfIdx) {
-    uint word = buf.Load(alignedHalfIdx * 2u);
+// Loads two consecutive halves. Fast path when the index is even (one aligned 32-bit load);
+// odd indices (e.g. parameter blocks written by 0.2 with an odd paramOffset) fall back to two
+// scalar loads instead of an unaligned ByteAddressBuffer access.
+public float2 cynnlLoadHalf2AsFloat2(ByteAddressBuffer buf, uint halfIdx) {
+    if ((halfIdx & 1u) != 0u) {
+        return float2(cynnlLoadHalfAsFloat(buf, halfIdx), cynnlLoadHalfAsFloat(buf, halfIdx + 1u));
+    }
+    uint word = buf.Load(halfIdx * 2u);
     return float2(f16tof32(word & 0xFFFFu), f16tof32(word >> 16u));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linear dispatch indexing (v0.3). Host-side cynnl::vk::dispatchLinear() folds a 1D group count
+// that may exceed maxComputeWorkGroupCount[0] (65535 on many GPUs) into (x, y); Z stays free for a
+// kernel-specific dimension (grid level, layer, ...). Groups past the real count must be rejected
+// by the kernel's own bounds check (sample < count).
+// ---------------------------------------------------------------------------------------------
+public uint cynnlLinearGroupIndex(uint3 groupId) {
+    uint3 n = WorkgroupCount();
+    return groupId.y * n.x + groupId.x;
+}
+
+public uint cynnlLinearThreadIndex(uint3 groupId, uint3 groupThreadId, uint groupSize) {
+    return cynnlLinearGroupIndex(groupId) * groupSize + groupThreadId.x;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reservoir sampling (v0.3, I13): bit-exact ports of cynnl::pcgHash / cynnl::gatherIndex
+// (include/cynnl/core/gather.hpp). The 64-bit seed is passed as (low, high) 32-bit words.
+// ---------------------------------------------------------------------------------------------
+public uint cynnlPcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// s = pcgHash(uint32(seed) ^ pcgHash(uint32(seed >> 32))): shared by every sample of one batch.
+public uint cynnlGatherSeed(uint seedLo, uint seedHi) {
+    return cynnlPcgHash(seedLo ^ cynnlPcgHash(seedHi));
+}
+
+// Pool index of batch sample i (0 when poolCount == 0); gatherSeed from cynnlGatherSeed().
+public uint cynnlGatherIndexFromSeed(uint gatherSeed, uint i, uint poolCount) {
+    return (poolCount == 0u) ? 0u : (cynnlPcgHash(i ^ gatherSeed) % poolCount);
+}
+
+public uint cynnlGatherIndex(uint seedLo, uint seedHi, uint i, uint poolCount) {
+    return cynnlGatherIndexFromSeed(cynnlGatherSeed(seedLo, seedHi), i, poolCount);
 }

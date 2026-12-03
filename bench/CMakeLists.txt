@@ -11,6 +11,7 @@ target_include_directories(cynnl-bench
 target_link_libraries(cynnl-bench
     PRIVATE
         cynnl::vk
+        cynnl::vk_headless
 )
 
 cynnl_configure_target(cynnl-bench)
