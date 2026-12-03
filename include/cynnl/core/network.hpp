@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -116,6 +117,23 @@ public:
                                bool useEmaWeights = true,
                                uint32_t networkId = 0,
                                CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
+
+    // Streaming inference over totalSamples samples (may exceed 2^32) without ever holding
+    // all inputs/outputs: for each chunk of count <= ws.maxBatch() samples starting at sample
+    // `first`, fillInputs(first, count, in) must write count * inputDim() floats into `in`,
+    // then consumeOutputs(first, count, out) receives count * outputDim() floats. Callbacks run
+    // on the calling thread, in increasing `first` order; `in` / `out` are only valid during the
+    // call. An exception thrown by a callback stops the stream and is returned as an error.
+    // Results are bit-identical to a one-shot infer(). No allocation besides the callbacks'.
+    using InferFillFn = std::function<void(uint64_t first, uint32_t count, std::span<float> inputs)>;
+    using InferConsumeFn = std::function<void(uint64_t first, uint32_t count, std::span<const float> outputs)>;
+    [[nodiscard]] Status inferChunked(const InferFillFn& fillInputs,
+                                      const InferConsumeFn& consumeOutputs,
+                                      uint64_t totalSamples,
+                                      CpuInferWorkspace& ws,
+                                      bool useEmaWeights = true,
+                                      uint32_t networkId = 0,
+                                      CpuPrecisionMode mode = CpuPrecisionMode::Fp32) const;
 
     // Batched inference where each sample selects its own networkId (cluster/material MLP).
     // Samples are grouped by networkId and each group runs as one batch. Reentrant.

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <string>
 
 namespace cynnl {
 
@@ -233,6 +234,47 @@ Status CpuNetwork::infer(std::span<const float> inputs,
         inferCore(inputs.subspan(static_cast<size_t>(first) * inputDim()),
                   outputs.subspan(static_cast<size_t>(first) * outputDim()),
                   n, scratch, useEma, networkId, mode);
+    }
+    return Status::success();
+}
+
+Status CpuNetwork::inferChunked(const InferFillFn& fillInputs,
+                                const InferConsumeFn& consumeOutputs,
+                                uint64_t totalSamples,
+                                CpuInferWorkspace& ws,
+                                bool useEmaWeights,
+                                uint32_t networkId,
+                                CpuPrecisionMode mode) const {
+    if (auto st = checkWorkspace(ws); !st.ok()) {
+        return st;
+    }
+    if (!fillInputs || !consumeOutputs) {
+        return Status::error(StatusCode::InvalidArgument, "inferChunked requires both callbacks");
+    }
+    if (networkId >= networkCount()) {
+        return Status::error(StatusCode::OutOfRange, "networkId out of range");
+    }
+    if (static_cast<uint32_t>(mode) > static_cast<uint32_t>(CpuPrecisionMode::Int8Dp4aEmulated)) {
+        return Status::error(StatusCode::InvalidArgument, "Invalid CpuPrecisionMode");
+    }
+
+    const bool useEma = useEmaWeights && cfg_.ema.enabled;
+    const InferScratch scratch{ws.encoded_, ws.encScratch_, ws.fp16Params_};
+    const uint32_t inD = inputDim();
+    const uint32_t outD = outputDim();
+    try {
+        for (uint64_t first = 0; first < totalSamples; first += ws.maxBatch_) {
+            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(ws.maxBatch_, totalSamples - first));
+            auto in = std::span<float>(ws.stageIn_).subspan(0, static_cast<size_t>(n) * inD);
+            auto out = std::span<float>(ws.stageOut_).subspan(0, static_cast<size_t>(n) * outD);
+            fillInputs(first, n, in);
+            inferCore(in, out, n, scratch, useEma, networkId, mode);
+            consumeOutputs(first, n, std::span<const float>(out));
+        }
+    } catch (const std::exception& e) {
+        return Status::error(StatusCode::InvalidArgument, std::string("inferChunked callback failed: ") + e.what());
+    } catch (...) {
+        return Status::error(StatusCode::InvalidArgument, "inferChunked callback failed");
     }
     return Status::success();
 }

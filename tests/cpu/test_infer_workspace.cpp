@@ -5,6 +5,9 @@
 
 #include "cynnl/core/network.hpp"
 
+#include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -135,4 +138,55 @@ TEST_CASE("Stress: 8 threads infer concurrently on one const CpuNetwork") {
     for (int t = 0; t < 8; ++t) {
         CHECK(mismatches[t] == 0);
     }
+}
+
+TEST_CASE("inferChunked streams inputs/outputs and matches one-shot inference") {
+    const CpuNetwork net = makeTrainedNetwork();
+    constexpr uint32_t N = 2777;
+    std::vector<float> in(N * 7);
+    Rng rng(31);
+    for (auto& x : in) x = rng.nextUniform(0.0f, 1.0f);
+
+    for (auto mode : {CpuPrecisionMode::Fp32, CpuPrecisionMode::Int8Dp4aEmulated}) {
+        std::vector<float> ref(N * 3);
+        net.infer(in, ref, N, true, mode, 2);
+
+        auto wsRes = CpuInferWorkspace::create(net, 400);
+        REQUIRE(wsRes.ok());
+        std::vector<float> streamed(N * 3, -1.0f);
+        uint64_t expectedFirst = 0;
+        bool ordered = true;
+        uint32_t maxCount = 0;
+        const Status st = net.inferChunked(
+            [&](uint64_t first, uint32_t count, std::span<float> dst) {
+                ordered = ordered && (first == expectedFirst) && dst.size() == count * 7u;
+                maxCount = std::max(maxCount, count);
+                std::copy(in.begin() + static_cast<ptrdiff_t>(first * 7),
+                          in.begin() + static_cast<ptrdiff_t>((first + count) * 7), dst.begin());
+            },
+            [&](uint64_t first, uint32_t count, std::span<const float> src) {
+                ordered = ordered && (first == expectedFirst) && src.size() == count * 3u;
+                std::copy(src.begin(), src.end(), streamed.begin() + static_cast<ptrdiff_t>(first * 3));
+                expectedFirst += count;
+            },
+            N, wsRes.value(), true, 2, mode);
+        REQUIRE(st.ok());
+        CHECK(ordered);
+        CHECK(maxCount == 400u);
+        CHECK(expectedFirst == N);
+        CHECK(streamed == ref);
+    }
+
+    auto wsRes = CpuInferWorkspace::create(net, 64);
+    REQUIRE(wsRes.ok());
+    const Status thrown = net.inferChunked(
+        [](uint64_t first, uint32_t, std::span<float>) {
+            if (first > 0) throw std::runtime_error("source exhausted");
+        },
+        [](uint64_t, uint32_t, std::span<const float>) {}, 1000, wsRes.value());
+    CHECK_FALSE(thrown.ok());
+    CHECK(thrown.message.find("source exhausted") != std::string::npos);
+    CHECK_FALSE(net.inferChunked(nullptr, nullptr, 10, wsRes.value()).ok());
+    CHECK(net.inferChunked([](uint64_t, uint32_t, std::span<float>) {},
+                           [](uint64_t, uint32_t, std::span<const float>) {}, 0, wsRes.value()).ok());
 }
