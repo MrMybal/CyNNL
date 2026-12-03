@@ -2,7 +2,7 @@
 
 *Français : [inline-eval.fr.md](inline-eval.fr.md)*
 
-This page covers four v0.3 additions that let a host engine use a `VkNetwork` from its own
+This page covers the v0.3 additions that let a host engine use a `VkNetwork` from its own
 shaders and kernels:
 
 | Roadmap | What | C++ | Slang |
@@ -11,6 +11,7 @@ shaders and kernels:
 | I8 | Inline compatibility query | `cynnl/vk/inline_eval.hpp` | — |
 | N1 | Public per-parameter optimizer | — | `cynnl_optim` |
 | I13 | GPU reservoir gather | `cynnl/vk/gather_kernel.hpp` | `cynnlGatherIndex` in `cynnl_common` |
+| I14 | Custom epilogue pattern | — | your kernel + `cynnl_inline_eval` |
 
 Everything is built on `VkNetwork`'s public API: no private state is read.
 
@@ -258,3 +259,59 @@ The hash is available to shaders as `cynnlPcgHash`, `cynnlGatherSeed`,
 `tests/vulkan/test_v03_gather_kernel.cpp` checks the gathered rows and counts against the CPU
 rule for several seeds and pool counts, direct and GPU counts, `sequentialIfFits` both ways,
 then trains on a gathered batch.
+
+## 5. Custom epilogue (I14)
+
+The fused `recordInfer` kernels write the raw network outputs. When you need to post-process
+them in the same pass (an output activation, a decode into a BRDF lobe, a blend with a
+fallback, a write to an image), write your own kernel around an inline evaluator instead of
+running `recordInfer` and then a second pass: the evaluator runs the arithmetic of the fused
+kernel, and the epilogue is ordinary Slang code on `outVec`.
+
+```slang
+import cynnl;
+
+struct MaterialPC { uint sampleCount; uint networkId; float exposure; };
+[[vk::push_constant]] ConstantBuffer<MaterialPC> pc;
+
+[[vk::binding(0, 0)]] StructuredBuffer<CynnlInlineEvalDesc>    gDesc;
+[[vk::binding(1, 0)]] StructuredBuffer<CynnlEncodingSliceDesc> gSlices;
+[[vk::binding(2, 0)]] StructuredBuffer<CynnlGridLevelDesc>     gGridLevels;
+[[vk::binding(3, 0)]] ByteAddressBuffer                        gEncParamsFp16;
+[[vk::binding(4, 0)]] StructuredBuffer<CynnlLayerDesc>         gLayers;
+[[vk::binding(5, 0)]] ByteAddressBuffer                        gMlpFp16;
+[[vk::binding(6, 0)]] StructuredBuffer<float4>                 gQueries;   // your data
+[[vk::binding(7, 0)]] RWTexture2D<float4>                      gOutImage;  // your output
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void mainMaterial(uint3 tid : SV_DispatchThreadID) {
+    uint s = tid.x;
+    if (s >= pc.sampleCount) return;
+    CynnlInlineEvalDesc desc = gDesc[0];
+
+    float inVec[CYNNL_MAX_HIDDEN];
+    float4 q = gQueries[s];
+    inVec[0] = q.x; inVec[1] = q.y; inVec[2] = q.z; inVec[3] = q.w;
+
+    float outVec[CYNNL_MAX_HIDDEN];
+    cynnlEvalInlineFp16(desc, pc.networkId, gSlices, gGridLevels, gEncParamsFp16, gLayers,
+                        gMlpFp16, inVec, outVec);
+
+    // Epilogue: anything you want, in registers, before the only write.
+    float3 rgb = exp(float3(outVec[0], outVec[1], outVec[2])) * pc.exposure;
+    gOutImage[uint2(s % 1024u, s / 1024u)] = float4(rgb, 1.0);
+}
+```
+
+Build it from your project with
+`cynnl_add_slang_shader(NAME my_material SOURCE ... ENTRY mainMaterial STAGE compute DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS})`
+and bind it with `ComputeKernel` (`cynnl/vk/compute_kernel.hpp`) or your own descriptor sets,
+using the buffers of `inlineInferBindings(net, useEma).forPath(InlinePath::Fp16)`. Swap
+`cynnlEvalInlineFp16` for `cynnlEvalInlineDp4a` or `cynnlEvalInlineCoopVec` (with their
+bindings and capabilities) when `queryInlineCompatibility` allows those paths. The barrier rules
+of [Freshness and barriers](#freshness-and-barriers) apply.
+
+CyNNL does not add a generic `ICynnlEpilogue` interface to its own fused kernels: those kernels
+are compiled inside CyNNL, so a consumer epilogue could not be injected without recompiling
+them, and the inline path above gives the same single-pass result.

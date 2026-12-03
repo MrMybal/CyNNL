@@ -2,7 +2,7 @@
 
 *English: [inline-eval.md](inline-eval.md)*
 
-Cette page décrit quatre ajouts de la 0.3 qui permettent à un moteur hôte d'utiliser un
+Cette page décrit les ajouts de la 0.3 qui permettent à un moteur hôte d'utiliser un
 `VkNetwork` depuis ses propres shaders et kernels :
 
 | Feuille de route | Quoi | C++ | Slang |
@@ -11,6 +11,7 @@ Cette page décrit quatre ajouts de la 0.3 qui permettent à un moteur hôte d'u
 | I8 | Requête de compatibilité inline | `cynnl/vk/inline_eval.hpp` | — |
 | N1 | Optimiseur public par paramètre | — | `cynnl_optim` |
 | I13 | Échantillonnage GPU dans un réservoir | `cynnl/vk/gather_kernel.hpp` | `cynnlGatherIndex` dans `cynnl_common` |
+| I14 | Motif d'épilogue personnalisé | — | votre kernel + `cynnl_inline_eval` |
 
 Tout repose sur l'API publique de `VkNetwork` : aucun état privé n'est lu.
 
@@ -264,3 +265,59 @@ Le hash est disponible dans les shaders via `cynnlPcgHash`, `cynnlGatherSeed`,
 `tests/vulkan/test_v03_gather_kernel.cpp` compare les lignes et compteurs obtenus à la règle CPU
 pour plusieurs graines et tailles de réservoir, compteurs directs et GPU, `sequentialIfFits` dans
 les deux sens, puis entraîne sur un batch obtenu par gather.
+
+## 5. Épilogue personnalisé (I14)
+
+Les kernels fusionnés de `recordInfer` écrivent les sorties brutes du réseau. Pour les
+post-traiter dans la même passe (activation de sortie, décodage en lobe de BRDF, mélange avec un
+repli, écriture dans une image), écrivez votre propre kernel autour d'un évaluateur inline au
+lieu de lancer `recordInfer` puis une seconde passe : l'évaluateur exécute l'arithmétique du
+kernel fusionné, et l'épilogue est du code Slang ordinaire sur `outVec`.
+
+```slang
+import cynnl;
+
+struct MaterialPC { uint sampleCount; uint networkId; float exposure; };
+[[vk::push_constant]] ConstantBuffer<MaterialPC> pc;
+
+[[vk::binding(0, 0)]] StructuredBuffer<CynnlInlineEvalDesc>    gDesc;
+[[vk::binding(1, 0)]] StructuredBuffer<CynnlEncodingSliceDesc> gSlices;
+[[vk::binding(2, 0)]] StructuredBuffer<CynnlGridLevelDesc>     gGridLevels;
+[[vk::binding(3, 0)]] ByteAddressBuffer                        gEncParamsFp16;
+[[vk::binding(4, 0)]] StructuredBuffer<CynnlLayerDesc>         gLayers;
+[[vk::binding(5, 0)]] ByteAddressBuffer                        gMlpFp16;
+[[vk::binding(6, 0)]] StructuredBuffer<float4>                 gQueries;   // vos données
+[[vk::binding(7, 0)]] RWTexture2D<float4>                      gOutImage;  // votre sortie
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void mainMaterial(uint3 tid : SV_DispatchThreadID) {
+    uint s = tid.x;
+    if (s >= pc.sampleCount) return;
+    CynnlInlineEvalDesc desc = gDesc[0];
+
+    float inVec[CYNNL_MAX_HIDDEN];
+    float4 q = gQueries[s];
+    inVec[0] = q.x; inVec[1] = q.y; inVec[2] = q.z; inVec[3] = q.w;
+
+    float outVec[CYNNL_MAX_HIDDEN];
+    cynnlEvalInlineFp16(desc, pc.networkId, gSlices, gGridLevels, gEncParamsFp16, gLayers,
+                        gMlpFp16, inVec, outVec);
+
+    // Épilogue : ce que vous voulez, en registres, avant l'unique écriture.
+    float3 rgb = exp(float3(outVec[0], outVec[1], outVec[2])) * pc.exposure;
+    gOutImage[uint2(s % 1024u, s / 1024u)] = float4(rgb, 1.0);
+}
+```
+
+Compilez-le depuis votre projet avec
+`cynnl_add_slang_shader(NAME my_material SOURCE ... ENTRY mainMaterial STAGE compute DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS})`
+et liez-le avec `ComputeKernel` (`cynnl/vk/compute_kernel.hpp`) ou vos propres descriptor sets,
+avec les buffers de `inlineInferBindings(net, useEma).forPath(InlinePath::Fp16)`. Remplacez
+`cynnlEvalInlineFp16` par `cynnlEvalInlineDp4a` ou `cynnlEvalInlineCoopVec` (avec leurs bindings
+et capacités) quand `queryInlineCompatibility` autorise ces chemins. Les règles de barrière de
+[Fraîcheur des buffers et barrières](#fraîcheur-des-buffers-et-barrières) s'appliquent.
+
+CyNNL n'ajoute pas d'interface générique `ICynnlEpilogue` à ses propres kernels fusionnés : ils
+sont compilés dans CyNNL, un épilogue consommateur ne pourrait donc pas y être injecté sans les
+recompiler, et le chemin inline ci-dessus donne le même résultat en une seule passe.
