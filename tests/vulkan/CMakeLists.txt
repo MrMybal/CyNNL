@@ -53,6 +53,17 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
+# v0.3 public optimizer module (N1)
+cynnl_add_slang_shader(
+    NAME optim_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/optim_test.slang"
+    ENTRY mainOptimTest
+    STAGE compute
+    PROFILE spirv_1_5
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 add_executable(cynnl-tests-vulkan
     main.cpp
     vk_test_harness.cpp
@@ -63,10 +74,12 @@ add_executable(cynnl-tests-vulkan
     test_v02_fused_inline.cpp
     test_v03_contract.cpp
     test_v03_inline_eval.cpp
+    test_v03_optim_module.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_coopvec_test_spv.hpp"
+    "${_vk_test_gen_dir}/optim_test_spv.hpp"
 )
 
 target_include_directories(cynnl-tests-vulkan

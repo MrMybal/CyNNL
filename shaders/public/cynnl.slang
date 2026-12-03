@@ -10,3 +10,4 @@ __exported import cynnl_common;
 __exported import cynnl_encodings;
 __exported import cynnl_mlp_inline;
 __exported import cynnl_inline_eval;
+__exported import cynnl_optim;
