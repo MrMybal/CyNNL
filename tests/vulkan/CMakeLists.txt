@@ -64,6 +64,18 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
+# v0.3 shader_types.hpp layout check (I17)
+cynnl_add_slang_shader(
+    NAME shader_types_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shader_types_test.slang"
+    ENTRY mainShaderTypes
+    STAGE compute
+    PROFILE spirv_1_6
+    CAPABILITIES spvCooperativeVectorNV
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 add_executable(cynnl-tests-vulkan
     main.cpp
     vk_test_harness.cpp
@@ -77,11 +89,13 @@ add_executable(cynnl-tests-vulkan
     test_v03_inline_eval.cpp
     test_v03_optim_module.cpp
     test_v03_gather_kernel.cpp
+    test_v03_shader_types.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_coopvec_test_spv.hpp"
     "${_vk_test_gen_dir}/optim_test_spv.hpp"
+    "${_vk_test_gen_dir}/shader_types_test_spv.hpp"
 )
 
 target_include_directories(cynnl-tests-vulkan

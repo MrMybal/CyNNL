@@ -4,6 +4,7 @@
 #include "cynnl/vk/network.hpp"
 
 #include "cynnl/vk/compute_kernel.hpp"
+#include "cynnl/vk/shader_types.hpp"
 
 #include "encode_backward_atomicf32_spv.hpp"
 #include "encode_backward_spv.hpp"
@@ -66,61 +67,11 @@ constexpr uint32_t kLossExternal = 5u; // CYNNL_LOSS_EXTERNAL: host-supplied dL/
 // ---------------------------------------------------------------------------
 // GPU-side descriptor & push constant structs (exact match with Slang shaders)
 // ---------------------------------------------------------------------------
-struct alignas(4) GpuEncodingSliceDesc {
-    uint32_t type = 0;
-    uint32_t inputOffset = 0;
-    uint32_t inputDim = 0;
-    uint32_t outOffset = 0;
-    uint32_t outDim = 0;
-    uint32_t paramOffset = 0;
-    uint32_t levelOffset = 0;
-    uint32_t numLevelsOrFreqs = 0;
-    uint32_t auxFlagOrFeatures = 0;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
-    uint32_t pad2 = 0;
-};
-static_assert(sizeof(GpuEncodingSliceDesc) == 48);
-
-struct alignas(4) GpuGridLevelDesc {
-    uint32_t resolution = 0;
-    uint32_t entryCount = 0;
-    uint32_t paramOffset = 0;
-    uint32_t isDense = 1;
-};
-static_assert(sizeof(GpuGridLevelDesc) == 16);
-
-struct alignas(4) GpuLayerDesc {
-    uint32_t inDim = 0;
-    uint32_t outDim = 0;
-    uint32_t weightOffset = 0;
-    uint32_t biasOffset = 0;
-    uint32_t activation = 0;
-    uint32_t useBias = 1;
-    uint32_t quantWeightByteOff = 0;
-    uint32_t quantScaleOffset = 0;
-    uint32_t quantRowStride = 0;
-    uint32_t pad0 = 0;
-    uint32_t pad1 = 0;
-    uint32_t pad2 = 0;
-};
-static_assert(sizeof(GpuLayerDesc) == 48);
-
-struct alignas(4) GpuCoopLayerMeta {
-    uint32_t inDim = 0;
-    uint32_t outDim = 0;
-    uint32_t paddedIn = 0;
-    uint32_t paddedOut = 0;
-    uint32_t srcWeightOffset = 0;
-    uint32_t srcBiasOffset = 0;
-    uint32_t dstWeightHalfOff = 0;
-    uint32_t dstBiasHalfOff = 0;
-    uint32_t optWeightByteOff = 0;
-    uint32_t useBias = 1;
-    uint32_t activation = 0;
-    uint32_t pad0 = 0;
-};
-static_assert(sizeof(GpuCoopLayerMeta) == 48);
+// Buffer descriptors: the public mirrors of the Slang structs (cynnl/vk/shader_types.hpp).
+using GpuEncodingSliceDesc = EncodingSliceDesc;
+using GpuGridLevelDesc = GridLevelDesc;
+using GpuLayerDesc = LayerDesc;
+using GpuCoopLayerMeta = CoopLayerMeta;
 
 struct IndirectDispatchPC {
     uint32_t maxSamples;
