@@ -111,7 +111,7 @@ Result<VkDescriptorPool> DescriptorArena::newPool() {
     ci.pPoolSizes = &ps;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (const VkResult r = ctx_.table().vkCreateDescriptorPool(ctx_.device(), &ci, nullptr, &pool); r != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, vkErr("vkCreateDescriptorPool", r));
+        return Status::deviceError(r, vkErr("vkCreateDescriptorPool", r));
     }
     return pool;
 }
@@ -160,7 +160,7 @@ Result<VkDescriptorSet> DescriptorArena::allocate(VkDescriptorSetLayout layout) 
             ++s.activePool;
             continue;
         }
-        return Status::error(StatusCode::IoError, vkErr("vkAllocateDescriptorSets", r));
+        return Status::deviceError(r, vkErr("vkAllocateDescriptorSets", r));
     }
 }
 
@@ -249,7 +249,7 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     dslci.bindingCount = desc.storageBufferCount;
     dslci.pBindings = bindings.empty() ? nullptr : bindings.data();
     if (const VkResult r = tbl.vkCreateDescriptorSetLayout(ctx.device(), &dslci, nullptr, &k.setLayout_); r != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, vkErr("vkCreateDescriptorSetLayout", r));
+        return Status::deviceError(r, vkErr("vkCreateDescriptorSetLayout", r));
     }
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, desc.pushConstantBytes};
@@ -259,7 +259,7 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     plci.pushConstantRangeCount = (desc.pushConstantBytes > 0u) ? 1u : 0u;
     plci.pPushConstantRanges = (desc.pushConstantBytes > 0u) ? &pcr : nullptr;
     if (const VkResult r = tbl.vkCreatePipelineLayout(ctx.device(), &plci, nullptr, &k.layout_); r != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, vkErr("vkCreatePipelineLayout", r));
+        return Status::deviceError(r, vkErr("vkCreatePipelineLayout", r));
     }
 
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -267,7 +267,7 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     smci.pCode = desc.spirv.data();
     VkShaderModule mod = VK_NULL_HANDLE;
     if (const VkResult r = tbl.vkCreateShaderModule(ctx.device(), &smci, nullptr, &mod); r != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, vkErr("vkCreateShaderModule", r));
+        return Status::deviceError(r, vkErr("vkCreateShaderModule", r));
     }
 
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgReq{
@@ -294,7 +294,7 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     tbl.vkDestroyShaderModule(ctx.device(), mod, nullptr);
     if (pr != VK_SUCCESS) {
         k.pipeline_ = VK_NULL_HANDLE;
-        return Status::error(StatusCode::IoError,
+        return Status::deviceError(pr,
                              vkErr((std::string("vkCreateComputePipelines(") + desc.entryPoint + ")").c_str(), pr));
     }
     return k;
@@ -361,7 +361,7 @@ Status ComputeKernel::bind(VkCommandBuffer cmd, std::span<const BufferSlice> buf
                         ci.pPoolSizes = &ps;
                         VkDescriptorPool pool = VK_NULL_HANDLE;
                         if (const VkResult r = tbl.vkCreateDescriptorPool(ctx_.device(), &ci, nullptr, &pool); r != VK_SUCCESS) {
-                            return Status::error(StatusCode::IoError, vkErr("vkCreateDescriptorPool", r));
+                            return Status::deviceError(r, vkErr("vkCreateDescriptorPool", r));
                         }
                         staticPools_.push_back(pool);
                         staticPoolUsed_ = 0;
@@ -379,7 +379,7 @@ Status ComputeKernel::bind(VkCommandBuffer cmd, std::span<const BufferSlice> buf
                         staticPoolUsed_ = kStaticSetsPerPool;
                         continue;
                     }
-                    return Status::error(StatusCode::IoError, vkErr("vkAllocateDescriptorSets", r));
+                    return Status::deviceError(r, vkErr("vkAllocateDescriptorSets", r));
                 }
                 for (uint32_t i = 0; i < bufferCount_; ++i) writes[i].dstSet = set;
                 tbl.vkUpdateDescriptorSets(ctx_.device(), bufferCount_, writes.data(), 0, nullptr);

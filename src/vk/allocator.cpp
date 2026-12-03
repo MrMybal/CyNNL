@@ -16,7 +16,7 @@ namespace cynnl::vk {
 namespace {
 
 Status vkError(const char* what, VkResult r) {
-    return Status::error(StatusCode::IoError,
+    return Status::deviceError(static_cast<int32_t>(r),
                          std::string(what) + " failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
 }
 

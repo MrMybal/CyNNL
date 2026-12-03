@@ -10,7 +10,7 @@
 namespace cynnl::vk {
 
 Status vkResultError(const char* what, VkResult r) {
-    return Status::error(StatusCode::IoError,
+    return Status::deviceError(static_cast<int32_t>(r),
                          std::string(what) + " failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
 }
 
@@ -235,7 +235,7 @@ Result<SubmitTicket> SubmitContext::submitAsync(const std::function<void(VkComma
         slot.ticket = 0u; // the fresh command buffer is in the initial state
     }
     if (slot.cmd == VK_NULL_HANDLE) {
-        return Status::error(StatusCode::IoError, "SubmitContext: slot has no command buffer (earlier allocation failed)");
+        return Status::error(StatusCode::DeviceError, "SubmitContext: slot has no command buffer (earlier allocation failed)");
     }
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};

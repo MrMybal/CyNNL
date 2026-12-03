@@ -64,8 +64,8 @@ Result<VkTimestampProfiler> VkTimestampProfiler::create(const VkContext& ctx, ui
             return Status::error(StatusCode::Unsupported, "Compute queue family does not support timestamps");
         }
     }
-    if (ctx.table().vkCreateQueryPool(ctx.device(), &qpci, nullptr, &prof.pool_) != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkCreateQueryPool failed");
+    if (const VkResult r = ctx.table().vkCreateQueryPool(ctx.device(), &qpci, nullptr, &prof.pool_); r != VK_SUCCESS) {
+        return Status::deviceError(r, "vkCreateQueryPool failed");
     }
     return prof;
 }
@@ -95,7 +95,7 @@ Result<std::vector<uint64_t>> VkTimestampProfiler::readResults(uint32_t count) c
         ctx_.device(), pool_, 0, count, count * sizeof(uint64_t),
         ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     if (r != VK_SUCCESS) {
-        return Status::error(StatusCode::IoError, "vkGetQueryPoolResults failed");
+        return Status::deviceError(r, "vkGetQueryPoolResults failed");
     }
     // Only timestampValidBits of each value are meaningful.
     if (validBits_ > 0u && validBits_ < 64u) {
