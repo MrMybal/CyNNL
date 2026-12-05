@@ -16,6 +16,9 @@ struct BufferSlice {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
+    // v0.4: device address of `offset` (0 when the buffer has no VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT).
+    // Informational: the record* calls bind `buffer`; a host reads it through BDA (CynnlBytesAt).
+    VkDeviceAddress address = 0;
 
     [[nodiscard]] bool valid() const noexcept { return buffer != VK_NULL_HANDLE && size > 0; }
 };
@@ -60,9 +63,13 @@ public:
     [[nodiscard]] bool isSuballocated() const noexcept { return subAllocation_ != nullptr; }
     [[nodiscard]] VkDeviceSize size() const noexcept { return size_; }
     [[nodiscard]] VkDeviceAddress deviceAddress() const noexcept { return deviceAddress_; }
+    // Host pointer of offset 0 of a host-visible buffer made by createSuballocated (persistently
+    // mapped); nullptr for create() buffers (mapped only inside uploadHost / downloadHost).
+    [[nodiscard]] void* mappedData() const noexcept { return mapped_; }
     [[nodiscard]] bool valid() const noexcept { return buffer_ != VK_NULL_HANDLE; }
     [[nodiscard]] BufferSlice slice(VkDeviceSize off = 0, VkDeviceSize sz = VK_WHOLE_SIZE) const noexcept {
-        return {buffer_, off, (sz == VK_WHOLE_SIZE) ? (size_ - off) : sz};
+        return {buffer_, off, (sz == VK_WHOLE_SIZE) ? (size_ - off) : sz,
+                deviceAddress_ != 0 ? deviceAddress_ + off : VkDeviceAddress{0}};
     }
 
     // Host-visible map/copy helpers
@@ -76,6 +83,7 @@ private:
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkDeviceSize size_ = 0;
+    VkDeviceSize memoryBytes_ = 0; // dedicated VkDeviceMemory size (0 when sub-allocated)
     VkDeviceAddress deviceAddress_ = 0;
     bool hostCoherent_ = true;
     // v0.3 sub-allocation: offset in memory_, persistent mapping (host-visible only) and the lease

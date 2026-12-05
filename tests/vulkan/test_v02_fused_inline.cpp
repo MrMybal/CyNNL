@@ -387,7 +387,8 @@ TEST_CASE("Vulkan v0.2: Zero-copy read-only BufferSlice accessors in client inli
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
 
-    VkDescriptorSetLayoutCreateInfo dslCi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    VkDescriptorSetLayoutCreateInfo dslCi{};
+    dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     dslCi.bindingCount = 7;
     dslCi.pBindings = bindings;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -405,7 +406,8 @@ TEST_CASE("Vulkan v0.2: Zero-copy read-only BufferSlice accessors in client inli
     };
 
     VkPushConstantRange pcRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClientInlinePushConstants)};
-    VkPipelineLayoutCreateInfo plCi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayoutCreateInfo plCi{};
+    plCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plCi.setLayoutCount = 1;
     plCi.pSetLayouts = &dsl;
     plCi.pushConstantRangeCount = 1;
@@ -413,13 +415,15 @@ TEST_CASE("Vulkan v0.2: Zero-copy read-only BufferSlice accessors in client inli
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     REQUIRE(tbl.vkCreatePipelineLayout(dev, &plCi, nullptr, &pipeLayout) == VK_SUCCESS);
 
-    VkShaderModuleCreateInfo smCi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    VkShaderModuleCreateInfo smCi{};
+    smCi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smCi.codeSize = sizeof(cynnl::shaders::kClientInlineTestSpv);
     smCi.pCode = cynnl::shaders::kClientInlineTestSpv;
     VkShaderModule sm = VK_NULL_HANDLE;
     REQUIRE(tbl.vkCreateShaderModule(dev, &smCi, nullptr, &sm) == VK_SUCCESS);
 
-    VkComputePipelineCreateInfo cpCi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    VkComputePipelineCreateInfo cpCi{};
+    cpCi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpCi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpCi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpCi.stage.module = sm;
@@ -429,14 +433,16 @@ TEST_CASE("Vulkan v0.2: Zero-copy read-only BufferSlice accessors in client inli
     REQUIRE(tbl.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpCi, nullptr, &pipeline) == VK_SUCCESS);
 
     VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7};
-    VkDescriptorPoolCreateInfo dpCi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    VkDescriptorPoolCreateInfo dpCi{};
+    dpCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpCi.maxSets = 1;
     dpCi.poolSizeCount = 1;
     dpCi.pPoolSizes = &poolSize;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     REQUIRE(tbl.vkCreateDescriptorPool(dev, &dpCi, nullptr, &descPool) == VK_SUCCESS);
 
-    VkDescriptorSetAllocateInfo dsAi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    VkDescriptorSetAllocateInfo dsAi{};
+    dsAi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsAi.descriptorPool = descPool;
     dsAi.descriptorSetCount = 1;
     dsAi.pSetLayouts = &dsl;

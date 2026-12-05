@@ -153,6 +153,27 @@ Status HeadlessHost::submitAndWait(const std::function<void(VkCommandBuffer)>& f
     return submitOneShot(*ctx_, queue_, cmdPool_, fn);
 }
 
+ExternalVkContext HeadlessHost::externalContext() const {
+    ExternalVkContext ext{};
+    ext.instance = instance_;
+    ext.physicalDevice = physicalDevice_;
+    ext.device = device_;
+    ext.computeQueueFamilyIndex = queueFamily_;
+    ext.getInstanceProcAddr = vkGetInstanceProcAddr;
+    if (req_) {
+        ext.enabledFeatureChain = req_->featureChain(nullptr);
+        ext.enabledExtensionNames = req_->extensions.empty() ? nullptr : req_->extensions.data();
+        ext.enabledExtensionCount = static_cast<uint32_t>(req_->extensions.size());
+        if (req_->extensions.empty()) {
+            // Distinguish "no extensions enabled" from the legacy "assume all" (nullptr) convention.
+            static const char* const kNone[] = {""};
+            ext.enabledExtensionNames = kNone;
+            ext.enabledExtensionCount = 1;
+        }
+    }
+    return ext;
+}
+
 Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOptions& inOptions) {
     HeadlessHostOptions opt = inOptions;
     if (opt.readEnvironment) {
@@ -202,7 +223,8 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     if (hasDebugUtils) instExts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (hasLayerSettings) instExts.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
 
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "cynnl-headless-host";
     app.apiVersion = VK_API_VERSION_1_3;
 
@@ -211,11 +233,13 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     if (useValidation && opt.synchronizationValidation) {
         settings.push_back({kValidationLayer, "validate_sync", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &kTrue});
     }
-    VkLayerSettingsCreateInfoEXT lsci{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    VkLayerSettingsCreateInfoEXT lsci{};
+    lsci.sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT;
     lsci.settingCount = static_cast<uint32_t>(settings.size());
     lsci.pSettings = settings.empty() ? nullptr : settings.data();
 
-    VkDebugUtilsMessengerCreateInfoEXT dmci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    VkDebugUtilsMessengerCreateInfoEXT dmci{};
+    dmci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
     dmci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
     dmci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
@@ -224,7 +248,8 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     dmci.pfnUserCallback = &debugCallback;
     dmci.pUserData = host->debug_.get();
 
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
     ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
     ici.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
@@ -285,7 +310,8 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     // ---- Device (exactly what CyNNL asks for) -------------------------------------------------
     auto reqRes = queryDeviceRequirements(host->instance_, host->physicalDevice_, opt.features);
     if (!reqRes.ok()) return reqRes.status();
-    DeviceRequirements req = reqRes.value();
+    host->req_ = std::make_unique<DeviceRequirements>(reqRes.value());
+    DeviceRequirements& req = *host->req_;
     if (!req.usable()) {
         std::string missing;
         for (const auto& m : req.missingRequired) missing += (missing.empty() ? "" : ", ") + m;
@@ -293,13 +319,15 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     }
 
     const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qci.queueFamilyIndex = host->queueFamily_;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
     void* featureChain = req.featureChain(nullptr);
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = featureChain;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -310,22 +338,7 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
         return Status::error(StatusCode::Unsupported, "vkCreateDevice failed");
     }
 
-    ExternalVkContext ext{};
-    ext.instance = host->instance_;
-    ext.physicalDevice = host->physicalDevice_;
-    ext.device = host->device_;
-    ext.computeQueueFamilyIndex = host->queueFamily_;
-    ext.getInstanceProcAddr = vkGetInstanceProcAddr;
-    ext.enabledFeatureChain = featureChain;
-    ext.enabledExtensionNames = req.extensions.empty() ? nullptr : req.extensions.data();
-    ext.enabledExtensionCount = static_cast<uint32_t>(req.extensions.size());
-    if (req.extensions.empty()) {
-        // Distinguish "no extensions enabled" from the legacy "assume all" (nullptr) convention.
-        static const char* const kNone[] = {""};
-        ext.enabledExtensionNames = kNone;
-        ext.enabledExtensionCount = 1;
-    }
-
+    ExternalVkContext ext = host->externalContext();
     auto ctxRes = VkContext::create(ext);
     if (!ctxRes.ok()) return ctxRes.status();
     host->ctx_ = std::make_unique<VkContext>(std::move(ctxRes.value()));
@@ -333,7 +346,8 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
     const auto& tbl = host->ctx_->table();
     tbl.vkGetDeviceQueue(host->device_, host->queueFamily_, 0, &host->queue_);
 
-    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = host->queueFamily_;
     if (tbl.vkCreateCommandPool(host->device_, &cpci, nullptr, &host->cmdPool_) != VK_SUCCESS) {

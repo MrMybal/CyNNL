@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "cynnl/core/host_allocator.hpp"
+
 #include "cynnl/core/config.hpp"
 #include "cynnl/core/encoding.hpp"
 #include "cynnl/core/gather.hpp"
@@ -78,8 +80,8 @@ private:
     uint32_t outputDim_ = 0;
     uint32_t networkCount_ = 0;
     uint32_t mlpParamsPerNetwork_ = 0;
-    std::vector<float> encoded_;     // maxBatch * encodedDim
-    std::vector<float> encScratch_;  // encoding scratch for maxBatch samples
+    Vector<float> encoded_;     // maxBatch * encodedDim
+    Vector<float> encScratch_;  // encoding scratch for maxBatch samples
     std::vector<float> fp16Params_;  // FP16-rounded copy of one network's MLP parameters
     std::vector<float> stageIn_;     // maxBatch * inputDim  (gathered / streamed inputs)
     std::vector<float> stageOut_;    // maxBatch * outputDim (gathered / streamed outputs)
@@ -242,25 +244,25 @@ public:
     [[nodiscard]] uint64_t encParamsPerNetwork() const noexcept { return encoding_->paramCount(); }
     [[nodiscard]] uint32_t mlpParamsPerNetwork() const noexcept { return mlp_.paramsPerNetwork(); }
 
-    [[nodiscard]] std::vector<float>& mlpMasterParams() noexcept { return mlpMaster_; }
-    [[nodiscard]] const std::vector<float>& mlpMasterParams() const noexcept { return mlpMaster_; }
-    [[nodiscard]] std::vector<float>& mlpEmaParams() noexcept { return mlpEma_; }
-    [[nodiscard]] const std::vector<float>& mlpEmaParams() const noexcept { return mlpEma_; }
+    [[nodiscard]] Vector<float>& mlpMasterParams() noexcept { return mlpMaster_; }
+    [[nodiscard]] const Vector<float>& mlpMasterParams() const noexcept { return mlpMaster_; }
+    [[nodiscard]] Vector<float>& mlpEmaParams() noexcept { return mlpEma_; }
+    [[nodiscard]] const Vector<float>& mlpEmaParams() const noexcept { return mlpEma_; }
 
-    [[nodiscard]] const std::vector<uint16_t>& mlpFp16Params() const noexcept { return mlpFp16_; }
-    [[nodiscard]] const std::vector<uint16_t>& mlpEmaFp16Params() const noexcept { return mlpEmaFp16_; }
+    [[nodiscard]] const Vector<uint16_t>& mlpFp16Params() const noexcept { return mlpFp16_; }
+    [[nodiscard]] const Vector<uint16_t>& mlpEmaFp16Params() const noexcept { return mlpEmaFp16_; }
     [[nodiscard]] const QuantizedMlpWeights& mlpQuantized() const noexcept { return mlpQuant_; }
     [[nodiscard]] const QuantizedMlpWeights& mlpEmaQuantized() const noexcept { return mlpEmaQuant_; }
 
-    [[nodiscard]] std::vector<float>& encMasterParams() noexcept { return encMaster_; }
-    [[nodiscard]] const std::vector<float>& encMasterParams() const noexcept { return encMaster_; }
-    [[nodiscard]] std::vector<float>& encEmaParams() noexcept { return encEma_; }
-    [[nodiscard]] const std::vector<float>& encEmaParams() const noexcept { return encEma_; }
+    [[nodiscard]] Vector<float>& encMasterParams() noexcept { return encMaster_; }
+    [[nodiscard]] const Vector<float>& encMasterParams() const noexcept { return encMaster_; }
+    [[nodiscard]] Vector<float>& encEmaParams() noexcept { return encEma_; }
+    [[nodiscard]] const Vector<float>& encEmaParams() const noexcept { return encEma_; }
 
-    [[nodiscard]] std::vector<OptimizerState>& mlpOptimStates() noexcept { return mlpOptim_; }
-    [[nodiscard]] const std::vector<OptimizerState>& mlpOptimStates() const noexcept { return mlpOptim_; }
-    [[nodiscard]] std::vector<OptimizerState>& encOptimStates() noexcept { return encOptim_; }
-    [[nodiscard]] const std::vector<OptimizerState>& encOptimStates() const noexcept { return encOptim_; }
+    [[nodiscard]] Vector<OptimizerState>& mlpOptimStates() noexcept { return mlpOptim_; }
+    [[nodiscard]] const Vector<OptimizerState>& mlpOptimStates() const noexcept { return mlpOptim_; }
+    [[nodiscard]] Vector<OptimizerState>& encOptimStates() noexcept { return encOptim_; }
+    [[nodiscard]] const Vector<OptimizerState>& encOptimStates() const noexcept { return encOptim_; }
 
 private:
     struct InferScratch {
@@ -293,20 +295,20 @@ private:
     CpuMlp mlp_;
 
     // MLP weights across all networks
-    std::vector<float> mlpMaster_;
-    std::vector<float> mlpEma_;
-    std::vector<uint16_t> mlpFp16_;
-    std::vector<uint16_t> mlpEmaFp16_;
+    Vector<float> mlpMaster_;
+    Vector<float> mlpEma_;
+    Vector<uint16_t> mlpFp16_;
+    Vector<uint16_t> mlpEmaFp16_;
     QuantizedMlpWeights mlpQuant_;
     QuantizedMlpWeights mlpEmaQuant_;
 
     // Trainable encoding parameters across all networks
-    std::vector<float> encMaster_;
-    std::vector<float> encEma_;
+    Vector<float> encMaster_;
+    Vector<float> encEma_;
 
     // Per-network optimizer states
-    std::vector<OptimizerState> mlpOptim_;
-    std::vector<OptimizerState> encOptim_;
+    Vector<OptimizerState> mlpOptim_;
+    Vector<OptimizerState> encOptim_;
 
     // Scratch buffers reused across train steps (never touched by const member functions)
     std::vector<float> scratchEncoded_;

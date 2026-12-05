@@ -205,8 +205,69 @@ public uint cynnlPackInt8x4(int q0, int q1, int q2, int q3) {
            (uint(q3 & 0xFF) << 24u);
 }
 
-// IEEE-754 binary16 load from packed uint16 stored in ByteAddressBuffer
-public float cynnlLoadHalfAsFloat(ByteAddressBuffer buf, uint halfElemIdx) {
+// One layer of the CoopVec weight layout (mirrored by cynnl::vk::CoopLayerMeta, shader_types.hpp).
+// Defined here since 0.4 (cynnl_coopvec re-exports it) so that modules without cooperative vectors
+// can name it.
+public struct CynnlCoopLayerMeta {
+    public uint inDim;
+    public uint outDim;
+    public uint paddedIn;
+    public uint paddedOut;
+    public uint srcWeightOffset;
+    public uint srcBiasOffset;
+    public uint dstWeightHalfOff;
+    public uint dstBiasHalfOff;
+    public uint optWeightByteOff;
+    public uint useBias;
+    public uint activation;
+    public uint pad0;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Where the evaluators read a network (v0.4). Every read-only network buffer parameter of the
+// public modules is generic over one of these two interfaces, so a host passes either
+//   - bound buffers: ByteAddressBuffer / RWByteAddressBuffer (ICynnlBytes) and
+//     StructuredBuffer<T> / RWStructuredBuffer<T> (ICynnlArray<T>), as in 0.3; or
+//   - device addresses (VK_KHR_buffer_device_address, e.g. Cyveyl's PathHookContext::hostData):
+//     CynnlBytesAt and CynnlArrayAt<T>, built from GpuBuffer::deviceAddress() / BufferSlice::address.
+// Addresses: CynnlBytesAt 4-byte aligned, CynnlArrayAt<T> aligned to T; the buffer must have been
+// created with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (VkNetworkCreateInfo::deviceAddressBuffers).
+// Both forms compile to the same arithmetic.
+// ---------------------------------------------------------------------------------------------
+public interface ICynnlBytes {
+    // The 32-bit word at byteOffset (a multiple of 4).
+    public uint Load(uint byteOffset);
+}
+
+public interface ICynnlArray<T> {
+    public __subscript(uint index) -> T { get; }
+}
+
+public extension ByteAddressBuffer : ICynnlBytes {}
+public extension RWByteAddressBuffer : ICynnlBytes {}
+public extension<T> StructuredBuffer<T> : ICynnlArray<T> {}
+public extension<T> RWStructuredBuffer<T> : ICynnlArray<T> {}
+
+// Bytes at a device address (read-only use).
+public struct CynnlBytesAt : ICynnlBytes {
+    public uint64_t address;
+    public __init(uint64_t deviceAddress) { address = deviceAddress; }
+    public uint Load(uint byteOffset) {
+        return ((uint*)address)[byteOffset >> 2u];
+    }
+};
+
+// An array of T at a device address (read-only use).
+public struct CynnlArrayAt<T> : ICynnlArray<T> {
+    public uint64_t address;
+    public __init(uint64_t deviceAddress) { address = deviceAddress; }
+    public __subscript(uint index) -> T {
+        get { return ((T*)address)[index]; }
+    }
+};
+
+// IEEE-754 binary16 load from packed uint16 stored in a byte buffer
+public float cynnlLoadHalfAsFloat<TBytes : ICynnlBytes>(TBytes buf, uint halfElemIdx) {
     uint word = buf.Load((halfElemIdx >> 1u) * 4u);
     uint h16 = ((halfElemIdx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
     return f16tof32(h16);
@@ -215,7 +276,7 @@ public float cynnlLoadHalfAsFloat(ByteAddressBuffer buf, uint halfElemIdx) {
 // Loads two consecutive halves. Fast path when the index is even (one aligned 32-bit load);
 // odd indices (e.g. parameter blocks written by 0.2 with an odd paramOffset) fall back to two
 // scalar loads instead of an unaligned ByteAddressBuffer access.
-public float2 cynnlLoadHalf2AsFloat2(ByteAddressBuffer buf, uint halfIdx) {
+public float2 cynnlLoadHalf2AsFloat2<TBytes : ICynnlBytes>(TBytes buf, uint halfIdx) {
     if ((halfIdx & 1u) != 0u) {
         return float2(cynnlLoadHalfAsFloat(buf, halfIdx), cynnlLoadHalfAsFloat(buf, halfIdx + 1u));
     }

@@ -2,25 +2,32 @@
 #
 # slangc resolution (lazy: done by cynnl_resolve_slangc(), called on first use):
 #   1. CYNNL_SLANGC_PATH (explicit path, must exist)
-#   2. slangc found on the system (PATH, $VULKAN_SDK/Bin, $SLANG_ROOT/bin)
+#   2. slangc of the Cyngine toolchains (CYNGINE_ROOT/Toolchains/slang/<version>/Win64/bin,
+#      ~/.cyngine/toolchains/slang/<version>/Linux64/bin), then the system (PATH, $VULKAN_SDK/Bin,
+#      $SLANG_ROOT/bin)
 #   3. CYNNL_FETCH_SLANG=ON: official prebuilt release CYNNL_SLANG_VERSION, downloaded with a
 #      pinned SHA256 (file(DOWNLOAD ... EXPECTED_HASH)) and extracted with file(ARCHIVE_EXTRACT).
+#      Never with FETCHCONTENT_FULLY_DISCONNECTED=ON: configuring then downloads nothing.
 #
 # Results:
 #   CYNNL_SLANGC           cache FILEPATH, resolved slangc executable
-#   CYNNL_SLANG_VERSION    cache STRING, pinned Slang release (default 2026.23)
+#   CYNNL_SLANG_VERSION    cache STRING, pinned Slang release (default 2026.23.1, as Cyngine)
 #   CYNNL_SLANGC_VERSION   cache STRING (internal), version reported by `slangc -v`
 
 include_guard(GLOBAL)
 
 set(CYNNL_SLANGC_PATH "" CACHE FILEPATH "Optional explicit path to slangc executable")
-set(CYNNL_SLANG_VERSION "2026.23" CACHE STRING "Pinned Slang release (auto-fetched slangc must report this version)")
+set(CYNNL_SLANG_VERSION "2026.23.1" CACHE STRING "Pinned Slang release (auto-fetched slangc must report this version)")
 set(CYNNL_SLANG_SHA256 "" CACHE STRING
     "SHA256 of the slang-<version>-<platform>.zip archive; only needed when CYNNL_SLANG_VERSION is not a pinned release")
 option(CYNNL_FETCH_SLANG "Automatically download the official prebuilt slangc when not found" ON)
 
 # SHA256 of the official release archives
 # https://github.com/shader-slang/slang/releases/download/v<ver>/slang-<ver>-<platform>.zip
+# 2026.23.1 (Cyngine's pin, CyngineCore/Cyngine.cytools): the Linux archive is a .tar.gz.
+set(_CYNNL_SLANG_SHA256_2026.23.1_windows-x86_64 88957ecbd51e0c45f6eab1c884138dc8a8f77a7f6b8963c9f01931a12e2eca43)
+set(_CYNNL_SLANG_SHA256_2026.23.1_linux-x86_64   2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea)
+set(_CYNNL_SLANG_EXT_2026.23.1_linux-x86_64      tar.gz)
 set(_CYNNL_SLANG_SHA256_2026.23_windows-x86_64  9fce5e31cc458a6e5752843c7b32f2f3c523efffdc65fad2031208fc0495c8b2)
 set(_CYNNL_SLANG_SHA256_2026.23_windows-aarch64 1305277cb0632326792cd4d57046ad08ad1588bc17d3d56e1a8183df3f7fc855)
 set(_CYNNL_SLANG_SHA256_2026.23_linux-x86_64    fba1b115f1a30875ca446967fc3fd4ca8371fbfe12c9f9b4655295912f06aee8)
@@ -81,8 +88,17 @@ function(_cynnl_fetch_slangc out_var)
     endif()
 
     if(NOT EXISTS "${_slangc}" OR NOT _stamp_hash STREQUAL _sha256)
-        set(_url "https://github.com/shader-slang/slang/releases/download/v${_ver}/slang-${_ver}-${_platform}.zip")
-        set(_archive "${_base}/slang-${_ver}-${_platform}.zip")
+        if(FETCHCONTENT_FULLY_DISCONNECTED)
+            message(FATAL_ERROR
+                "CyNNL: slangc ${_ver} not found and FETCHCONTENT_FULLY_DISCONNECTED=ON forbids the download. "
+                "Pass -DCYNNL_SLANGC_PATH=<path/to/slangc>.")
+        endif()
+        set(_ext "zip")
+        if(DEFINED _CYNNL_SLANG_EXT_${_ver}_${_platform})
+            set(_ext "${_CYNNL_SLANG_EXT_${_ver}_${_platform}}")
+        endif()
+        set(_url "https://github.com/shader-slang/slang/releases/download/v${_ver}/slang-${_ver}-${_platform}.${_ext}")
+        set(_archive "${_base}/slang-${_ver}-${_platform}.${_ext}")
         message(STATUS "CyNNL: downloading ${_url}")
         file(DOWNLOAD "${_url}" "${_archive}"
             EXPECTED_HASH SHA256=${_sha256}
@@ -125,9 +141,15 @@ function(cynnl_resolve_slangc)
         endif()
         set(_slangc "${CYNNL_SLANGC_PATH}")
     else()
+        set(_cyngine_root "$ENV{CYNGINE_ROOT}")
+        if(NOT _cyngine_root)
+            get_filename_component(_cyngine_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../CyngineCore" ABSOLUTE)
+        endif()
         find_program(CYNNL_SLANGC_SYSTEM
             NAMES slangc
             HINTS
+                "${_cyngine_root}/Toolchains/slang/${CYNNL_SLANG_VERSION}/Win64/bin"
+                "$ENV{HOME}/.cyngine/toolchains/slang/${CYNNL_SLANG_VERSION}/Linux64/bin"
                 "$ENV{VULKAN_SDK}/Bin"
                 "$ENV{VULKAN_SDK}/bin"
                 "$ENV{SLANG_ROOT}/bin"
@@ -136,13 +158,13 @@ function(cynnl_resolve_slangc)
         mark_as_advanced(CYNNL_SLANGC_SYSTEM)
         if(CYNNL_SLANGC_SYSTEM)
             set(_slangc "${CYNNL_SLANGC_SYSTEM}")
-        elseif(CYNNL_FETCH_SLANG)
+        elseif(CYNNL_FETCH_SLANG AND NOT FETCHCONTENT_FULLY_DISCONNECTED)
             _cynnl_fetch_slangc(_slangc)
             set(_fetched TRUE)
         else()
             message(FATAL_ERROR
                 "CyNNL: slangc not found! Install Slang ${CYNNL_SLANG_VERSION}, pass -DCYNNL_SLANGC_PATH=..., "
-                "or enable -DCYNNL_FETCH_SLANG=ON.")
+                "or enable -DCYNNL_FETCH_SLANG=ON (not with FETCHCONTENT_FULLY_DISCONNECTED=ON).")
         endif()
     endif()
 

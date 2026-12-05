@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "cynnl/core/host_allocator.hpp"
+
 #include "cynnl/core/config.hpp"
 #include "cynnl/core/types.hpp"
 
@@ -16,8 +18,8 @@ struct OptimizerState {
     uint64_t step = 0;
     float currentLossScale = 128.0f;
     uint32_t goodStepsSinceOverflow = 0;
-    std::vector<float> m; // First moment (Adam) or velocity (SGD momentum)
-    std::vector<float> v; // Second moment (Adam)
+    Vector<float> m; // First moment (Adam) or velocity (SGD momentum)
+    Vector<float> v; // Second moment (Adam)
 
     void init(size_t paramCount, const OptimizerConfig& cfg);
 };

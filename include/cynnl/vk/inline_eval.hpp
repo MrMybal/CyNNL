@@ -20,6 +20,10 @@
 // them in the same queue, the host records its own barrier: COMPUTE_SHADER / SHADER_STORAGE_WRITE ->
 // <its shader stage> / SHADER_STORAGE_READ (VkContext::memoryBarrier, or barrierComputeToCompute for
 // a compute consumer).
+//
+// Inputs and outputs of cynnlEvalInline follow the conventions written at the top of
+// cynnl/vk/network.hpp (domain of each encoding, no unit or frame assumed, FP32 values): the inline
+// path reads the same numbers as recordInfer, one sample per call.
 
 #pragma once
 
@@ -44,6 +48,9 @@ inline constexpr uint32_t kInlineFlagUseEma = 1u;        // bound parameters are
 inline constexpr uint32_t kInlineFlagDp4aLive = 2u;      // INT8 buffers re-quantized by every train step
 inline constexpr uint32_t kInlineFlagCoopVecLive = 4u;   // CoopVec buffers re-synced by every train step
 inline constexpr uint32_t kInlineFlagHasEncParams = 8u;  // the encoding has trainable grids
+// v0.4: the CoopVec buffers hold the network (activeInferBackend() == GpuCoopVec): cynnlEvalInline
+// of cynnl_inline_eval_coopvec takes the CoopVec path, the FP16 path otherwise.
+inline constexpr uint32_t kInlineFlagCoopVecReady = 16u;
 
 struct InlineEvalDesc {
     uint32_t version = kInlineEvalDescVersion;
@@ -113,6 +120,28 @@ struct InlineInferBindings {
 };
 
 [[nodiscard]] InlineInferBindings inlineInferBindings(const VkNetwork& net, bool useEma);
+
+// Device addresses of the same buffers (v0.4), in InlineBinding order: mirrors the Slang struct
+// CynnlInlineAddresses (cynnl_inline_eval.slang) for a host that reaches the network through
+// VK_KHR_buffer_device_address (Cyveyl's path hooks: PathHookContext::hostData), in push
+// constants, a uniform or a storage buffer (88 bytes, 8-byte aligned; scalar and std430 alike).
+struct InlineInferAddresses {
+    VkDeviceAddress encodingSlices = 0;
+    VkDeviceAddress gridLevels = 0;
+    VkDeviceAddress encodingParamsFp16 = 0;
+    VkDeviceAddress mlpLayers = 0;
+    VkDeviceAddress mlpFp16 = 0;
+    VkDeviceAddress int8Weights = 0;
+    VkDeviceAddress int8Scales = 0;
+    VkDeviceAddress mlpFp32 = 0;
+    VkDeviceAddress coopLayers = 0;
+    VkDeviceAddress coopWeights = 0;
+    VkDeviceAddress coopBiases = 0;
+};
+static_assert(sizeof(InlineInferAddresses) == 88, "InlineInferAddresses must match CynnlInlineAddresses");
+
+// Fails unless the network was created with VkNetworkCreateInfo::deviceAddressBuffers.
+[[nodiscard]] Result<InlineInferAddresses> inlineInferAddresses(const VkNetwork& net, bool useEma);
 
 // Host-visible storage + uniform buffer holding one InlineEvalDesc (bind it as a
 // StructuredBuffer<CynnlInlineEvalDesc> or a ConstantBuffer<CynnlInlineEvalDesc>).

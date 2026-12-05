@@ -27,6 +27,7 @@ struct DescriptorArenaDesc {
     uint32_t frameSlots = 3;           // frames in flight the host cycles through with beginFrame()
     uint32_t setsPerPool = 256;        // pool growth granularity
     uint32_t maxBuffersPerSet = 16;    // storage buffers per set (pool sizing)
+    uint32_t maxImagesPerSet = 8;      // v0.4: sampled + storage images per set (pool sizing)
     // Without explicit beginFrame() calls (0.2-style usage) the arena rotates to the next slot after
     // this many sets and recycles it: safe only if fewer sets than frameSlots * this are in flight.
     uint32_t implicitRotateSets = 4096;
@@ -74,6 +75,10 @@ struct ComputeKernelDesc {
     std::span<const uint32_t> spirv;
     const char* entryPoint = "main";
     uint32_t storageBufferCount = 0;    // bindings 0..N-1 of set 0, all VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    // v0.4: images after the buffers: bindings N..N+S-1 are VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE (read
+    // with Load / texelFetch, no sampler), N+S..N+S+T-1 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE.
+    uint32_t sampledImageCount = 0;
+    uint32_t storageImageCount = 0;
     uint32_t pushConstantBytes = 0;
     uint32_t requiredSubgroupSize = 0;  // 0 = driver choice; honoured only with subgroupSizeControl
     bool requireFullSubgroups = false;  // honoured only with computeFullSubgroups
@@ -82,6 +87,12 @@ struct ComputeKernelDesc {
     // ([vk::constant_id(i)] in Slang). Empty = no specialization.
     std::span<const uint32_t> specializationConstants{};
     VkPipelineCache pipelineCache = VK_NULL_HANDLE; // VK_NULL_HANDLE = ExternalVkContext::pipelineCache
+};
+
+// v0.4: one image binding of ComputeKernel::bind (sampled images first, then storage images).
+struct ImageBinding {
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL; // layout the image is in when the dispatch runs
 };
 
 enum class BindingHint : uint32_t {
@@ -113,6 +124,12 @@ public:
                 const void* pushConstants, uint32_t pushConstantBytes,
                 DescriptorArena* arena, BindingHint hint = BindingHint::Transient);
 
+    // v0.4: same, with the images of the kernel (exactly sampledImageCount + storageImageCount,
+    // sampled images first).
+    Status bind(VkCommandBuffer cmd, std::span<const BufferSlice> buffers, std::span<const ImageBinding> images,
+                const void* pushConstants, uint32_t pushConstantBytes,
+                DescriptorArena* arena, BindingHint hint = BindingHint::Transient);
+
     void dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y = 1, uint32_t z = 1) const noexcept;
     // `groups` 1D workgroups folded into (x, y) (+ z as-is); see cynnlLinearGroupIndex().
     void dispatchLinear(VkCommandBuffer cmd, uint64_t groups, uint32_t z = 1) const noexcept;
@@ -125,6 +142,8 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     uint32_t bufferCount_ = 0;
+    uint32_t sampledCount_ = 0;
+    uint32_t storageImageCount_ = 0;
     uint32_t pcBytes_ = 0;
     bool pushDescriptors_ = false;
 

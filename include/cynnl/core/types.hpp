@@ -89,6 +89,20 @@ enum class ExecutionBackend : uint8_t {
     Auto = 255
 };
 
+// Stable name of a backend, for logs and statistics (v0.4): "cpu-ref", "fp16", "dp4a",
+// "coopmat", "coopvec", "auto".
+[[nodiscard]] constexpr const char* executionBackendName(ExecutionBackend backend) noexcept {
+    switch (backend) {
+    case ExecutionBackend::CpuRef:     return "cpu-ref";
+    case ExecutionBackend::GpuFp16:    return "fp16";
+    case ExecutionBackend::GpuDp4a:    return "dp4a";
+    case ExecutionBackend::GpuCoopMat: return "coopmat";
+    case ExecutionBackend::GpuCoopVec: return "coopvec";
+    case ExecutionBackend::Auto:       return "auto";
+    }
+    return "unknown";
+}
+
 enum class CpuPrecisionMode : uint8_t {
     Fp32 = 0,
     Fp16Emulated = 1,

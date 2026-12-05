@@ -5,13 +5,16 @@
 // VK_NV_cooperative_vector (compile with the spvCooperativeVectorNV capability, SPIR-V 1.6):
 //   import cynnl;
 //   import cynnl_inline_eval_coopvec;
+// Its cynnlEvalInline overloads have the signature of cynnl_inline_eval's and take precedence over
+// it (non-generic), so the same host code builds the FP16 and the CoopVec variant.
 
 module cynnl_inline_eval_coopvec;
 
 import cynnl_common;
 import cynnl_encodings;
-import cynnl_coopvec;
-import cynnl_inline_eval;
+import cynnl_mlp_inline;
+__exported import cynnl_coopvec; // CynnlCoopLayerMeta, ICynnlCoopVecBytes, the CoopVec MLP evaluators
+__exported import cynnl_inline_eval;
 
 void cynnlInlineCoopVecStore<int OutN>(CoopVec<half, OutN> y, uint outputDim, inout float outVec[CYNNL_MAX_HIDDEN]) {
     for (uint o = 0u; o < outputDim; ++o) {
@@ -19,10 +22,10 @@ void cynnlInlineCoopVecStore<int OutN>(CoopVec<half, OutN> y, uint outputDim, in
     }
 }
 
-void cynnlInlineCoopVecEval<int HidN>(
+void cynnlInlineCoopVecEval<int HidN, TCoopLayers : ICynnlArray<CynnlCoopLayerMeta>, TCoopBytes : ICynnlCoopVecBytes>(
     CynnlInlineEvalDesc desc, float enc[CYNNL_MAX_HIDDEN], uint rowMajorHalfOff, uint optByteOff, uint biasHalfOff,
-    bool opt, StructuredBuffer<CynnlCoopLayerMeta> gCoopLayers, ByteAddressBuffer gCoopWeights,
-    ByteAddressBuffer gCoopBiases, CynnlActivationParams ap, inout float outVec[CYNNL_MAX_HIDDEN])
+    bool opt, TCoopLayers gCoopLayers, TCoopBytes gCoopWeights,
+    TCoopBytes gCoopBiases, CynnlActivationParams ap, inout float outVec[CYNNL_MAX_HIDDEN])
 {
     CoopVec<half, HidN> h = cynnlMlpEvalCoopVecHidden<HidN>(enc, desc.paddedEncodedDim, desc.numLayers, rowMajorHalfOff,
                                                            optByteOff, biasHalfOff, opt, gCoopLayers, gCoopWeights,
@@ -49,15 +52,15 @@ void cynnlInlineCoopVecEval<int HidN>(
 // Limits (cynnl::vk::queryInlineCompatibility): outputDim <= 64, paddedEncodedDim <= 128,
 // hiddenWidth in {16, 32, 64, 128}, 1..6 hidden layers. The CoopVec buffers follow training only
 // when (desc.flags & CYNNL_INLINE_FLAG_COOPVEC_LIVE) != 0.
-public void cynnlEvalInlineCoopVec(
+public void cynnlEvalInlineCoopVec<TSlices : ICynnlArray<CynnlEncodingSliceDesc>, TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParamsFp16 : ICynnlBytes, TCoopLayers : ICynnlArray<CynnlCoopLayerMeta>, TCoopBytes : ICynnlCoopVecBytes>(
     CynnlInlineEvalDesc desc,
     uint networkId,
-    StructuredBuffer<CynnlEncodingSliceDesc> gSlices,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    ByteAddressBuffer gEncParamsFp16,
-    StructuredBuffer<CynnlCoopLayerMeta> gCoopLayers,
-    ByteAddressBuffer gCoopWeights,
-    ByteAddressBuffer gCoopBiases,
+    TSlices gSlices,
+    TGridLevels gGridLevels,
+    TEncParamsFp16 gEncParamsFp16,
+    TCoopLayers gCoopLayers,
+    TCoopBytes gCoopWeights,
+    TCoopBytes gCoopBiases,
     float inVec[CYNNL_MAX_HIDDEN],
     out float outVec[CYNNL_MAX_HIDDEN])
 {
@@ -85,5 +88,49 @@ public void cynnlEvalInlineCoopVec(
         cynnlInlineCoopVecEval<64>(desc, enc, rowMajorHalfOff, optByteOff, biasHalfOff, opt, gCoopLayers, gCoopWeights, gCoopBiases, ap, outVec);
     } else {
         cynnlInlineCoopVecEval<128>(desc, enc, rowMajorHalfOff, optByteOff, biasHalfOff, opt, gCoopLayers, gCoopWeights, gCoopBiases, ap, outVec);
+    }
+}
+
+// =============================================================================================
+// One interface for both paths (v0.4): see cynnl_inline_eval.slang
+// =============================================================================================
+public bool cynnlInlineCoopVecReady(CynnlInlineEvalDesc desc) {
+    return (desc.flags & CYNNL_INLINE_FLAG_COOPVEC_READY) != 0u;
+}
+
+// CoopVec path when the network's CoopVec buffers are ready (CYNNL_INLINE_FLAG_COOPVEC_READY),
+// FP16 path otherwise.
+public void cynnlEvalInline(
+    CynnlInlineEvalDesc desc,
+    uint networkId,
+    CynnlInlineBuffers net,
+    float inVec[CYNNL_MAX_HIDDEN],
+    out float outVec[CYNNL_MAX_HIDDEN])
+{
+    if (cynnlInlineCoopVecReady(desc)) {
+        cynnlEvalInlineCoopVec(desc, networkId, net.encodingSlices, net.gridLevels, net.encodingParamsFp16,
+                               net.coopLayers, net.coopWeights, net.coopBiases, inVec, outVec);
+    } else {
+        cynnlEvalInlineFp16(desc, networkId, net.encodingSlices, net.gridLevels, net.encodingParamsFp16,
+                            net.mlpLayers, net.mlpFp16, inVec, outVec);
+    }
+}
+
+public void cynnlEvalInline(
+    CynnlInlineEvalDesc desc,
+    uint networkId,
+    CynnlInlineAddresses net,
+    float inVec[CYNNL_MAX_HIDDEN],
+    out float outVec[CYNNL_MAX_HIDDEN])
+{
+    if (cynnlInlineCoopVecReady(desc)) {
+        cynnlEvalInlineCoopVec(desc, networkId, CynnlArrayAt<CynnlEncodingSliceDesc>(net.encodingSlices),
+                               CynnlArrayAt<CynnlGridLevelDesc>(net.gridLevels), CynnlBytesAt(net.encodingParamsFp16),
+                               CynnlArrayAt<CynnlCoopLayerMeta>(net.coopLayers), CynnlBytesAt(net.coopWeights),
+                               CynnlBytesAt(net.coopBiases), inVec, outVec);
+    } else {
+        cynnlEvalInlineFp16(desc, networkId, CynnlArrayAt<CynnlEncodingSliceDesc>(net.encodingSlices),
+                            CynnlArrayAt<CynnlGridLevelDesc>(net.gridLevels), CynnlBytesAt(net.encodingParamsFp16),
+                            CynnlArrayAt<CynnlLayerDesc>(net.mlpLayers), CynnlBytesAt(net.mlpFp16), inVec, outVec);
     }
 }

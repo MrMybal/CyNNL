@@ -31,6 +31,29 @@ struct CoopVecInferPC {
 [[vk::push_constant]]
 ConstantBuffer<CoopVecInferPC> pc;
 
+// Fixed at pipeline creation: VkNetwork specializes each CoopVec pipeline on its network's widths
+// and weight layout, so the driver compiles the one width combination it needs instead of all of
+// them (about 128 with both layouts; unspecialized, NVIDIA drivers take minutes to build these
+// pipelines and do not keep them in their disk cache). 0 = read the value from the push constants
+// (a pipeline built without specialization).
+[vk::constant_id(0)] const uint kCynnlSpecHiddenWidth = 0u;
+[vk::constant_id(1)] const uint kCynnlSpecPaddedInputDim = 0u;
+[vk::constant_id(2)] const uint kCynnlSpecPaddedOutputDim = 0u;
+[vk::constant_id(3)] const uint kCynnlSpecWeightLayout = 0u; // 1 = row-major, 2 = optimal
+
+uint coopHiddenWidth() {
+    return (kCynnlSpecHiddenWidth != 0u) ? kCynnlSpecHiddenWidth : pc.hiddenWidth;
+}
+uint coopPaddedInputDim() {
+    return (kCynnlSpecPaddedInputDim != 0u) ? kCynnlSpecPaddedInputDim : pc.paddedInputDim;
+}
+uint coopPaddedOutputDim() {
+    return (kCynnlSpecPaddedOutputDim != 0u) ? kCynnlSpecPaddedOutputDim : ((pc.outputDim + 15u) & ~15u);
+}
+bool coopOptimalLayout() {
+    return (kCynnlSpecWeightLayout != 0u) ? (kCynnlSpecWeightLayout == 2u) : (pc.useOptimalLayout != 0u);
+}
+
 [[vk::binding(0, 0)]] StructuredBuffer<CynnlCoopLayerMeta> gCoopLayers;
 [[vk::binding(1, 0)]] ByteAddressBuffer                    gWeightBytes;
 [[vk::binding(2, 0)]] ByteAddressBuffer                    gBiasBytes;
@@ -48,7 +71,8 @@ CoopVec<half, N> loadCoopVecInput<int N>(uint inBase, uint validDim) {
 }
 
 CoopVec<half, HidN> evalCoopVecHidden<int HidN>(uint inBase, CynnlActivationParams ap) {
-    bool opt = (pc.useOptimalLayout != 0u);
+    bool opt = coopOptimalLayout();
+    uint padIn = coopPaddedInputDim();
     CynnlCoopLayerMeta l0 = gCoopLayers[0u];
     uint wOff0 = opt
         ? (pc.netOptWeightByteOff + l0.optWeightByteOff)
@@ -56,19 +80,19 @@ CoopVec<half, HidN> evalCoopVecHidden<int HidN>(uint inBase, CynnlActivationPara
     uint bOff0 = (pc.netBiasHalfOff + l0.dstBiasHalfOff) * 2u;
 
     CoopVec<half, HidN> h;
-    if (pc.paddedInputDim == 16u) {
+    if (padIn == 16u) {
         h = cynnlCoopVecLinear<16, HidN>(loadCoopVecInput<16>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 32u) {
+    } else if (padIn == 32u) {
         h = cynnlCoopVecLinear<32, HidN>(loadCoopVecInput<32>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 48u) {
+    } else if (padIn == 48u) {
         h = cynnlCoopVecLinear<48, HidN>(loadCoopVecInput<48>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 64u) {
+    } else if (padIn == 64u) {
         h = cynnlCoopVecLinear<64, HidN>(loadCoopVecInput<64>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 80u) {
+    } else if (padIn == 80u) {
         h = cynnlCoopVecLinear<80, HidN>(loadCoopVecInput<80>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 96u) {
+    } else if (padIn == 96u) {
         h = cynnlCoopVecLinear<96, HidN>(loadCoopVecInput<96>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
-    } else if (pc.paddedInputDim == 112u) {
+    } else if (padIn == 112u) {
         h = cynnlCoopVecLinear<112, HidN>(loadCoopVecInput<112>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
     } else {
         h = cynnlCoopVecLinear<128, HidN>(loadCoopVecInput<128>(inBase, pc.inputDim), gWeightBytes, wOff0, gBiasBytes, bOff0, opt);
@@ -91,7 +115,7 @@ CoopVec<half, HidN> evalCoopVecHidden<int HidN>(uint inBase, CynnlActivationPara
 void storeOutputs<int HidN, int OutN>(CoopVec<half, HidN> h, uint s, CynnlActivationParams ap) {
     CoopVec<half, OutN> y = cynnlCoopVecLayer<HidN, OutN>(h, gCoopLayers[pc.numLayers - 1u], pc.netRowMajorWeightHalfOff,
                                                           pc.netOptWeightByteOff, pc.netBiasHalfOff,
-                                                          pc.useOptimalLayout != 0u, gWeightBytes, gBiasBytes, ap);
+                                                          coopOptimalLayout(), gWeightBytes, gBiasBytes, ap);
     uint outBase = s * pc.outputDim;
     for (uint o = 0u; o < pc.outputDim; ++o) {
         gOutputs[outBase + o] = float(y[int(o)]);
@@ -101,7 +125,7 @@ void storeOutputs<int HidN, int OutN>(CoopVec<half, HidN> h, uint s, CynnlActiva
 // Output width dispatch: paddedOut in {16, 32, 48, 64} (host guarantees outputDim <= 64).
 void evalAndStore<int HidN>(uint inBase, uint s, CynnlActivationParams ap) {
     CoopVec<half, HidN> h = evalCoopVecHidden<HidN>(inBase, ap);
-    uint paddedOut = (pc.outputDim + 15u) & ~15u;
+    uint paddedOut = coopPaddedOutputDim();
     if (paddedOut <= 16u)      storeOutputs<HidN, 16>(h, s, ap);
     else if (paddedOut == 32u) storeOutputs<HidN, 32>(h, s, ap);
     else if (paddedOut == 48u) storeOutputs<HidN, 48>(h, s, ap);
@@ -127,8 +151,9 @@ public void mainInferCoopVec(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_G
 
     uint inBase = s * pc.inputDim;
     // Host guarantees hiddenWidth in {16, 32, 64, 128}.
-    if (pc.hiddenWidth == 16u)      evalAndStore<16>(inBase, s, ap);
-    else if (pc.hiddenWidth == 32u) evalAndStore<32>(inBase, s, ap);
-    else if (pc.hiddenWidth == 64u) evalAndStore<64>(inBase, s, ap);
+    uint hid = coopHiddenWidth();
+    if (hid == 16u)      evalAndStore<16>(inBase, s, ap);
+    else if (hid == 32u) evalAndStore<32>(inBase, s, ap);
+    else if (hid == 64u) evalAndStore<64>(inBase, s, ap);
     else                            evalAndStore<128>(inBase, s, ap);
 }

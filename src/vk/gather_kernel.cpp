@@ -3,7 +3,6 @@
 
 #include "cynnl/vk/gather_kernel.hpp"
 
-#include "gather_samples_spv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,8 +76,10 @@ Result<GatherKernel> GatherKernel::create(const VkContext& ctx, uint32_t maxFram
     GatherKernel g;
     g.ctx_ = ctx;
 
+    auto spirv = ctx.programSpirv("gather_samples");
+    if (!spirv.ok()) return spirv.status();
     ComputeKernelDesc kd{};
-    kd.spirv = shaders::getGatherSamplesSpv();
+    kd.spirv = spirv.value();
     kd.entryPoint = "mainGatherSamples";
     kd.storageBufferCount = 6;
     kd.pushConstantBytes = sizeof(GatherPC);

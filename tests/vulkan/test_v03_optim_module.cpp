@@ -67,7 +67,7 @@ struct Scenario {
     uint32_t seed = 1;
 };
 
-float maxViolation(const std::vector<float>& gpu, const std::vector<float>& cpu) {
+float maxViolation(std::span<const float> gpu, std::span<const float> cpu) {
     // Largest |gpu - cpu| / (kAbsTol + kRelTol |cpu|): <= 1 passes.
     float worst = 0.0f;
     for (size_t i = 0; i < cpu.size(); ++i) {

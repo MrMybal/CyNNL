@@ -3,6 +3,8 @@
 
 #include "cynnl/vk/context.hpp"
 
+#include "cynnl/vk/shader_source.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -14,6 +16,8 @@ namespace {
 // Flat view of every feature bit CyNNL cares about (supported OR enabled).
 struct FeatureFlags {
     bool shaderInt16 = false;
+    bool shaderInt64 = false;
+    bool storageImageWriteWithoutFormat = false;
     bool shaderFloat16 = false;
     bool storageBuffer16Bit = false;
     bool uniformAndStorageBuffer16Bit = false;
@@ -36,6 +40,8 @@ struct FeatureFlags {
 FeatureFlags intersect(const FeatureFlags& a, const FeatureFlags& b) {
     FeatureFlags r;
     r.shaderInt16 = a.shaderInt16 && b.shaderInt16;
+    r.shaderInt64 = a.shaderInt64 && b.shaderInt64;
+    r.storageImageWriteWithoutFormat = a.storageImageWriteWithoutFormat && b.storageImageWriteWithoutFormat;
     r.shaderFloat16 = a.shaderFloat16 && b.shaderFloat16;
     r.storageBuffer16Bit = a.storageBuffer16Bit && b.storageBuffer16Bit;
     r.uniformAndStorageBuffer16Bit = a.uniformAndStorageBuffer16Bit && b.uniformAndStorageBuffer16Bit;
@@ -65,6 +71,8 @@ FeatureFlags parseFeatureChain(const void* chain) {
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
             auto* s = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(base);
             f.shaderInt16 |= on(s->features.shaderInt16);
+            f.shaderInt64 |= on(s->features.shaderInt64);
+            f.storageImageWriteWithoutFormat |= on(s->features.shaderStorageImageWriteWithoutFormat);
             break;
         }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
@@ -191,14 +199,20 @@ SupportedInfo querySupported(VkPhysicalDevice pd) {
     const bool hasAtomicFloatExt = info.hasExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     const bool hasReplExt = info.hasExt(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
 
-    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
-    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
-    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rc{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT};
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features f11{};
+    f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{};
+    cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{};
+    af.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rc{};
+    rc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f11;
     f11.pNext = &f12;
     f12.pNext = &f13;
@@ -207,7 +221,8 @@ SupportedInfo querySupported(VkPhysicalDevice pd) {
     if (hasAtomicFloatExt) { *tail = &af; tail = &af.pNext; }
     if (hasReplExt) { *tail = &rc; tail = &rc.pNext; }
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
-    VkPhysicalDeviceCooperativeVectorFeaturesNV cv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV};
+    VkPhysicalDeviceCooperativeVectorFeaturesNV cv{};
+    cv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV;
     if (info.hasExt(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME)) { *tail = &cv; tail = &cv.pNext; }
 #endif
     vkGetPhysicalDeviceFeatures2(pd, &f2);
@@ -327,7 +342,13 @@ Result<DeviceRequirements> queryDeviceRequirements(VkInstance instance,
     req.features12.shaderInt8 = b(s.shaderInt8);
     req.features12.storageBuffer8BitAccess = b(s.storageBuffer8Bit);
 
-    if (request.bufferDeviceAddress) req.features12.bufferDeviceAddress = b(s.bufferDeviceAddress);
+    if (request.bufferDeviceAddress) {
+        req.features12.bufferDeviceAddress = b(s.bufferDeviceAddress);
+        // v0.4: shaders reach buffers through 64-bit addresses (CynnlBytesAt, CynnlInlineAddresses).
+        req.features2.features.shaderInt64 = b(s.shaderInt64);
+    }
+    // v0.4: VkNetwork::recordInferImages writes its output image without a declared format.
+    req.features2.features.shaderStorageImageWriteWithoutFormat = b(s.storageImageWriteWithoutFormat);
     if (request.dp4a) req.features13.shaderIntegerDotProduct = b(s.shaderIntegerDotProduct);
     if (request.subgroupSizeControl) {
         req.features13.subgroupSizeControl = b(s.subgroupSizeControl);
@@ -438,12 +459,16 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
 #endif
 
     // ---- Properties & limits -----------------------------------------------------------------
-    VkPhysicalDeviceSubgroupProperties sgProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    VkPhysicalDeviceVulkan11Properties props11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
-    VkPhysicalDeviceVulkan13Properties props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
-    VkPhysicalDevicePushDescriptorPropertiesKHR pushProps{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
-    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    VkPhysicalDeviceSubgroupProperties sgProps{};
+    sgProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceVulkan11Properties props11{};
+    props11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    VkPhysicalDeviceVulkan13Properties props13{};
+    props13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+    VkPhysicalDevicePushDescriptorPropertiesKHR pushProps{};
+    pushProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &sgProps;
     sgProps.pNext = &props11;
     props11.pNext = &props13;
@@ -489,6 +514,8 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
     caps.supportsSubgroupSizeControl = f.subgroupSizeControl;
     caps.supportsComputeFullSubgroups = f.computeFullSubgroups;
     caps.supportsBufferDeviceAddress = f.bufferDeviceAddress;
+    caps.supportsInt64 = f.shaderInt64;
+    caps.supportsStorageImageWriteWithoutFormat = f.storageImageWriteWithoutFormat;
     caps.supportsFloat32AtomicAdd = atomicFloatExt && f.float32AtomicAdd;
     caps.supportsDp4a = caps.supportsFp16 && f.shaderIntegerDotProduct &&
                         (props13.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
@@ -500,12 +527,14 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
                                caps.supportsStorageBuffer16Bit && caps.supportsVulkanMemoryModel &&
                                caps.supportsSubgroupArithmetic &&
                                vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR != nullptr;
-    if (coopMatUsable) {
+    caps.coopMatDisabledByHost = coopMatUsable && ext.disableCooperativeMatrix;
+    if (coopMatUsable && !ext.disableCooperativeMatrix) {
         uint32_t propCount = 0;
         vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(ext.physicalDevice, &propCount, nullptr);
         if (propCount > 0) {
-            std::vector<VkCooperativeMatrixPropertiesKHR> cmProps(
-                propCount, VkCooperativeMatrixPropertiesKHR{VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+            VkCooperativeMatrixPropertiesKHR cmPropsInit{};
+            cmPropsInit.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            std::vector<VkCooperativeMatrixPropertiesKHR> cmProps(propCount, cmPropsInit);
             vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(ext.physicalDevice, &propCount, cmProps.data());
 
             auto fp16AB = [](const VkCooperativeMatrixPropertiesKHR& p) {
@@ -543,8 +572,10 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
         (caps.coopMatM == 16u && caps.coopMatN == 16u && caps.coopMatK == 16u) &&
         caps.coopMatSupportsFp16Accum && canRunWave32; // infer/fwd/dX kernels accumulate in FP16
 
-    if (coopVecExt && f.cooperativeVector && caps.supportsReplicatedComposites && caps.supportsFp16 &&
-        f.vulkanMemoryModel) {
+    const bool coopVecUsable = coopVecExt && f.cooperativeVector && caps.supportsReplicatedComposites &&
+                               caps.supportsFp16 && f.vulkanMemoryModel;
+    caps.coopVecDisabledByHost = coopVecUsable && ext.disableCooperativeVector;
+    if (coopVecUsable && !ext.disableCooperativeVector) {
         caps.supportsCoopVec = true;
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
         caps.coopVecSupportsOptimalLayout =
@@ -570,6 +601,51 @@ Result<VkContext> VkContext::create(const ExternalVkContext& ext) {
         : ExecutionBackend::GpuFp16;
 
     return ctx;
+}
+
+Result<std::span<const uint32_t>> VkContext::programSpirv(std::string_view name) const {
+    if (s_->ext.shaderSource != nullptr) {
+        const std::span<const uint32_t> words = s_->ext.shaderSource->spirv(name);
+        if (!words.empty()) {
+            if (Status st = validateSpirv(words, name); !st.ok()) {
+                return st;
+            }
+            return words;
+        }
+    }
+    const std::span<const uint32_t> embedded = embeddedSpirv(name);
+    if (!embedded.empty()) {
+        return embedded;
+    }
+    return Status::error(StatusCode::Unsupported,
+                         "no SPIR-V for CyNNL program '" + std::string(name) +
+                             (hasEmbeddedSpirv() ? "' (unknown program)"
+                                                 : "': cynnl_vk embeds none, give it in ExternalVkContext::shaderSource"));
+}
+
+DeviceMemoryStats VkContext::deviceMemoryStats() const noexcept {
+    DeviceMemoryStats stats;
+    if (s_) {
+        stats.allocatedBytes = s_->memAllocated.load(std::memory_order_relaxed);
+        stats.peakBytes = s_->memPeak.load(std::memory_order_relaxed);
+        stats.allocationCount = s_->memCount.load(std::memory_order_relaxed);
+    }
+    return stats;
+}
+
+void VkContext::noteDeviceMemoryAllocated(uint64_t bytes) const noexcept {
+    if (!s_) return;
+    const uint64_t now = s_->memAllocated.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    s_->memCount.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t peak = s_->memPeak.load(std::memory_order_relaxed);
+    while (now > peak && !s_->memPeak.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+}
+
+void VkContext::noteDeviceMemoryFreed(uint64_t bytes) const noexcept {
+    if (!s_) return;
+    s_->memAllocated.fetch_sub(bytes, std::memory_order_relaxed);
+    s_->memCount.fetch_sub(1u, std::memory_order_relaxed);
 }
 
 Result<uint32_t> VkContext::findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required) const {
@@ -601,13 +677,15 @@ bool VkContext::isHostCoherent(uint32_t memoryTypeIndex) const noexcept {
 void VkContext::memoryBarrier(VkCommandBuffer cmd,
                               VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
                               VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) const noexcept {
-    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    VkMemoryBarrier2 mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     mb.srcStageMask = srcStage;
     mb.srcAccessMask = srcAccess;
     mb.dstStageMask = dstStage;
     mb.dstAccessMask = dstAccess;
 
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &mb;
     s_->table.vkCmdPipelineBarrier2(cmd, &dep);

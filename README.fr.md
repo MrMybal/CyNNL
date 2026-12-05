@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.3.0</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.4.0</strong></a></p>
       <p><sub>Distribution</sub><br>Compilation des sources</p>
     </td>
   </tr>
@@ -18,9 +18,9 @@
 
 CyNNL est une bibliothèque C++20, Slang et Vulkan destinée aux développeurs qui intègrent de petits réseaux neuronaux dans un moteur de rendu. Elle associe encodages graphiques différentiables, inférence fusionnée en une passe et entraînement online de petits MLP, ainsi qu’un backend CPU de référence multithread. Elle ne dépend ni de Python, ni de CUDA, ni d’un moteur particulier.
 
-> **0.3.0 · Distribution des sources**
+> **0.4.0 · Distribution des sources**
 >
-> Compilez les sources et validez le backend choisi sur votre matériel. Consultez les [notes de version et limites](VERSION.fr.md) et, pour passer de la 0.2, le [guide de migration](docs/migration-0.3.fr.md). Aucun statut stable, alpha ou bêta n’a été établi.
+> Compilez les sources et validez le backend choisi sur votre matériel. Consultez les [notes de version et limites](VERSION.fr.md) et, pour passer de la 0.3, le [guide de migration](docs/migration-0.4.fr.md). Les moteurs qui compilent eux-mêmes les sources de CyNNL lisent le [manifeste de construction](docs/BuildManifest.fr.md). Aucun statut stable, alpha ou bêta n’a été établi.
 
 ## Ce que vous pouvez construire
 
@@ -64,7 +64,7 @@ ctest --test-dir build/vk-release --output-on-failure
 
 Passez `-DCYNNL_SLANGC_PATH=/path/to/slangc` à la configuration pour choisir votre compilateur. `CYNNL_VK_DEVICE=AMD` ou `NVIDIA` filtre les périphériques des tests et benchmarks ; cette variable ne choisit pas le périphérique fourni par l’hôte à la bibliothèque.
 
-Après `cmake --install`, utilisez le paquet avec `find_package(CyNNL 0.3 CONFIG REQUIRED)` et liez `cynnl::core` ou `cynnl::vk` ; `cynnl_add_slang_shader` permet de compiler vos propres kernels Slang avec les modules publics.
+Après `cmake --install`, utilisez le paquet avec `find_package(CyNNL 0.4 CONFIG REQUIRED)` et liez `cynnl::core` ou `cynnl::vk` ; `cynnl_add_slang_shader` permet de compiler vos propres kernels Slang avec les modules publics.
 
 Pour intégrer plutôt les sources via `add_subdirectory`, liez simplement `cynnl::core` ou `cynnl::vk` (les tests et benchmarks passent automatiquement à `OFF` lorsque CyNNL est un sous-projet, et `CYNNL_PUBLIC_SLANG_DIR` est exposé en variable cache et propriété de cible) :
 

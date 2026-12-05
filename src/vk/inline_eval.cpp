@@ -113,6 +113,7 @@ Result<InlineEvalDesc> makeInlineEvalDesc(const VkNetwork& net, bool useEma) {
         d.flags |= kInlineFlagCoopVecLive;
     }
     if (hasEncParams) d.flags |= kInlineFlagHasEncParams;
+    if (inferBackend == ExecutionBackend::GpuCoopVec) d.flags |= kInlineFlagCoopVecReady;
     d.activeInferBackend = static_cast<uint32_t>(inferBackend);
     d.leakyAlpha = cfg.mlp.leakyReluAlpha;
     d.softplusBeta = cfg.mlp.softplusBeta;
@@ -160,6 +161,31 @@ InlineInferBindings inlineInferBindings(const VkNetwork& net, bool useEma) {
     set(B::CoopWeights, net.mlpCoopVecWeightsBuffer(useEma));
     set(B::CoopBiases, net.mlpCoopVecBiasesBuffer(useEma));
     return b;
+}
+
+Result<InlineInferAddresses> inlineInferAddresses(const VkNetwork& net, bool useEma) {
+    const InlineInferBindings b = inlineInferBindings(net, useEma);
+    using B = InlineBinding;
+    for (const BufferSlice& slice : b.slices) {
+        if (slice.address == 0u) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "inlineInferAddresses: the network was not created with "
+                                 "VkNetworkCreateInfo::deviceAddressBuffers");
+        }
+    }
+    InlineInferAddresses a{};
+    a.encodingSlices = b[B::EncodingSlices].address;
+    a.gridLevels = b[B::GridLevels].address;
+    a.encodingParamsFp16 = b[B::EncodingParamsFp16].address;
+    a.mlpLayers = b[B::MlpLayers].address;
+    a.mlpFp16 = b[B::MlpFp16].address;
+    a.int8Weights = b[B::Int8Weights].address;
+    a.int8Scales = b[B::Int8Scales].address;
+    a.mlpFp32 = b[B::MlpFp32].address;
+    a.coopLayers = b[B::CoopLayers].address;
+    a.coopWeights = b[B::CoopWeights].address;
+    a.coopBiases = b[B::CoopBiases].address;
+    return a;
 }
 
 Result<InlineEvalDescBuffer> InlineEvalDescBuffer::create(const VkContext& ctx, const VkNetwork& net,

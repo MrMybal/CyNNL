@@ -23,11 +23,11 @@ public struct CynnlLayerDesc {
 // ===========================================================================
 // Universal FP16 Inline MLP Evaluator (per-thread in registers, any Vulkan 1.3 GPU)
 // ===========================================================================
-public void cynnlMlpEvalFp16(
+public void cynnlMlpEvalFp16<TLayers : ICynnlArray<CynnlLayerDesc>, TFp16Params : ICynnlBytes>(
     uint numLayers,
     uint netMlpParamOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gFp16Params,
+    TLayers gLayers,
+    TFp16Params gFp16Params,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -68,15 +68,15 @@ public void cynnlMlpEvalFp16(
 // INT8 DP4a Inline MLP Evaluator (VK_KHR_shader_integer_dot_product)
 // Exact match with CPU Int8Dp4aEmulated (per-channel weight scale + per-sample act scale)
 // ===========================================================================
-public void cynnlMlpEvalDp4a(
+public void cynnlMlpEvalDp4a<TLayers : ICynnlArray<CynnlLayerDesc>, TInt8Weights : ICynnlBytes, TInt8Scales : ICynnlArray<float>, TMlpFloatParams : ICynnlArray<float>>(
     uint numLayers,
     uint netQuantWeightByteOffset,
     uint netQuantScaleOffset,
     uint netBiasFloatOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gInt8Weights,
-    StructuredBuffer<float> gInt8Scales,
-    StructuredBuffer<float> gMlpFloatParams,
+    TLayers gLayers,
+    TInt8Weights gInt8Weights,
+    TInt8Scales gInt8Scales,
+    TMlpFloatParams gMlpFloatParams,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -155,7 +155,7 @@ public bool cynnlMlpIsFixedWidth(uint hiddenWidth) {
 }
 
 // Shape checks shared by both paths (see the preconditions above).
-bool cynnlMlpFixedWidthShapeOk(uint hiddenWidth, uint numLayers, StructuredBuffer<CynnlLayerDesc> gLayers) {
+bool cynnlMlpFixedWidthShapeOk<TLayers : ICynnlArray<CynnlLayerDesc>>(uint hiddenWidth, uint numLayers, TLayers gLayers) {
     if (!cynnlMlpIsFixedWidth(hiddenWidth) || numLayers < 2u) {
         return false;
     }
@@ -172,11 +172,11 @@ bool cynnlMlpFixedWidthShapeOk(uint hiddenWidth, uint numLayers, StructuredBuffe
 }
 
 // True when cynnlMlpEvalFp16W<hiddenWidth> may evaluate this network.
-public bool cynnlMlpFp16FixedWidthOk(
+public bool cynnlMlpFp16FixedWidthOk<TLayers : ICynnlArray<CynnlLayerDesc>>(
     uint hiddenWidth,
     uint numLayers,
     uint netMlpParamOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers)
+    TLayers gLayers)
 {
     if (!cynnlMlpFixedWidthShapeOk(hiddenWidth, numLayers, gLayers)) {
         return false;
@@ -190,10 +190,10 @@ public bool cynnlMlpFp16FixedWidthOk(
 }
 
 // True when cynnlMlpEvalDp4aW<hiddenWidth> may evaluate this network.
-public bool cynnlMlpDp4aFixedWidthOk(
+public bool cynnlMlpDp4aFixedWidthOk<TLayers : ICynnlArray<CynnlLayerDesc>>(
     uint hiddenWidth,
     uint numLayers,
-    StructuredBuffer<CynnlLayerDesc> gLayers)
+    TLayers gLayers)
 {
     if (!cynnlMlpFixedWidthShapeOk(hiddenWidth, numLayers, gLayers)) {
         return false;
@@ -208,7 +208,7 @@ public bool cynnlMlpDp4aFixedWidthOk(
 
 // acc + dot(row, x) for one FP16 weight row of W halves starting at an even half index, two halves
 // per 32-bit load: the even-row path of cynnlMlpEvalFp16, operation for operation.
-float cynnlFp16RowDotFixed<int W>(ByteAddressBuffer gFp16Params, uint rowHalfBase, float acc, float x[W]) {
+float cynnlFp16RowDotFixed<int W, TFp16Params : ICynnlBytes>(TFp16Params gFp16Params, uint rowHalfBase, float acc, float x[W]) {
     [ForceUnroll]
     for (int j = 0; j < W / 2; ++j) {
         uint word = gFp16Params.Load((rowHalfBase + uint(2 * j)) * 2u);
@@ -218,11 +218,11 @@ float cynnlFp16RowDotFixed<int W>(ByteAddressBuffer gFp16Params, uint rowHalfBas
     return acc;
 }
 
-public void cynnlMlpEvalFp16W<int W>(
+public void cynnlMlpEvalFp16W<int W, TLayers : ICynnlArray<CynnlLayerDesc>, TFp16Params : ICynnlBytes>(
     uint numLayers,
     uint netMlpParamOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gFp16Params,
+    TLayers gLayers,
+    TFp16Params gFp16Params,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -286,15 +286,15 @@ public void cynnlMlpEvalFp16W<int W>(
     }
 }
 
-public void cynnlMlpEvalDp4aW<int W>(
+public void cynnlMlpEvalDp4aW<int W, TLayers : ICynnlArray<CynnlLayerDesc>, TInt8Weights : ICynnlBytes, TInt8Scales : ICynnlArray<float>, TMlpFloatParams : ICynnlArray<float>>(
     uint numLayers,
     uint netQuantWeightByteOffset,
     uint netQuantScaleOffset,
     uint netBiasFloatOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gInt8Weights,
-    StructuredBuffer<float> gInt8Scales,
-    StructuredBuffer<float> gMlpFloatParams,
+    TLayers gLayers,
+    TInt8Weights gInt8Weights,
+    TInt8Scales gInt8Scales,
+    TMlpFloatParams gMlpFloatParams,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -417,12 +417,12 @@ public void cynnlMlpEvalDp4aW<int W>(
 public static const uint CYNNL_MLP_FP16_AUTO_MAX_WIDTH = 128u;
 public static const uint CYNNL_MLP_DP4A_AUTO_MAX_WIDTH = 64u;
 
-public void cynnlMlpEvalFp16Auto(
+public void cynnlMlpEvalFp16Auto<TLayers : ICynnlArray<CynnlLayerDesc>, TFp16Params : ICynnlBytes>(
     uint hiddenWidth,
     uint numLayers,
     uint netMlpParamOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gFp16Params,
+    TLayers gLayers,
+    TFp16Params gFp16Params,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -447,17 +447,17 @@ public void cynnlMlpEvalFp16Auto(
 // bound above CYNNL_MLP_DP4A_AUTO_MAX_WIDTH only when hiddenWidth is a compile-time or
 // specialization constant, so that the driver keeps a single variant (VkNetwork's DP4a kernels
 // do this).
-public void cynnlMlpEvalDp4aAutoUpTo(
+public void cynnlMlpEvalDp4aAutoUpTo<TLayers : ICynnlArray<CynnlLayerDesc>, TInt8Weights : ICynnlBytes, TInt8Scales : ICynnlArray<float>, TMlpFloatParams : ICynnlArray<float>>(
     uint hiddenWidth,
     uint maxAutoWidth,
     uint numLayers,
     uint netQuantWeightByteOffset,
     uint netQuantScaleOffset,
     uint netBiasFloatOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gInt8Weights,
-    StructuredBuffer<float> gInt8Scales,
-    StructuredBuffer<float> gMlpFloatParams,
+    TLayers gLayers,
+    TInt8Weights gInt8Weights,
+    TInt8Scales gInt8Scales,
+    TMlpFloatParams gMlpFloatParams,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {
@@ -478,16 +478,16 @@ public void cynnlMlpEvalDp4aAutoUpTo(
                      gLayers, gInt8Weights, gInt8Scales, gMlpFloatParams, actParams, bufA);
 }
 
-public void cynnlMlpEvalDp4aAuto(
+public void cynnlMlpEvalDp4aAuto<TLayers : ICynnlArray<CynnlLayerDesc>, TInt8Weights : ICynnlBytes, TInt8Scales : ICynnlArray<float>, TMlpFloatParams : ICynnlArray<float>>(
     uint hiddenWidth,
     uint numLayers,
     uint netQuantWeightByteOffset,
     uint netQuantScaleOffset,
     uint netBiasFloatOffset,
-    StructuredBuffer<CynnlLayerDesc> gLayers,
-    ByteAddressBuffer gInt8Weights,
-    StructuredBuffer<float> gInt8Scales,
-    StructuredBuffer<float> gMlpFloatParams,
+    TLayers gLayers,
+    TInt8Weights gInt8Weights,
+    TInt8Scales gInt8Scales,
+    TMlpFloatParams gMlpFloatParams,
     CynnlActivationParams actParams,
     inout float bufA[CYNNL_MAX_HIDDEN])
 {

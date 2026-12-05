@@ -19,12 +19,13 @@ GpuBuffer::~GpuBuffer() {
 
 GpuBuffer::GpuBuffer(GpuBuffer&& other) noexcept
     : ctx_(std::move(other.ctx_)), buffer_(other.buffer_), memory_(other.memory_),
-      size_(other.size_), deviceAddress_(other.deviceAddress_), hostCoherent_(other.hostCoherent_),
+      size_(other.size_), memoryBytes_(other.memoryBytes_), deviceAddress_(other.deviceAddress_), hostCoherent_(other.hostCoherent_),
       memoryOffset_(other.memoryOffset_), mapped_(other.mapped_), subAllocation_(std::move(other.subAllocation_)) {
     other.ctx_ = VkContext{};
     other.buffer_ = VK_NULL_HANDLE;
     other.memory_ = VK_NULL_HANDLE;
     other.size_ = 0;
+    other.memoryBytes_ = 0;
     other.deviceAddress_ = 0;
     other.memoryOffset_ = 0;
     other.mapped_ = nullptr;
@@ -37,6 +38,8 @@ GpuBuffer& GpuBuffer::operator=(GpuBuffer&& other) noexcept {
         buffer_ = other.buffer_;
         memory_ = other.memory_;
         size_ = other.size_;
+        memoryBytes_ = other.memoryBytes_;
+        other.memoryBytes_ = 0;
         deviceAddress_ = other.deviceAddress_;
         hostCoherent_ = other.hostCoherent_;
         memoryOffset_ = other.memoryOffset_;
@@ -57,10 +60,11 @@ void GpuBuffer::destroy() noexcept {
     if (ctx_.valid()) {
         const auto& tbl = ctx_.table();
         if (buffer_ != VK_NULL_HANDLE) {
-            tbl.vkDestroyBuffer(ctx_.device(), buffer_, nullptr);
+            tbl.vkDestroyBuffer(ctx_.device(), buffer_, ctx_.allocationCallbacks());
         }
         if (memory_ != VK_NULL_HANDLE && !subAllocation_) {
-            tbl.vkFreeMemory(ctx_.device(), memory_, nullptr);
+            tbl.vkFreeMemory(ctx_.device(), memory_, ctx_.allocationCallbacks());
+            ctx_.noteDeviceMemoryFreed(memoryBytes_);
         }
     }
     subAllocation_.reset(); // returns the range to its DeviceAllocator (after the buffer is gone)
@@ -79,7 +83,8 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
                                     VkMemoryPropertyFlags memProps) {
     const VkDeviceSize allocSize = (size == 0) ? 16 : size;
 
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = allocSize;
     bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -89,7 +94,7 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
     buf.size_ = allocSize;
 
     const auto& tbl = ctx.table();
-    if (const VkResult vr = tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &buf.buffer_); vr != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkCreateBuffer(ctx.device(), &bci, ctx.allocationCallbacks(), &buf.buffer_); vr != VK_SUCCESS) {
         return Status::deviceError(vr, "vkCreateBuffer failed");
     }
 
@@ -102,10 +107,12 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
         return memTypeRes.status();
     }
 
-    VkMemoryAllocateFlagsInfo flagsInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    VkMemoryAllocateFlagsInfo flagsInfo{};
+    flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memTypeRes.value();
     buf.hostCoherent_ = ctx.isHostCoherent(memTypeRes.value());
@@ -113,10 +120,13 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
         mai.pNext = &flagsInfo;
     }
 
-    if (const VkResult vr = tbl.vkAllocateMemory(ctx.device(), &mai, nullptr, &buf.memory_); vr != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkAllocateMemory(ctx.device(), &mai, ctx.allocationCallbacks(), &buf.memory_); vr != VK_SUCCESS) {
+        buf.memory_ = VK_NULL_HANDLE;
         buf.destroy();
         return Status::deviceError(vr, "vkAllocateMemory failed");
     }
+    buf.memoryBytes_ = mai.allocationSize;
+    ctx.noteDeviceMemoryAllocated(mai.allocationSize);
 
     if (const VkResult vr = tbl.vkBindBufferMemory(ctx.device(), buf.buffer_, buf.memory_, 0); vr != VK_SUCCESS) {
         buf.destroy();
@@ -125,7 +135,8 @@ Result<GpuBuffer> GpuBuffer::create(const VkContext& ctx,
 
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u &&
         tbl.vkGetBufferDeviceAddress != nullptr) {
-        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         bdai.buffer = buf.buffer_;
         buf.deviceAddress_ = tbl.vkGetBufferDeviceAddress(ctx.device(), &bdai);
     }
@@ -148,7 +159,8 @@ Result<GpuBuffer> GpuBuffer::createSuballocated(const VkContext& ctx,
     }
     const VkDeviceSize allocSize = (size == 0) ? 16 : size;
 
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = allocSize;
     bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -158,7 +170,7 @@ Result<GpuBuffer> GpuBuffer::createSuballocated(const VkContext& ctx,
     buf.size_ = allocSize;
 
     const auto& tbl = ctx.table();
-    if (const VkResult r = tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &buf.buffer_); r != VK_SUCCESS) {
+    if (const VkResult r = tbl.vkCreateBuffer(ctx.device(), &bci, ctx.allocationCallbacks(), &buf.buffer_); r != VK_SUCCESS) {
         buf.buffer_ = VK_NULL_HANDLE;
         return Status::deviceError(r,
                              "vkCreateBuffer failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
@@ -184,7 +196,8 @@ Result<GpuBuffer> GpuBuffer::createSuballocated(const VkContext& ctx,
                              "vkBindBufferMemory failed (VkResult " + std::to_string(static_cast<int>(r)) + ")");
     }
     if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0u && tbl.vkGetBufferDeviceAddress != nullptr) {
-        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         bdai.buffer = buf.buffer_;
         buf.deviceAddress_ = tbl.vkGetBufferDeviceAddress(ctx.device(), &bdai);
     }
@@ -197,7 +210,8 @@ Status GpuBuffer::flushSubAllocation(bool doFlush) const {
     }
     // The allocator aligns non-coherent sub-allocations to nonCoherentAtomSize and pads them to it.
     const VkDeviceSize atom = std::max<VkDeviceSize>(ctx_.limits().nonCoherentAtomSize, 1);
-    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     range.memory = memory_;
     range.offset = memoryOffset_;
     range.size = alignUp64(size_, atom);
@@ -237,7 +251,8 @@ Status GpuBuffer::uploadHost(const void* data, VkDeviceSize bytes, VkDeviceSize 
     }
     std::memcpy(static_cast<char*>(mapped) + dstOffset, data, static_cast<size_t>(bytes));
     if (!hostCoherent_) {
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         range.memory = memory_;
         range.offset = 0;
         range.size = VK_WHOLE_SIZE;
@@ -274,7 +289,8 @@ Status GpuBuffer::downloadHost(void* dst, VkDeviceSize bytes, VkDeviceSize srcOf
                              "vkMapMemory failed during downloadHost (VkResult " + std::to_string(static_cast<int>(r)) + ")");
     }
     if (!hostCoherent_) {
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         range.memory = memory_;
         range.offset = 0;
         range.size = VK_WHOLE_SIZE;
@@ -289,7 +305,8 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
                      const std::function<void(VkCommandBuffer)>& recordFn) {
     const auto& tbl = ctx.table();
 
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
@@ -299,7 +316,8 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
         return Status::deviceError(vr, "vkAllocateCommandBuffers failed");
     }
 
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (const VkResult vr = tbl.vkBeginCommandBuffer(cmd, &bi); vr != VK_SUCCESS) {
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
@@ -313,14 +331,16 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
         return Status::deviceError(vr, "vkEndCommandBuffer failed");
     }
 
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
-    if (const VkResult vr = tbl.vkCreateFence(ctx.device(), &fci, nullptr, &fence); vr != VK_SUCCESS) {
+    if (const VkResult vr = tbl.vkCreateFence(ctx.device(), &fci, ctx.allocationCallbacks(), &fence); vr != VK_SUCCESS) {
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
         return Status::deviceError(vr, "vkCreateFence failed");
     }
 
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
 
@@ -331,7 +351,7 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
     }
 
     if (subRes != VK_SUCCESS) {
-        tbl.vkDestroyFence(ctx.device(), fence, nullptr);
+        tbl.vkDestroyFence(ctx.device(), fence, ctx.allocationCallbacks());
         tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
         return Status::deviceError(subRes,
                              "vkQueueSubmit failed (VkResult " + std::to_string(static_cast<int>(subRes)) + ")");
@@ -344,7 +364,7 @@ Status submitOneShot(const VkContext& ctx, VkQueue queue, VkCommandPool pool,
                              "vkWaitForFences failed (VkResult " + std::to_string(static_cast<int>(waitRes)) + ")");
     }
 
-    tbl.vkDestroyFence(ctx.device(), fence, nullptr);
+    tbl.vkDestroyFence(ctx.device(), fence, ctx.allocationCallbacks());
     tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &cmd);
     return Status::success();
 }

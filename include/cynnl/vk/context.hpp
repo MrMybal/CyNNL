@@ -8,15 +8,33 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
+// Third-party header: compiled without CyNNL's (or the host's) warnings.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Weverything"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
 #include <volk.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cynnl::vk {
+
+class IShaderBinarySource; // shader_source.hpp
 
 // Non-owning Vulkan context injected by the host application/engine.
 // cynnl_vk NEVER creates or destroys VkInstance or VkDevice.
@@ -39,6 +57,31 @@ struct ExternalVkContext {
     uint32_t enabledExtensionCount = 0;
     // Optional host pipeline cache used for every CyNNL compute pipeline (not owned).
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+
+    // ---- v0.4 ----------------------------------------------------------------------------------
+    // The host's Vulkan allocation callbacks, given to every vkCreate* / vkAllocateMemory and the
+    // matching vkDestroy* / vkFreeMemory CyNNL calls (buffers, memory, pipelines, layouts,
+    // descriptor pools, fences, command pools, query pools). nullptr: the driver's allocator.
+    // Cyveyl: interop::VulkanDeviceInfo::allocationCallbacks. Not owned; must outlive every CyNNL
+    // object of this context.
+    const VkAllocationCallbacks* allocationCallbacks = nullptr;
+    // Two paths, chosen at run time on what the device ENABLED (never on the vendor):
+    // VK_NV_cooperative_vector when it is enabled, otherwise VK_KHR_cooperative_matrix when it is,
+    // otherwise scalar FP16. These force the slower paths even when the device has the extension
+    // (comparison, tests, a faulty driver). HardwareCapabilities and every VkNetwork then behave as
+    // if the extension was not enabled.
+    bool disableCooperativeVector = false;
+    bool disableCooperativeMatrix = false;
+    // SPIR-V of CyNNL's compute programs (shader_source.hpp). nullptr: the programs embedded in
+    // cynnl_vk. Not owned; must outlive every CyNNL object of this context.
+    const IShaderBinarySource* shaderSource = nullptr;
+};
+
+// Device memory CyNNL allocated through one VkContext (all its copies), v0.4.
+struct DeviceMemoryStats {
+    uint64_t allocatedBytes = 0;  // vkAllocateMemory bytes alive now
+    uint64_t peakBytes = 0;       // highest allocatedBytes since the context was created
+    uint32_t allocationCount = 0; // VkDeviceMemory objects alive now
 };
 
 // Device limits CyNNL validates dispatches and allocations against.
@@ -78,10 +121,14 @@ struct HardwareCapabilities {
     bool supportsComputeFullSubgroups = false;
     bool supportsSubgroupArithmetic = false;
     bool supportsBufferDeviceAddress = false; // Vulkan 1.2 BDA (for GPU CoopVec layout conversion)
+    bool supportsInt64 = false;               // shaderInt64 (v0.4: shaders reading through device addresses)
+    bool supportsStorageImageWriteWithoutFormat = false; // v0.4: VkNetwork::recordInferImages output images
     bool supportsFloat32AtomicAdd = false;    // VK_EXT_shader_atomic_float (hardware float atomicAdd)
     bool supportsPushDescriptor = false;      // VK_KHR_push_descriptor
     bool supportsReplicatedComposites = false;// VK_EXT_shader_replicated_composites
     bool enabledFeaturesKnown = false;        // true when the host passed enabledFeatureChain
+    bool coopVecDisabledByHost = false;       // ExternalVkContext::disableCooperativeVector removed it
+    bool coopMatDisabledByHost = false;       // ExternalVkContext::disableCooperativeMatrix removed it
 
     uint32_t subgroupSize = 32;
     uint32_t minSubgroupSize = 32;
@@ -170,6 +217,21 @@ public:
     [[nodiscard]] VkDevice device() const noexcept { return s_->ext.device; }
     [[nodiscard]] uint32_t computeQueueFamilyIndex() const noexcept { return s_->ext.computeQueueFamilyIndex; }
     [[nodiscard]] VkPipelineCache pipelineCache() const noexcept { return s_->ext.pipelineCache; }
+    // The host's allocation callbacks (ExternalVkContext::allocationCallbacks), or nullptr.
+    [[nodiscard]] const VkAllocationCallbacks* allocationCallbacks() const noexcept {
+        return s_->ext.allocationCallbacks;
+    }
+    [[nodiscard]] const IShaderBinarySource* shaderSource() const noexcept { return s_->ext.shaderSource; }
+    // SPIR-V of a CyNNL program (shader_source.hpp): the host's source first, then the embedded
+    // copy. Error when neither has it.
+    [[nodiscard]] Result<std::span<const uint32_t>> programSpirv(std::string_view name) const;
+
+    // Device memory CyNNL allocated on this context, readable at any time from any thread.
+    [[nodiscard]] DeviceMemoryStats deviceMemoryStats() const noexcept;
+    // Internal accounting, called by CyNNL's allocation helpers around vkAllocateMemory /
+    // vkFreeMemory (GpuBuffer, StagingRing, DeviceAllocator).
+    void noteDeviceMemoryAllocated(uint64_t bytes) const noexcept;
+    void noteDeviceMemoryFreed(uint64_t bytes) const noexcept;
     [[nodiscard]] const VolkDeviceTable& table() const noexcept { return s_->table; }
     [[nodiscard]] const HardwareCapabilities& capabilities() const noexcept { return s_->caps; }
     [[nodiscard]] const DeviceLimits& limits() const noexcept { return s_->caps.limits; }
@@ -204,6 +266,9 @@ private:
         VolkDeviceTable table{};
         HardwareCapabilities caps{};
         VkPhysicalDeviceMemoryProperties memProps{};
+        mutable std::atomic<uint64_t> memAllocated{0};
+        mutable std::atomic<uint64_t> memPeak{0};
+        mutable std::atomic<uint32_t> memCount{0};
     };
     std::shared_ptr<State> s_;
 };

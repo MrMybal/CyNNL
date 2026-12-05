@@ -98,6 +98,43 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
+# v0.4 one inline interface for both paths: the same source in Cyveyl's two variants
+# (CYVEYL_COOPVEC), with Cyveyl's flags, through bound buffers or device addresses.
+set(_cynnl_inline_common_variants "")
+foreach(_coop IN ITEMS 0 1)
+    foreach(_addr IN ITEMS 0 1)
+        set(_name inline_common_test)
+        set(_defs "")
+        set(_caps "")
+        if(_coop)
+            string(APPEND _name "_coopvec")
+            list(APPEND _defs CYVEYL_COOPVEC=1)
+            set(_caps CAPABILITIES spvCooperativeVectorNV)
+        endif()
+        if(_addr)
+            string(APPEND _name "_addr")
+            list(APPEND _defs CYNNL_TEST_ADDRESSES=1)
+        endif()
+        set(_defargs "")
+        if(_defs)
+            set(_defargs DEFINES ${_defs})
+        endif()
+        cynnl_add_slang_shader(
+            NAME ${_name}
+            SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inline_common_test.slang"
+            ENTRY mainInlineCommon
+            STAGE compute
+            PROFILE spirv_1_6
+            ${_caps}
+            ${_defargs}
+            EXTRA_ARGS -fvk-use-scalar-layout
+            OUTPUT_DIR "${_vk_test_gen_dir}"
+            DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+        )
+        list(APPEND _cynnl_inline_common_variants "${_vk_test_gen_dir}/${_name}_spv.hpp")
+    endforeach()
+endforeach()
+
 add_executable(cynnl-tests-vulkan
     main.cpp
     vk_test_harness.cpp
@@ -113,6 +150,10 @@ add_executable(cynnl-tests-vulkan
     test_v03_gather_kernel.cpp
     test_v03_shader_types.cpp
     test_v03_mlp_fixed_width.cpp
+    test_v04_host.cpp
+    test_v04_inline_common.cpp
+    test_v04_record.cpp
+    test_v04_images.cpp
     "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
     "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
@@ -121,6 +162,7 @@ add_executable(cynnl-tests-vulkan
     "${_vk_test_gen_dir}/shader_types_test_spv.hpp"
     "${_vk_test_gen_dir}/mlp_fixed_width_fp16_test_spv.hpp"
     "${_vk_test_gen_dir}/mlp_fixed_width_dp4a_test_spv.hpp"
+    ${_cynnl_inline_common_variants}
 )
 
 target_include_directories(cynnl-tests-vulkan
@@ -134,6 +176,10 @@ target_link_libraries(cynnl-tests-vulkan
         cynnl::vk_headless
         doctest::doctest
 )
+
+# v0.4: the folder of the compiled programs, for SpirvLibrary::loadDirectory
+target_compile_definitions(cynnl-tests-vulkan PRIVATE
+    CYNNL_TEST_SPIRV_DIR="${CYNNL_SPIRV_OUTPUT_DIR}")
 
 cynnl_configure_target(cynnl-tests-vulkan)
 add_test(NAME cynnl-tests-vulkan COMMAND cynnl-tests-vulkan)

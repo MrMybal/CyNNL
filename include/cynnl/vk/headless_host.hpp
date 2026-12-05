@@ -53,6 +53,11 @@ public:
     [[nodiscard]] std::string lastValidationError() const;
     void resetValidationCounters() noexcept;
 
+    // The ExternalVkContext of this device (feature chain and extensions it was created with),
+    // valid while the host lives: to create another VkContext on the same device (v0.4), e.g. with
+    // allocation callbacks, a shader source or a cooperative path disabled.
+    [[nodiscard]] ExternalVkContext externalContext() const;
+
     // Records with `fn` into a one-shot command buffer, submits and waits.
     Status submitAndWait(const std::function<void(VkCommandBuffer)>& fn) const;
 
@@ -70,6 +75,7 @@ private:
     uint32_t queueFamily_ = 0;
     VkQueue queue_ = VK_NULL_HANDLE;
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
+    std::unique_ptr<DeviceRequirements> req_;
     std::unique_ptr<VkContext> ctx_;
 };
 

@@ -1,16 +1,23 @@
 // Copyright (c) 2026 CyNNL Contributors
 // SPDX-License-Identifier: MIT
 
-// Persistent CPU thread pool behind cynnl::parallelFor / cynnl::parallelReduce.
+// CPU parallelism behind cynnl::parallelFor / cynnl::parallelReduce.
 //
 // Contract:
-//  * The pool is started lazily on the first parallel call and lives until process exit
-//    (it is intentionally never destroyed, so it is safe to use from static destructors and
+//  * With a host executor installed (executor.hpp, setParallelExecutor), every chunk runs on the
+//    host's threads and CyNNL creates no thread.
+//  * Otherwise CyNNL's own pool is started on the first parallel call. It lives until
+//    shutdownThreadPool() or until an executor is installed; a process that ends without either
+//    keeps it (never joined during static destruction, so it is safe from static destructors and
 //    from a DLL). Its size is threadCount() participants: the calling thread plus
 //    threadCount() - 1 worker threads.
-//  * threadCount(): value set by setThreadCount(n) if n > 0, otherwise the environment
-//    variable CYNNL_THREADS (if a valid integer >= 1), otherwise
-//    std::thread::hardware_concurrency(). Clamped to [1, 256].
+//  * threadCount(): value set by setThreadCount(n) if n > 0; otherwise the executor's
+//    concurrency() when one is installed; otherwise the environment variable CYNNL_THREADS (if a
+//    valid integer >= 1), otherwise std::thread::hardware_concurrency(). Clamped to [1, 256].
+//    CPU training gradients are summed from one partial per chunk, in chunk order: a given
+//    threadCount() gives the same bits on every machine and with or without an executor. Fix it
+//    with setThreadCount() when training must be reproducible across machines. Inference and
+//    encodings do not depend on it.
 //  * Partitioning is static and deterministic: for a given threadCount() the chunk
 //    boundaries are exactly those of CyNNL 0.2 (see parallelWorkerCount). The workerIndex
 //    passed to the callback is the chunk index, so per-worker buffers indexed by it are
@@ -25,6 +32,8 @@
 
 #pragma once
 
+#include "cynnl/core/executor.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <utility>
@@ -33,8 +42,8 @@
 namespace cynnl {
 
 // Sets the number of participants (calling thread included). 0 restores the automatic value
-// (CYNNL_THREADS or hardware_concurrency). Waits for any running parallel call, then restarts
-// the pool lazily. Ignored when called from inside a parallel callback.
+// (executor concurrency, CYNNL_THREADS or hardware_concurrency). Waits for any running parallel
+// call, then restarts the pool lazily (never starts it). Ignored inside a parallel callback.
 void setThreadCount(uint32_t count);
 
 // Effective number of participants used by the next parallel call.

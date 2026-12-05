@@ -6,43 +6,12 @@
 #include "cynnl/vk/compute_kernel.hpp"
 #include "cynnl/vk/shader_types.hpp"
 
-#include "encode_backward_atomicf32_spv.hpp"
-#include "encode_backward_spv.hpp"
-#include "encode_forward_spv.hpp"
-#include "indirect_dispatch_spv.hpp"
-#include "mlp_infer_coopmat_spv.hpp"
-#include "mlp_infer_coopmat_w64_spv.hpp"
-#include "mlp_infer_coopvec_spv.hpp"
-#include "mlp_infer_dp4a_spv.hpp"
-#include "mlp_infer_fp16_spv.hpp"
-#include "mlp_infer_fused_coopmat_spv.hpp"
-#include "mlp_infer_fused_coopmat_w64_spv.hpp"
-#include "mlp_infer_fused_coopvec_spv.hpp"
-#include "mlp_infer_fused_coopvec_w64_spv.hpp"
-#include "mlp_infer_fused_dp4a_spv.hpp"
-#include "mlp_infer_fused_fp16_spv.hpp"
-#include "mlp_train_bwd_dw_coopmat_atomicf32_spv.hpp"
-#include "mlp_train_bwd_dw_coopmat_spv.hpp"
-#include "mlp_train_bwd_dw_fp16_spv.hpp"
-#include "mlp_train_bwd_dx_coopmat_spv.hpp"
-#include "mlp_train_bwd_dx_coopmat_w64_spv.hpp"
-#include "mlp_train_bwd_fp16_spv.hpp"
-#include "mlp_train_fwd_coopmat_spv.hpp"
-#include "mlp_train_fwd_coopmat_w64_spv.hpp"
-#include "mlp_train_fwd_fp16_spv.hpp"
-#include "optim_adam_ema_spv.hpp"
-#include "optim_begin_step_spv.hpp"
-#include "optim_reduce_grads_spv.hpp"
-#include "optim_reduce_loss_spv.hpp"
-#include "optim_scan_nonfinite_spv.hpp"
-#include "qat_fake_quant_spv.hpp"
-#include "quantize_int8_spv.hpp"
-#include "sync_coop_weights_spv.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -56,7 +25,7 @@ constexpr uint32_t kTrainStateLossScale = 1u;
 constexpr uint32_t kTrainStateGoodSteps = 2u;
 constexpr uint32_t kTrainStateMlpStep = 3u;
 constexpr uint32_t kTrainStateEncStep = 4u;
-constexpr uint32_t kTrainStateNonFinite = 5u;
+[[maybe_unused]] constexpr uint32_t kTrainStateNonFinite = 5u; // written by the shaders only
 constexpr uint32_t kTrainStateActive = 6u;
 constexpr uint32_t kTrainStateInvScale = 7u;
 constexpr uint32_t kTrainStateSamples = 8u;
@@ -400,7 +369,95 @@ Status flattenEncoding(const EncodingConfig& cfg,
 // ===========================================================================
 // VkNetwork::Impl
 // ===========================================================================
-struct VkNetwork::Impl {
+// Staging layout of the CPU <-> GPU transfers (see "CPU <-> GPU transfers" below).
+namespace {
+
+constexpr VkDeviceSize alignStaging(VkDeviceSize n) noexcept { return (n + 15u) & ~VkDeviceSize(15u); }
+
+struct StagedCopy {
+    VkBuffer gpu;
+    VkDeviceSize gpuOffset;
+    VkDeviceSize bytes;
+    VkDeviceSize stagingOffset;
+};
+
+// Host bytes to upload, laid out as they go in the staging range.
+struct UploadImage {
+    std::vector<StagedCopy> copies;
+    std::vector<std::byte> bytes;
+
+    void add(VkBuffer dst, VkDeviceSize gpuOffset, const void* src, VkDeviceSize n) {
+        if (n == 0u) return;
+        const VkDeviceSize off = bytes.size();
+        bytes.resize(static_cast<size_t>(off + alignStaging(n)), std::byte{0});
+        std::memcpy(bytes.data() + off, src, static_cast<size_t>(n));
+        copies.push_back({dst, gpuOffset, n, off});
+    }
+};
+
+// GPU blocks to read back, laid out as they go in the staging range.
+struct DownloadLayout {
+    std::vector<StagedCopy> copies;
+    VkDeviceSize total = 0;
+
+    VkDeviceSize add(VkBuffer src, VkDeviceSize gpuOffset, VkDeviceSize n) {
+        const VkDeviceSize off = total;
+        if (n > 0u) {
+            copies.push_back({src, gpuOffset, n, off});
+            total += alignStaging(n);
+        }
+        return off;
+    }
+};
+
+Status checkStaging(const StagingRange& staging, uint64_t needed, bool needsMapping, const char* what) {
+    if (staging.buffer.buffer == VK_NULL_HANDLE || staging.buffer.size < needed) {
+        return Status::error(StatusCode::InvalidArgument,
+                             std::string(what) + ": staging range smaller than " + std::to_string(needed) + " bytes");
+    }
+    if (needsMapping && staging.mapped == nullptr) {
+        return Status::error(StatusCode::InvalidArgument, std::string(what) + ": staging range is not mapped");
+    }
+    return Status::success();
+}
+
+} // namespace
+
+namespace {
+
+// Push constants of image_to_buffer.slang / buffer_to_image.slang (v0.4 recordInferImages).
+struct ImageChannelMapPC {
+    uint32_t firstDim;
+    uint32_t channelCount;
+    uint32_t pad0;
+    uint32_t pad1;
+    float scale[4];
+    float offset[4];
+};
+struct ImagesToBufferPC {
+    uint32_t originX, originY;
+    uint32_t extentX, extentY;
+    uint32_t inputDim;
+    uint32_t imageCount;
+    uint32_t pad0, pad1;
+    ImageChannelMapPC maps[kMaxImageInputs];
+};
+static_assert(sizeof(ImagesToBufferPC) == 224, "CynnlImagesToBufferPC");
+struct BufferToImagePC {
+    uint32_t originX, originY;
+    uint32_t extentX, extentY;
+    uint32_t outputDim;
+    uint32_t firstOutput;
+    uint32_t channelCount;
+    uint32_t pad0;
+    float scale[4];
+    float offset[4];
+};
+static_assert(sizeof(BufferToImagePC) == 64, "CynnlBufferToImagePC");
+
+} // namespace
+
+struct VkNetwork::Impl : HostAllocated {
     VkContext ctxHandle{};         // shared handle (v0.3): no dangling pointer after a host move
     const VkContext* ctx = nullptr; // == &ctxHandle (Impl is heap-allocated and never moved)
     DescriptorArena arena;
@@ -408,6 +465,18 @@ struct VkNetwork::Impl {
     uint32_t countOffsetU32 = 0;    // uint32 index of the indirect count inside the bound count slice
     uint32_t lastTrainedNetwork = 0;
     SyncScope sync{};
+    bool frozen = false;            // v0.4 setWeightsFrozen: training calls leave every weight unchanged
+
+    // v0.4 transfers (synchronous and record* forms share these)
+    Status buildUploadImage(const CpuNetwork& cpuNet, UploadImage& img) const;
+    [[nodiscard]] uint64_t uploadImageBytes() const noexcept;
+    Status buildMlpLayerImage(uint32_t networkId, uint32_t layer, std::span<const float> weights,
+                              std::span<const float> bias, bool updateEma, UploadImage& img) const;
+    Status recordUploadImage(VkCommandBuffer cmd, VkBuffer staging, VkDeviceSize stagingBase,
+                             const std::vector<StagedCopy>& copies, uint32_t networks, bool clearGrads);
+    Status submitWithStaging(VkQueue queue, VkCommandPool cmdPool, const std::vector<std::byte>& image,
+                             const std::function<Status(VkCommandBuffer, VkBuffer)>& record);
+    [[nodiscard]] DownloadLayout downloadLayout() const;
 
     // Entry barrier of every public record*: the caller's scope plus CyNNL's own compute/transfer work.
     void entryBarrier(VkCommandBuffer cmd) const noexcept {
@@ -463,10 +532,10 @@ struct VkNetwork::Impl {
     uint32_t coopWeightHalfStride = 0;
     uint32_t coopBiasHalfStride = 0;
     uint32_t coopOptWeightByteStride = 0;
-    std::vector<uint64_t> coopOptLayerSizes;
+    Vector<uint64_t> coopOptLayerSizes;
 
-    std::vector<GpuLayerDesc> hostLayers;
-    std::vector<GpuCoopLayerMeta> hostCoopLayers;
+    Vector<GpuLayerDesc> hostLayers;
+    Vector<GpuCoopLayerMeta> hostCoopLayers;
 
     ComputeKernel pipeIndirect;
     ComputeKernel pipeEncodeFwd;
@@ -494,6 +563,12 @@ struct VkNetwork::Impl {
     ComputeKernel pipeInferFusedDp4a;
     ComputeKernel pipeInferFusedCoopMat;
     ComputeKernel pipeInferFusedCoopVec;
+    // v0.4 image inputs / output (VkNetworkCreateInfo::imageInference)
+    bool imageInference = false;
+    ComputeKernel pipeImagesToBuffer;
+    ComputeKernel pipeBufferToImage;
+    GpuBuffer imageInputsBuf;   // [maxInferBatchSize][inputDim] FP32
+    GpuBuffer imageOutputsBuf;  // [maxInferBatchSize][outputDim] FP32
 
     // Metadata buffers
     GpuBuffer slicesBuf;
@@ -635,8 +710,8 @@ struct VkNetwork::Impl {
             const auto& m = hostCoopLayers[l];
             dstSizes[l] = static_cast<size_t>(coopOptLayerSizes[l]);
 
-            VkConvertCooperativeVectorMatrixInfoNV ci{
-                VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV};
+            VkConvertCooperativeVectorMatrixInfoNV ci{};
+            ci.sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
             ci.srcSize = static_cast<size_t>(m.paddedOut) * m.paddedIn * sizeof(uint16_t);
             ci.srcData.deviceAddress = srcBuf.deviceAddress() +
                 static_cast<VkDeviceAddress>(networkId * coopWeightHalfStride + m.dstWeightHalfOff) * sizeof(uint16_t);
@@ -1027,6 +1102,9 @@ struct VkNetwork::Impl {
                                TrainPhase phase = TrainPhase::Full, BufferSlice outputsBuf = {},
                                float gradScale = 1.0f) {
         if (!enableTraining || maxTrainBatchSize == 0u) return Status::success();
+        // Frozen weights (v0.4): nothing that changes the network is recorded. The forward pass of
+        // the split API still writes its outputs (it changes no weight).
+        if (frozen && phase != TrainPhase::Forward) return Status::success();
         const bool external = (phase != TrainPhase::Full);
         const bool doForward = (phase != TrainPhase::Backward);
         const bool doBackward = (phase != TrainPhase::Forward);
@@ -1571,8 +1649,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
 #ifdef VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME
         if (impl->useCoopVecOptimalLayout && ctx.table().vkConvertCooperativeVectorMatrixNV != nullptr) {
             size_t queriedSize = 0;
-            VkConvertCooperativeVectorMatrixInfoNV qi{
-                VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV};
+            VkConvertCooperativeVectorMatrixInfoNV qi{};
+            qi.sType = VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV;
             qi.srcSize = static_cast<size_t>(padOut) * padIn * sizeof(uint16_t);
             qi.srcData.hostAddress = nullptr;
             qi.pDstSize = &queriedSize;
@@ -1631,12 +1709,16 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     impl->arena = std::move(arenaRes.value());
     impl->maxFramesInFlight = arenaDesc.frameSlots;
 
-    auto build = [&](ComputeKernel& dst, std::span<const uint32_t> spv, const char* entry,
+    // `program` is a name of programs.inc: its SPIR-V comes from the host's shader source, or from
+    // the copy embedded in cynnl_vk (VkContext::programSpirv).
+    auto build = [&](ComputeKernel& dst, const char* program, const char* entry,
                      uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
                      std::span<const uint32_t> spec = {}) -> Status {
+        auto spv = ctx.programSpirv(program);
+        if (!spv.ok()) return spv.status();
         ComputeKernelDesc kd{};
         kd.specializationConstants = spec;
-        kd.spirv = spv;
+        kd.spirv = spv.value();
         kd.entryPoint = entry;
         kd.storageBufferCount = bufferCount;
         kd.pushConstantBytes = pcBytes;
@@ -1649,9 +1731,9 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     };
 
     // Required kernels: failure is an error.
-    CYNNL_TRY(build(impl->pipeIndirect, shaders::getIndirectDispatchSpv(),
+    CYNNL_TRY(build(impl->pipeIndirect, "indirect_dispatch",
                     "mainBuildIndirectDispatch", 2, sizeof(IndirectDispatchPC)));
-    CYNNL_TRY(build(impl->pipeEncodeFwd, shaders::getEncodeForwardSpv(),
+    CYNNL_TRY(build(impl->pipeEncodeFwd, "encode_forward",
                     "mainEncodeForward", 6, sizeof(EncodePC)));
     // FP16/DP4a inference: the hidden width is a specialization constant (constant_id 0), so each
     // pipeline keeps only the fixed-width evaluator of this network.
@@ -1663,74 +1745,74 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     const std::span<const uint32_t> dp4aWidthSpec(widthSpecArr);
     const std::span<const uint32_t> fp16WidthSpec =
         (hiddenW <= 32u) ? std::span<const uint32_t>(widthSpecArr) : std::span<const uint32_t>{};
-    CYNNL_TRY(build(impl->pipeInferFp16, shaders::getMlpInferFp16Spv(),
+    CYNNL_TRY(build(impl->pipeInferFp16, "mlp_infer_fp16",
                     "mainInferFp16", 5, sizeof(MlpInferPC), 0u, fp16WidthSpec));
-    CYNNL_TRY(build(impl->pipeInferFusedFp16, shaders::getMlpInferFusedFp16Spv(),
+    CYNNL_TRY(build(impl->pipeInferFusedFp16, "mlp_infer_fused_fp16",
                     "mainInferFusedFp16", 8, sizeof(FusedUniversalPC), 0u, fp16WidthSpec));
-    CYNNL_TRY(build(impl->pipeQuantizeInt8, shaders::getQuantizeInt8Spv(),
+    CYNNL_TRY(build(impl->pipeQuantizeInt8, "quantize_int8",
                     "mainQuantizeInt8", 4, sizeof(QuantizeInt8PC)));
     if (info.enableTraining) {
         const auto encBwdSpv = caps.supportsFloat32AtomicAdd
-            ? shaders::getEncodeBackwardAtomicf32Spv()
-            : shaders::getEncodeBackwardSpv();
+            ? "encode_backward_atomicf32"
+            : "encode_backward";
         CYNNL_TRY(build(impl->pipeEncodeBwd, encBwdSpv, "mainEncodeBackward", 6, sizeof(EncodePC)));
-        CYNNL_TRY(build(impl->pipeTrainFwd, shaders::getMlpTrainFwdFp16Spv(),
+        CYNNL_TRY(build(impl->pipeTrainFwd, "mlp_train_fwd_fp16",
                         "mainTrainForward", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeTrainBwd, shaders::getMlpTrainBwdFp16Spv(),
+        CYNNL_TRY(build(impl->pipeTrainBwd, "mlp_train_bwd_fp16",
                         "mainTrainBackward", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeTrainBwdDw, shaders::getMlpTrainBwdDwFp16Spv(),
+        CYNNL_TRY(build(impl->pipeTrainBwdDw, "mlp_train_bwd_dw_fp16",
                         "mainTrainBackwardDw", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeOptimAdamEma, shaders::getOptimAdamEmaSpv(),
+        CYNNL_TRY(build(impl->pipeOptimAdamEma, "optim_adam_ema",
                         "mainAdamEmaStep", 9, sizeof(OptimStepPC)));
-        CYNNL_TRY(build(impl->pipeScanNonFinite, shaders::getOptimScanNonfiniteSpv(),
+        CYNNL_TRY(build(impl->pipeScanNonFinite, "optim_scan_nonfinite",
                         "mainScanNonFinite", 2, sizeof(ScanPC)));
-        CYNNL_TRY(build(impl->pipeBeginStep, shaders::getOptimBeginStepSpv(),
+        CYNNL_TRY(build(impl->pipeBeginStep, "optim_begin_step",
                         "mainBeginStep", 2, sizeof(BeginStepPC)));
-        CYNNL_TRY(build(impl->pipeFakeQuant, shaders::getQatFakeQuantSpv(),
+        CYNNL_TRY(build(impl->pipeFakeQuant, "qat_fake_quant",
                         "mainFakeQuantWeights", 3, sizeof(FakeQuantPC)));
-        CYNNL_TRY(build(impl->pipeReduceGrads, shaders::getOptimReduceGradsSpv(),
+        CYNNL_TRY(build(impl->pipeReduceGrads, "optim_reduce_grads",
                         "mainReduceGrads", 3, sizeof(OrderedReducePC)));
-        CYNNL_TRY(build(impl->pipeReduceLoss, shaders::getOptimReduceLossSpv(),
+        CYNNL_TRY(build(impl->pipeReduceLoss, "optim_reduce_loss",
                         "mainReduceLoss", 3, sizeof(OrderedReducePC)));
     }
 
     // Optional kernels: a failure (driver bug, missing feature) only disables that backend.
-    auto optional = [&](ComputeKernel& dst, std::span<const uint32_t> spv, const char* entry,
+    auto optional = [&](ComputeKernel& dst, const char* spv, const char* entry,
                         uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
                         std::span<const uint32_t> spec = {}) {
         if (!build(dst, spv, entry, bufferCount, pcBytes, subgroupSize, spec).ok()) dst = ComputeKernel{};
     };
 
     if (caps.supportsDp4a) {
-        optional(impl->pipeInferDp4a, shaders::getMlpInferDp4aSpv(), "mainInferDp4a", 8, sizeof(MlpInferPC),
+        optional(impl->pipeInferDp4a, "mlp_infer_dp4a", "mainInferDp4a", 8, sizeof(MlpInferPC),
                  0u, dp4aWidthSpec);
-        optional(impl->pipeInferFusedDp4a, shaders::getMlpInferFusedDp4aSpv(),
+        optional(impl->pipeInferFusedDp4a, "mlp_infer_fused_dp4a",
                  "mainInferFusedDp4a", 11, sizeof(FusedUniversalPC), 0u, dp4aWidthSpec);
     }
 
     const bool useW64 = (hiddenW <= 64u) && (impl->paddedEncodedDim <= 64u) && (paddedOut <= 64u);
     if (coopMatCompatible || coopVecCompatible) {
-        optional(impl->pipeSyncCoop, shaders::getSyncCoopWeightsSpv(),
+        optional(impl->pipeSyncCoop, "sync_coop_weights",
                  "mainSyncCoopWeights", 4, sizeof(SyncCoopPC));
     }
 
     if (coopMatCompatible && impl->pipeSyncCoop.valid()) {
-        const auto inferCmSpv = useW64 ? shaders::getMlpInferCoopmatW64Spv()
-                                       : shaders::getMlpInferCoopmatSpv();
-        const auto fusedCmSpv = useW64 ? shaders::getMlpInferFusedCoopmatW64Spv()
-                                       : shaders::getMlpInferFusedCoopmatSpv();
+        const auto inferCmSpv = useW64 ? "mlp_infer_coopmat_w64"
+                                       : "mlp_infer_coopmat";
+        const auto fusedCmSpv = useW64 ? "mlp_infer_fused_coopmat_w64"
+                                       : "mlp_infer_fused_coopmat";
         optional(impl->pipeInferCoopMat, inferCmSpv, "mainInferCoopMat", 13, sizeof(CoopMatPC), 32u);
         optional(impl->pipeInferFusedCoopMat, fusedCmSpv, "mainInferFusedCoopMat", 9,
                  sizeof(FusedCoopMatPC), 32u);
 
         if (info.enableTraining && caps.coopMatSupportsFp32Accum) {
-            const auto fwdCmSpv = useW64 ? shaders::getMlpTrainFwdCoopmatW64Spv()
-                                         : shaders::getMlpTrainFwdCoopmatSpv();
-            const auto dxCmSpv  = useW64 ? shaders::getMlpTrainBwdDxCoopmatW64Spv()
-                                         : shaders::getMlpTrainBwdDxCoopmatSpv();
+            const auto fwdCmSpv = useW64 ? "mlp_train_fwd_coopmat_w64"
+                                         : "mlp_train_fwd_coopmat";
+            const auto dxCmSpv  = useW64 ? "mlp_train_bwd_dx_coopmat_w64"
+                                         : "mlp_train_bwd_dx_coopmat";
             const auto dwCmSpv  = caps.supportsFloat32AtomicAdd
-                ? shaders::getMlpTrainBwdDwCoopmatAtomicf32Spv()
-                : shaders::getMlpTrainBwdDwCoopmatSpv();
+                ? "mlp_train_bwd_dw_coopmat_atomicf32"
+                : "mlp_train_bwd_dw_coopmat";
             optional(impl->pipeTrainFwdCoopMat, fwdCmSpv, "mainTrainForwardCoopMat", 14, sizeof(CoopMatPC), 32u);
             optional(impl->pipeTrainBwdDxCoopMat, dxCmSpv, "mainTrainBackwardDxCoopMat", 14, sizeof(CoopMatPC), 32u);
             optional(impl->pipeTrainBwdDwCoopMat, dwCmSpv, "mainTrainBackwardDwCoopMat", 14, sizeof(CoopMatPC), 32u);
@@ -1744,11 +1826,55 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     }
 
     if (coopVecCompatible && impl->pipeSyncCoop.valid()) {
-        optional(impl->pipeInferCoopVec, shaders::getMlpInferCoopvecSpv(),
-                 "mainInferCoopVec", 6, sizeof(CoopVecInferPC));
-        const auto fusedCvSpv = useW64 ? shaders::getMlpInferFusedCoopvecW64Spv()
-                                       : shaders::getMlpInferFusedCoopvecSpv();
+        // The unfused kernel is specialized on this network's hidden width, padded input and output
+        // widths and weight layout (constant_id 0..3): unspecialized, it holds every width
+        // combination, an NVIDIA driver takes minutes to build it and does not keep it in its disk
+        // cache; specialized, it builds in seconds, is cached, and runs as fast or faster.
+        // useCoopVecOptimalLayout is final here (only cleared later when the inference backend is
+        // not CoopVec, in which case these pipelines are not used).
+        // The fused kernel stays unspecialized: specializing it gave unstable and sometimes much
+        // slower timings on an RTX 3090 (to be revisited).
+        const std::array<uint32_t, 4> coopVecSpecArr = {
+            hiddenW, impl->paddedEncodedDim, paddedOut, impl->useCoopVecOptimalLayout ? 2u : 1u};
+        const std::span<const uint32_t> coopVecSpec(coopVecSpecArr);
+        optional(impl->pipeInferCoopVec, "mlp_infer_coopvec",
+                 "mainInferCoopVec", 6, sizeof(CoopVecInferPC), 0u, coopVecSpec);
+        const auto fusedCvSpv = useW64 ? "mlp_infer_fused_coopvec_w64"
+                                       : "mlp_infer_fused_coopvec";
         optional(impl->pipeInferFusedCoopVec, fusedCvSpv, "mainInferFusedCoopVec", 9, sizeof(FusedCoopVecPC));
+    }
+
+    if (info.imageInference) {
+        if (caps.limits.maxPushConstantsSize < sizeof(ImagesToBufferPC)) {
+            return Status::error(StatusCode::Unsupported,
+                                 "VkNetworkCreateInfo::imageInference needs maxPushConstantsSize >= 224");
+        }
+        if (!caps.supportsStorageImageWriteWithoutFormat) {
+            return Status::error(StatusCode::Unsupported,
+                                 "VkNetworkCreateInfo::imageInference needs shaderStorageImageWriteWithoutFormat");
+        }
+        auto buildImage = [&](ComputeKernel& dst, const char* program, const char* entry, uint32_t pcBytes,
+                              uint32_t sampled, uint32_t storage) -> Status {
+            auto spv = ctx.programSpirv(program);
+            if (!spv.ok()) return spv.status();
+            ComputeKernelDesc kd{};
+            kd.spirv = spv.value();
+            kd.entryPoint = entry;
+            kd.storageBufferCount = 1;
+            kd.sampledImageCount = sampled;
+            kd.storageImageCount = storage;
+            kd.pushConstantBytes = pcBytes;
+            kd.pipelineCache = info.pipelineCache;
+            auto res = ComputeKernel::create(ctx, kd);
+            if (!res.ok()) return res.status();
+            dst = std::move(res.value());
+            return Status::success();
+        };
+        CYNNL_TRY(buildImage(impl->pipeImagesToBuffer, "image_to_buffer", "mainImagesToBuffer",
+                             sizeof(ImagesToBufferPC), kMaxImageInputs, 0u));
+        CYNNL_TRY(buildImage(impl->pipeBufferToImage, "buffer_to_image", "mainBufferToImage",
+                             sizeof(BufferToImagePC), 0u, 1u));
+        impl->imageInference = true;
     }
 
     // Re-resolve the backends against the kernels that actually built.
@@ -1777,9 +1903,15 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     constexpr VkMemoryPropertyFlags kHostMem =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+    // v0.4 deviceAddressBuffers: every network buffer gets BDA usage (inline reads through addresses).
+    if (info.deviceAddressBuffers && !caps.supportsBufferDeviceAddress) {
+        return Status::error(StatusCode::Unsupported,
+                             "VkNetworkCreateInfo::deviceAddressBuffers needs bufferDeviceAddress on the device");
+    }
+    const VkBufferUsageFlags kInlineUsage = info.deviceAddressBuffers ? kBdaUsage : VkBufferUsageFlags{0};
     auto allocDev = [&](GpuBuffer& dst, VkDeviceSize bytes, VkBufferUsageFlags extra = 0) -> Status {
         const VkDeviceSize actual = std::max<VkDeviceSize>(16, bytes);
-        auto res = GpuBuffer::create(ctx, actual, kStorageUsage | extra, kDeviceMem);
+        auto res = GpuBuffer::create(ctx, actual, kStorageUsage | extra | kInlineUsage, kDeviceMem);
         if (!res.ok()) return res.status();
         dst = std::move(res.value());
         impl->allocatedDeviceBytes += actual;
@@ -1790,8 +1922,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     // (ReBAR / UMA / the 256 MB BAR heap) and fall back to plain host-visible memory.
     auto allocHostInit = [&](GpuBuffer& dst, const void* data, VkDeviceSize bytes) -> Status {
         const VkDeviceSize actual = std::max<VkDeviceSize>(16, bytes);
-        auto res = GpuBuffer::create(ctx, actual, kStorageUsage, kDeviceMem | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        if (!res.ok()) res = GpuBuffer::create(ctx, actual, kStorageUsage, kHostMem);
+        auto res = GpuBuffer::create(ctx, actual, kStorageUsage | kInlineUsage, kDeviceMem | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (!res.ok()) res = GpuBuffer::create(ctx, actual, kStorageUsage | kInlineUsage, kHostMem);
         if (!res.ok()) return res.status();
         dst = std::move(res.value());
         return (data != nullptr && bytes > 0) ? dst.uploadHost(data, bytes) : Status::success();
@@ -1886,6 +2018,12 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     if (auto st = allocDev(impl->postActsHalfBuf, actsHalfBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->dPreActsHalfBuf, actsHalfBytes); !st.ok()) return st;
     if (auto st = allocDev(impl->dEncodedBuf, (info.enableTraining && impl->encParamsPerNet > 0) ? trainEncodedBytes : 16); !st.ok()) return st;
+    if (impl->imageInference) {
+        CYNNL_TRY(allocDev(impl->imageInputsBuf,
+                           static_cast<VkDeviceSize>(impl->maxInferBatchSize) * impl->inputDim * sizeof(float)));
+        CYNNL_TRY(allocDev(impl->imageOutputsBuf,
+                           static_cast<VkDeviceSize>(impl->maxInferBatchSize) * impl->outputDim * sizeof(float)));
+    }
     // Per-network train state: tiny, host-visible (device-local BAR memory when available) so it can be
     // initialised and read back without a queue.
     {
@@ -2105,6 +2243,112 @@ Status VkNetwork::recordInfer(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlic
     return impl_->finish(cmd, Status::success());
 }
 
+bool VkNetwork::imageInferenceEnabled() const noexcept { return impl_->imageInference; }
+
+Status VkNetwork::recordInferImages(VkCommandBuffer cmd, const ImageInferInfo& ii) {
+    Impl& im = *impl_;
+    if (!im.imageInference) {
+        return Status::error(StatusCode::Unsupported,
+                             "recordInferImages: create the network with VkNetworkCreateInfo::imageInference");
+    }
+    CYNNL_TRY(im.checkNetworkId(ii.networkId));
+    if (ii.origin.x < 0 || ii.origin.y < 0) {
+        return Status::error(StatusCode::InvalidArgument, "recordInferImages: negative origin");
+    }
+    const uint64_t samples = static_cast<uint64_t>(ii.extent.width) * ii.extent.height;
+    if (samples == 0u) return Status::success();
+    if (samples > im.maxInferBatchSize) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "recordInferImages: extent.width * extent.height exceeds maxInferBatchSize");
+    }
+    if (ii.inputs.empty() || ii.inputs.size() > kMaxImageInputs) {
+        return Status::error(StatusCode::InvalidArgument, "recordInferImages: 1 to 4 input images");
+    }
+
+    ImagesToBufferPC inPc{};
+    inPc.originX = static_cast<uint32_t>(ii.origin.x);
+    inPc.originY = static_cast<uint32_t>(ii.origin.y);
+    inPc.extentX = ii.extent.width;
+    inPc.extentY = ii.extent.height;
+    inPc.inputDim = im.inputDim;
+    inPc.imageCount = static_cast<uint32_t>(ii.inputs.size());
+    std::array<ImageBinding, kMaxImageInputs> inImages{};
+    std::vector<uint8_t> covered(im.inputDim, 0u);
+    for (size_t i = 0; i < ii.inputs.size(); ++i) {
+        const ImageInput& in = ii.inputs[i];
+        if (in.view == VK_NULL_HANDLE || in.channelCount == 0u || in.channelCount > 4u ||
+            in.firstInput >= im.inputDim || in.channelCount > im.inputDim - in.firstInput) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "recordInferImages: input image " + std::to_string(i) +
+                                     " has no view or channels outside the network inputs");
+        }
+        for (uint32_t c = 0; c < in.channelCount; ++c) {
+            if (covered[in.firstInput + c]++ != 0u) {
+                return Status::error(StatusCode::InvalidArgument,
+                                     "recordInferImages: input dimension " + std::to_string(in.firstInput + c) +
+                                         " is filled by two images");
+            }
+        }
+        ImageChannelMapPC& m = inPc.maps[i];
+        m.firstDim = in.firstInput;
+        m.channelCount = in.channelCount;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            m.scale[c] = in.scale[c];
+            m.offset[c] = in.offset[c];
+        }
+        inImages[i] = ImageBinding{in.view, in.layout};
+    }
+    for (uint32_t d = 0; d < im.inputDim; ++d) {
+        if (covered[d] == 0u) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "recordInferImages: input dimension " + std::to_string(d) + " is filled by no image");
+        }
+    }
+    for (size_t i = ii.inputs.size(); i < kMaxImageInputs; ++i) {
+        inImages[i] = inImages[0]; // unused bindings still need a valid view
+    }
+
+    const ImageOutput& out = ii.output;
+    if (out.view == VK_NULL_HANDLE || out.channelCount == 0u || out.channelCount > 4u ||
+        out.firstOutput >= im.outputDim || out.channelCount > im.outputDim - out.firstOutput) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "recordInferImages: the output image has no view or channels outside the network outputs");
+    }
+    BufferToImagePC outPc{};
+    outPc.originX = inPc.originX;
+    outPc.originY = inPc.originY;
+    outPc.extentX = inPc.extentX;
+    outPc.extentY = inPc.extentY;
+    outPc.outputDim = im.outputDim;
+    outPc.firstOutput = out.firstOutput;
+    outPc.channelCount = out.channelCount;
+    for (uint32_t c = 0; c < 4u; ++c) {
+        outPc.scale[c] = out.scale[c];
+        outPc.offset[c] = out.offset[c];
+    }
+    const std::array<ImageBinding, 1> outImages{ImageBinding{out.view, out.layout}};
+
+    const uint32_t n = static_cast<uint32_t>(samples);
+    const BufferSlice inputs = im.imageInputsBuf.slice(0, static_cast<VkDeviceSize>(n) * im.inputDim * sizeof(float));
+    const BufferSlice outputs = im.imageOutputsBuf.slice(0, static_cast<VkDeviceSize>(n) * im.outputDim * sizeof(float));
+    const uint32_t groupsX = (ii.extent.width + 7u) / 8u;
+    const uint32_t groupsY = (ii.extent.height + 7u) / 8u;
+
+    im.entryBarrier(cmd);
+    const std::array<BufferSlice, 1> inBufs{inputs};
+    CYNNL_TRY(im.pipeImagesToBuffer.bind(cmd, inBufs, inImages, &inPc, sizeof(inPc), &im.arena, BindingHint::Transient));
+    im.pipeImagesToBuffer.dispatch(cmd, groupsX, groupsY);
+    im.ctx->barrierComputeToCompute(cmd);
+    // recordInfer records its own entry barrier (which also orders the pass above) and, with
+    // emitExitBarrier, an exit barrier.
+    CYNNL_TRY(recordInfer(cmd, inputs, outputs, n, ii.useEmaWeights, ii.networkId));
+    im.ctx->barrierComputeToCompute(cmd);
+    const std::array<BufferSlice, 1> outBufs{outputs};
+    CYNNL_TRY(im.pipeBufferToImage.bind(cmd, outBufs, outImages, &outPc, sizeof(outPc), &im.arena, BindingHint::Transient));
+    im.pipeBufferToImage.dispatch(cmd, groupsX, groupsY);
+    return im.finish(cmd, Status::success());
+}
+
 Status VkNetwork::recordInferIndirect(VkCommandBuffer cmd, BufferSlice inBuf, BufferSlice outBuf,
                                       BufferSlice indirectCountBuf, uint32_t maxSamples,
                                       bool useEmaWeights, uint32_t networkId) {
@@ -2220,37 +2464,23 @@ Status VkNetwork::recordTrainBackwardIndirect(VkCommandBuffer cmd, BufferSlice t
 BufferSlice VkNetwork::trainOutputsBuffer() const noexcept { return impl_->trainOutputsBuf.slice(); }
 
 // ---------------------------------------------------------------------------
-// CPU <-> GPU transfers: one staging buffer and one submission each way, optimizer state included.
+// CPU <-> GPU transfers (v0.4: each one in two forms).
+//   - Synchronous (uploadFromCpu, downloadToCpu, uploadMlpLayer, reinitialize, readTrainState...):
+//     CyNNL allocates a staging buffer, submits one command buffer and waits.
+//   - record* (recordUploadFromCpu, recordDownloadToCpu, ...): the host gives a host-visible staging
+//     range of at least <op>StagingBytes() bytes and its command buffer; nothing is submitted or waited
+//     on, and no Vulkan object is created.
+// Both run the same commands. Every staged block starts on a 16-byte boundary of the staging range.
 // ---------------------------------------------------------------------------
-namespace {
-struct StagedCopy {
-    VkBuffer gpu;
-    VkDeviceSize gpuOffset;
-    void* host;            // download destination
-    const void* hostSrc;   // upload source
-    VkDeviceSize bytes;
-    VkDeviceSize stagingOffset;
-};
-
-Result<GpuBuffer> makeStaging(const VkContext& ctx, std::vector<StagedCopy>& copies, VkBufferUsageFlags usage) {
-    VkDeviceSize total = 0;
-    for (auto& c : copies) {
-        c.stagingOffset = total;
-        total += (c.bytes + 15u) & ~VkDeviceSize(15u);
-    }
-    return GpuBuffer::create(ctx, std::max<VkDeviceSize>(total, 16u), usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-}
-} // namespace
-
-Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuNetwork& cpuNet) {
-    auto& im = *impl_;
-    const uint32_t netCount = im.cfg.networkCount;
-    CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
-    if (cpuNet.mlpMasterParams().size() < static_cast<size_t>(im.mlpParamsPerNet) * netCount ||
-        cpuNet.encMasterParams().size() < static_cast<size_t>(im.encParamsPerNet) * netCount) {
+// Upload image of a full CpuNetwork: weights, EMA, FP16 copies, Adam moments, train state.
+Status VkNetwork::Impl::buildUploadImage(const CpuNetwork& cpuNet, UploadImage& img) const {
+    const uint32_t netCount = cfg.networkCount;
+    CYNNL_TRY(checkCompatible(cfg, cpuNet.config()));
+    if (cpuNet.mlpMasterParams().size() < static_cast<size_t>(mlpParamsPerNet) * netCount ||
+        cpuNet.encMasterParams().size() < static_cast<size_t>(encParamsPerNet) * netCount) {
         return Status::error(StatusCode::InvalidArgument, "uploadFromCpu: CpuNetwork layout does not match");
     }
-    const size_t totalMlpFloats = static_cast<size_t>(im.mlpStrideFloats) * netCount;
+    const size_t totalMlpFloats = static_cast<size_t>(mlpStrideFloats) * netCount;
 
     std::vector<float> mlpMasterPadded(totalMlpFloats, 0.0f);
     std::vector<float> mlpEmaPadded(totalMlpFloats, 0.0f);
@@ -2259,25 +2489,25 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
     std::vector<uint32_t> state(static_cast<size_t>(netCount) * kTrainStateStrideU32, 0u);
 
     for (uint32_t n = 0; n < netCount; ++n) {
-        const size_t srcOff = static_cast<size_t>(n) * im.mlpParamsPerNet;
-        const size_t dstOff = static_cast<size_t>(n) * im.mlpStrideFloats;
+        const size_t srcOff = static_cast<size_t>(n) * mlpParamsPerNet;
+        const size_t dstOff = static_cast<size_t>(n) * mlpStrideFloats;
         std::memcpy(mlpMasterPadded.data() + dstOff, cpuNet.mlpMasterParams().data() + srcOff,
-                    im.mlpParamsPerNet * sizeof(float));
+                    mlpParamsPerNet * sizeof(float));
         std::memcpy(mlpEmaPadded.data() + dstOff, cpuNet.mlpEmaParams().data() + srcOff,
-                    im.mlpParamsPerNet * sizeof(float));
+                    mlpParamsPerNet * sizeof(float));
 
         const auto& optSt = cpuNet.mlpOptimStates()[n];
-        if (optSt.m.size() == im.mlpParamsPerNet) {
-            std::memcpy(mlpMPadded.data() + dstOff, optSt.m.data(), im.mlpParamsPerNet * sizeof(float));
+        if (optSt.m.size() == mlpParamsPerNet) {
+            std::memcpy(mlpMPadded.data() + dstOff, optSt.m.data(), mlpParamsPerNet * sizeof(float));
         }
-        if (optSt.v.size() == im.mlpParamsPerNet) {
-            std::memcpy(mlpVPadded.data() + dstOff, optSt.v.data(), im.mlpParamsPerNet * sizeof(float));
+        if (optSt.v.size() == mlpParamsPerNet) {
+            std::memcpy(mlpVPadded.data() + dstOff, optSt.v.data(), mlpParamsPerNet * sizeof(float));
         }
-        const uint32_t encStep = (im.encParamsPerNet > 0 && n < cpuNet.encOptimStates().size())
+        const uint32_t encStep = (encParamsPerNet > 0 && n < cpuNet.encOptimStates().size())
             ? static_cast<uint32_t>(cpuNet.encOptimStates()[n].step) : 0u;
-        const float scale = im.cfg.optimizer.dynamicLossScale ? optSt.currentLossScale : im.cfg.optimizer.lossScale;
-        Impl::fillTrainStateWords(state.data() + static_cast<size_t>(n) * kTrainStateStrideU32, scale,
-                                  optSt.goodStepsSinceOverflow, static_cast<uint32_t>(optSt.step), encStep);
+        const float scale = cfg.optimizer.dynamicLossScale ? optSt.currentLossScale : cfg.optimizer.lossScale;
+        fillTrainStateWords(state.data() + static_cast<size_t>(n) * kTrainStateStrideU32, scale,
+                            optSt.goodStepsSinceOverflow, static_cast<uint32_t>(optSt.step), encStep);
     }
 
     std::vector<uint16_t> mlpFp16Padded(totalMlpFloats, 0u);
@@ -2285,19 +2515,27 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
     floatToHalfBuffer(mlpMasterPadded, mlpFp16Padded);
     floatToHalfBuffer(mlpEmaPadded, mlpEmaFp16Padded);
 
-    const size_t totalEncFloats = static_cast<size_t>(im.encStrideFloats) * netCount;
-    std::vector<float> encMasterPadded(totalEncFloats, 0.0f);
-    std::vector<float> encEmaPadded(totalEncFloats, 0.0f);
-    std::vector<float> encMPadded(totalEncFloats, 0.0f);
-    std::vector<float> encVPadded(totalEncFloats, 0.0f);
-    std::vector<uint16_t> encFp16Padded(totalEncFloats, 0u);
-    std::vector<uint16_t> encEmaFp16Padded(totalEncFloats, 0u);
+    img.add(mlpMasterBuf.handle(), 0, mlpMasterPadded.data(), totalMlpFloats * sizeof(float));
+    img.add(mlpEmaBuf.handle(), 0, mlpEmaPadded.data(), totalMlpFloats * sizeof(float));
+    img.add(mlpFp16Buf.handle(), 0, mlpFp16Padded.data(), totalMlpFloats * sizeof(uint16_t));
+    img.add(mlpEmaFp16Buf.handle(), 0, mlpEmaFp16Padded.data(), totalMlpFloats * sizeof(uint16_t));
+    if (enableTraining) {
+        img.add(mlpMomentMBuf.handle(), 0, mlpMPadded.data(), totalMlpFloats * sizeof(float));
+        img.add(mlpMomentVBuf.handle(), 0, mlpVPadded.data(), totalMlpFloats * sizeof(float));
+    }
 
-    if (im.encParamsPerNet > 0) {
-        const size_t encN = static_cast<size_t>(im.encParamsPerNet);
+    if (encParamsPerNet > 0) {
+        const size_t totalEncFloats = static_cast<size_t>(encStrideFloats) * netCount;
+        std::vector<float> encMasterPadded(totalEncFloats, 0.0f);
+        std::vector<float> encEmaPadded(totalEncFloats, 0.0f);
+        std::vector<float> encMPadded(totalEncFloats, 0.0f);
+        std::vector<float> encVPadded(totalEncFloats, 0.0f);
+        std::vector<uint16_t> encFp16Padded(totalEncFloats, 0u);
+        std::vector<uint16_t> encEmaFp16Padded(totalEncFloats, 0u);
+        const size_t encN = static_cast<size_t>(encParamsPerNet);
         for (uint32_t n = 0; n < netCount; ++n) {
             const size_t srcOff = static_cast<size_t>(n) * encN;
-            const size_t dstOff = static_cast<size_t>(n) * static_cast<size_t>(im.encStrideFloats);
+            const size_t dstOff = static_cast<size_t>(n) * static_cast<size_t>(encStrideFloats);
             std::memcpy(encMasterPadded.data() + dstOff, cpuNet.encMasterParams().data() + srcOff, encN * sizeof(float));
             std::memcpy(encEmaPadded.data() + dstOff, cpuNet.encEmaParams().data() + srcOff, encN * sizeof(float));
 
@@ -2307,162 +2545,232 @@ Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuN
         }
         floatToHalfBuffer(encMasterPadded, encFp16Padded);
         floatToHalfBuffer(encEmaPadded, encEmaFp16Padded);
-    }
-
-    std::vector<StagedCopy> copies;
-    auto add = [&](const GpuBuffer& dst, const void* src, VkDeviceSize bytes) {
-        if (bytes > 0) copies.push_back({dst.handle(), 0, nullptr, src, bytes, 0});
-    };
-    add(im.mlpMasterBuf, mlpMasterPadded.data(), totalMlpFloats * sizeof(float));
-    add(im.mlpEmaBuf, mlpEmaPadded.data(), totalMlpFloats * sizeof(float));
-    add(im.mlpFp16Buf, mlpFp16Padded.data(), totalMlpFloats * sizeof(uint16_t));
-    add(im.mlpEmaFp16Buf, mlpEmaFp16Padded.data(), totalMlpFloats * sizeof(uint16_t));
-    if (im.enableTraining) {
-        add(im.mlpMomentMBuf, mlpMPadded.data(), totalMlpFloats * sizeof(float));
-        add(im.mlpMomentVBuf, mlpVPadded.data(), totalMlpFloats * sizeof(float));
-    }
-    if (im.encParamsPerNet > 0) {
-        add(im.encMasterBuf, encMasterPadded.data(), totalEncFloats * sizeof(float));
-        add(im.encEmaBuf, encEmaPadded.data(), totalEncFloats * sizeof(float));
-        add(im.encFp16Buf, encFp16Padded.data(), totalEncFloats * sizeof(uint16_t));
-        add(im.encEmaFp16Buf, encEmaFp16Padded.data(), totalEncFloats * sizeof(uint16_t));
-        if (im.enableTraining) {
-            add(im.encMomentMBuf, encMPadded.data(), totalEncFloats * sizeof(float));
-            add(im.encMomentVBuf, encVPadded.data(), totalEncFloats * sizeof(float));
+        img.add(encMasterBuf.handle(), 0, encMasterPadded.data(), totalEncFloats * sizeof(float));
+        img.add(encEmaBuf.handle(), 0, encEmaPadded.data(), totalEncFloats * sizeof(float));
+        img.add(encFp16Buf.handle(), 0, encFp16Padded.data(), totalEncFloats * sizeof(uint16_t));
+        img.add(encEmaFp16Buf.handle(), 0, encEmaFp16Padded.data(), totalEncFloats * sizeof(uint16_t));
+        if (enableTraining) {
+            img.add(encMomentMBuf.handle(), 0, encMPadded.data(), totalEncFloats * sizeof(float));
+            img.add(encMomentVBuf.handle(), 0, encVPadded.data(), totalEncFloats * sizeof(float));
         }
     }
+    img.add(lossAccumBuf.handle(), 0, state.data(), state.size() * sizeof(uint32_t));
+    if (img.bytes.size() != uploadImageBytes()) {
+        return Status::error(StatusCode::InvalidArgument, "uploadFromCpu: staging layout mismatch");
+    }
+    return Status::success();
+}
 
-    auto stgRes = makeStaging(*im.ctx, copies, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    if (!stgRes.ok()) return stgRes.status();
-    auto stg = std::move(stgRes.value());
-    for (const auto& c : copies) CYNNL_TRY(stg.uploadHost(c.hostSrc, c.bytes, c.stagingOffset));
+uint64_t VkNetwork::Impl::uploadImageBytes() const noexcept {
+    const VkDeviceSize mlp = static_cast<VkDeviceSize>(mlpStrideFloats) * cfg.networkCount;
+    const VkDeviceSize enc = static_cast<VkDeviceSize>(encStrideFloats) * cfg.networkCount;
+    VkDeviceSize total = 2u * alignStaging(mlp * sizeof(float)) + 2u * alignStaging(mlp * sizeof(uint16_t));
+    if (enableTraining) total += 2u * alignStaging(mlp * sizeof(float));
+    if (encParamsPerNet > 0) {
+        total += 2u * alignStaging(enc * sizeof(float)) + 2u * alignStaging(enc * sizeof(uint16_t));
+        if (enableTraining) total += 2u * alignStaging(enc * sizeof(float));
+    }
+    total += alignStaging(static_cast<VkDeviceSize>(cfg.networkCount) * kTrainStateStrideU32 * sizeof(uint32_t));
+    return total;
+}
 
-    // The train state is host-visible: written directly (the submission below makes it visible).
-    CYNNL_TRY(im.lossAccumBuf.uploadHost(state.data(), state.size() * sizeof(uint32_t)));
-
+// Copies of an upload image + re-derivation of the INT8 / CoopMat / CoopVec copies of `networks`
+// (UINT32_MAX = every network).
+Status VkNetwork::Impl::recordUploadImage(VkCommandBuffer cmd, VkBuffer staging, VkDeviceSize stagingBase,
+                                          const std::vector<StagedCopy>& copies, uint32_t networks,
+                                          bool clearGrads) {
+    const auto& tbl = ctx->table();
+    entryBarrier(cmd); // previous GPU work on these buffers, and the host's writes to the staging range
+    for (const auto& c : copies) {
+        VkBufferCopy cp{stagingBase + c.stagingOffset, c.gpuOffset, c.bytes};
+        tbl.vkCmdCopyBuffer(cmd, staging, c.gpu, 1, &cp);
+    }
+    if (clearGrads && enableTraining) {
+        tbl.vkCmdFillBuffer(cmd, mlpGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
+        if (encParamsPerNet > 0) tbl.vkCmdFillBuffer(cmd, encGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
+    }
+    ctx->barrierAllComputeTransfer(cmd);
     Status recordStatus = Status::success();
-    CYNNL_TRY(submitOneShot(*im.ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
-        const auto& tbl = im.ctx->table();
-        im.ctx->barrierAllComputeTransfer(cmd); // previous GPU work on these buffers
-        for (const auto& c : copies) {
-            VkBufferCopy cp{c.stagingOffset, c.gpuOffset, c.bytes};
-            tbl.vkCmdCopyBuffer(cmd, stg.handle(), c.gpu, 1, &cp);
+    auto run = [&](Status st) { if (recordStatus.ok() && !st.ok()) recordStatus = st; };
+    const uint32_t first = (networks == UINT32_MAX) ? 0u : networks;
+    const uint32_t last = (networks == UINT32_MAX) ? cfg.networkCount : networks + 1u;
+    for (uint32_t n = first; n < last; ++n) {
+        run(recordQuantizeInt8(cmd, n, false));
+        run(recordQuantizeInt8(cmd, n, true));
+        run(recordSyncCoopWeights(cmd, n, false));
+        run(recordSyncCoopWeights(cmd, n, true));
+    }
+    if (useCoopVecOptimalLayout) {
+        ctx->barrierComputeToCompute(cmd);
+        for (uint32_t n = first; n < last; ++n) {
+            run(recordConvertCoopVecOptimal(cmd, n, false));
+            run(recordConvertCoopVecOptimal(cmd, n, true));
         }
-        if (im.enableTraining) {
-            tbl.vkCmdFillBuffer(cmd, im.mlpGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
-            if (im.encParamsPerNet > 0) tbl.vkCmdFillBuffer(cmd, im.encGradsBuf.handle(), 0, VK_WHOLE_SIZE, 0u);
-        }
-        im.ctx->barrierHostToCompute(cmd);
-        im.ctx->barrierAllComputeTransfer(cmd);
-        auto run = [&](Status st) { if (recordStatus.ok() && !st.ok()) recordStatus = st; };
-        for (uint32_t n = 0; n < netCount; ++n) {
-            run(im.recordQuantizeInt8(cmd, n, false));
-            run(im.recordQuantizeInt8(cmd, n, true));
-            run(im.recordSyncCoopWeights(cmd, n, false));
-            run(im.recordSyncCoopWeights(cmd, n, true));
-        }
-        if (im.useCoopVecOptimalLayout) {
-            im.ctx->barrierComputeToCompute(cmd);
-            for (uint32_t n = 0; n < netCount; ++n) {
-                run(im.recordConvertCoopVecOptimal(cmd, n, false));
-                run(im.recordConvertCoopVecOptimal(cmd, n, true));
-            }
-        }
+    }
+    if (recordStatus.ok() && clearGrads && enableTraining) gradsNeedClear = false;
+    return finish(cmd, recordStatus);
+}
+
+// Runs `record` with a staging buffer of `bytes` bytes filled from `image`, then submits and waits.
+Status VkNetwork::Impl::submitWithStaging(VkQueue queue, VkCommandPool cmdPool, const std::vector<std::byte>& image,
+                                          const std::function<Status(VkCommandBuffer, VkBuffer)>& record) {
+    auto stgRes = GpuBuffer::create(*ctx, std::max<VkDeviceSize>(image.size(), 16u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (!stgRes.ok()) return stgRes.status();
+    GpuBuffer stg = std::move(stgRes.value());
+    if (!image.empty()) CYNNL_TRY(stg.uploadHost(image.data(), image.size()));
+    Status recordStatus = Status::success();
+    CYNNL_TRY(submitOneShot(*ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
+        recordStatus = record(cmd, stg.handle());
     }));
-    if (recordStatus.ok() && im.enableTraining) im.gradsNeedClear = false;
     return recordStatus;
 }
 
-Status VkNetwork::downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork& cpuNet) const {
+uint64_t VkNetwork::uploadStagingBytes() const noexcept { return impl_->uploadImageBytes(); }
+
+Status VkNetwork::uploadFromCpu(VkQueue queue, VkCommandPool cmdPool, const CpuNetwork& cpuNet) {
+    UploadImage img;
+    CYNNL_TRY(impl_->buildUploadImage(cpuNet, img));
+    return impl_->submitWithStaging(queue, cmdPool, img.bytes, [&](VkCommandBuffer cmd, VkBuffer stg) {
+        return impl_->recordUploadImage(cmd, stg, 0, img.copies, UINT32_MAX, true);
+    });
+}
+
+Status VkNetwork::recordUploadFromCpu(VkCommandBuffer cmd, const CpuNetwork& cpuNet, const StagingRange& staging) {
+    CYNNL_TRY(checkStaging(staging, uploadStagingBytes(), true, "recordUploadFromCpu"));
+    UploadImage img;
+    CYNNL_TRY(impl_->buildUploadImage(cpuNet, img));
+    std::memcpy(staging.mapped, img.bytes.data(), img.bytes.size());
+    return impl_->recordUploadImage(cmd, staging.buffer.buffer, staging.buffer.offset, img.copies, UINT32_MAX, true);
+}
+
+// Download: weights, EMA, Adam moments and train state of every network.
+DownloadLayout VkNetwork::Impl::downloadLayout() const {
+    const VkDeviceSize mlpBytes = static_cast<VkDeviceSize>(mlpStrideFloats) * cfg.networkCount * sizeof(float);
+    const VkDeviceSize encBytes = static_cast<VkDeviceSize>(encStrideFloats) * cfg.networkCount * sizeof(float);
+    DownloadLayout d;
+    d.add(mlpMasterBuf.handle(), 0, mlpBytes);
+    d.add(mlpEmaBuf.handle(), 0, mlpBytes);
+    if (enableTraining) {
+        d.add(mlpMomentMBuf.handle(), 0, mlpBytes);
+        d.add(mlpMomentVBuf.handle(), 0, mlpBytes);
+    }
+    if (encParamsPerNet > 0) {
+        d.add(encMasterBuf.handle(), 0, encBytes);
+        d.add(encEmaBuf.handle(), 0, encBytes);
+        if (enableTraining) {
+            d.add(encMomentMBuf.handle(), 0, encBytes);
+            d.add(encMomentVBuf.handle(), 0, encBytes);
+        }
+    }
+    d.add(lossAccumBuf.handle(), 0,
+          static_cast<VkDeviceSize>(cfg.networkCount) * kTrainStateStrideU32 * sizeof(uint32_t));
+    return d;
+}
+
+uint64_t VkNetwork::downloadStagingBytes() const noexcept { return impl_->downloadLayout().total; }
+
+Status VkNetwork::recordDownloadToCpu(VkCommandBuffer cmd, BufferSlice staging) const {
+    const DownloadLayout d = impl_->downloadLayout();
+    if (staging.buffer == VK_NULL_HANDLE || staging.size < d.total) {
+        return Status::error(StatusCode::InvalidArgument, "recordDownloadToCpu: staging smaller than downloadStagingBytes()");
+    }
+    impl_->entryBarrier(cmd);
+    for (const auto& c : d.copies) {
+        VkBufferCopy cp{c.gpuOffset, staging.offset + c.stagingOffset, c.bytes};
+        impl_->ctx->table().vkCmdCopyBuffer(cmd, c.gpu, staging.buffer, 1, &cp);
+    }
+    impl_->ctx->barrierToHost(cmd);
+    return Status::success();
+}
+
+Status VkNetwork::applyDownloadToCpu(const void* data, uint64_t bytes, CpuNetwork& cpuNet) const {
     auto& im = *impl_;
+    const DownloadLayout d = im.downloadLayout();
+    if (data == nullptr || bytes < d.total) {
+        return Status::error(StatusCode::InvalidArgument, "applyDownloadToCpu: fewer bytes than downloadStagingBytes()");
+    }
     const uint32_t netCount = im.cfg.networkCount;
     CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
     if (cpuNet.mlpMasterParams().size() < static_cast<size_t>(im.mlpParamsPerNet) * netCount ||
         cpuNet.encMasterParams().size() < static_cast<size_t>(im.encParamsPerNet) * netCount) {
         return Status::error(StatusCode::InvalidArgument, "downloadToCpu: CpuNetwork layout does not match");
     }
-    const size_t totalMlpFloats = static_cast<size_t>(im.mlpStrideFloats) * netCount;
-    const size_t totalEncFloats = static_cast<size_t>(im.encStrideFloats) * netCount;
-    std::vector<float> mlpMaster(totalMlpFloats), mlpEma(totalMlpFloats), mlpM, mlpV;
-    std::vector<float> encMaster(totalEncFloats), encEma(totalEncFloats), encM, encV;
+    const auto* base = static_cast<const std::byte*>(data);
+    size_t block = 0;
+    auto next = [&]() -> const std::byte* { return base + d.copies[block++].stagingOffset; };
+    auto floats = [](const std::byte* p) { return reinterpret_cast<const float*>(p); };
 
-    std::vector<StagedCopy> copies;
-    auto add = [&](const GpuBuffer& src, void* dst, VkDeviceSize bytes) {
-        if (bytes > 0) copies.push_back({src.handle(), 0, dst, nullptr, bytes, 0});
-    };
-    add(im.mlpMasterBuf, mlpMaster.data(), totalMlpFloats * sizeof(float));
-    add(im.mlpEmaBuf, mlpEma.data(), totalMlpFloats * sizeof(float));
-    if (im.enableTraining) {
-        mlpM.resize(totalMlpFloats);
-        mlpV.resize(totalMlpFloats);
-        add(im.mlpMomentMBuf, mlpM.data(), totalMlpFloats * sizeof(float));
-        add(im.mlpMomentVBuf, mlpV.data(), totalMlpFloats * sizeof(float));
-    }
+    const float* mlpMaster = floats(next());
+    const float* mlpEma = floats(next());
+    const float* mlpM = im.enableTraining ? floats(next()) : nullptr;
+    const float* mlpV = im.enableTraining ? floats(next()) : nullptr;
+    const float* encMaster = nullptr;
+    const float* encEma = nullptr;
+    const float* encM = nullptr;
+    const float* encV = nullptr;
     if (im.encParamsPerNet > 0) {
-        add(im.encMasterBuf, encMaster.data(), totalEncFloats * sizeof(float));
-        add(im.encEmaBuf, encEma.data(), totalEncFloats * sizeof(float));
+        encMaster = floats(next());
+        encEma = floats(next());
         if (im.enableTraining) {
-            encM.resize(totalEncFloats);
-            encV.resize(totalEncFloats);
-            add(im.encMomentMBuf, encM.data(), totalEncFloats * sizeof(float));
-            add(im.encMomentVBuf, encV.data(), totalEncFloats * sizeof(float));
+            encM = floats(next());
+            encV = floats(next());
         }
     }
-
-    auto stgRes = makeStaging(*im.ctx, copies, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (!stgRes.ok()) return stgRes.status();
-    auto stg = std::move(stgRes.value());
-
-    CYNNL_TRY(submitOneShot(*im.ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
-        im.ctx->barrierAllComputeTransfer(cmd);
-        for (const auto& c : copies) {
-            VkBufferCopy cp{c.gpuOffset, c.stagingOffset, c.bytes};
-            im.ctx->table().vkCmdCopyBuffer(cmd, c.gpu, stg.handle(), 1, &cp);
-        }
-        im.ctx->barrierToHost(cmd);
-    }));
-    for (const auto& c : copies) CYNNL_TRY(stg.downloadHost(c.host, c.bytes, c.stagingOffset));
-
-    std::vector<uint32_t> state(static_cast<size_t>(netCount) * kTrainStateStrideU32, 0u);
-    CYNNL_TRY(im.lossAccumBuf.downloadHost(state.data(), state.size() * sizeof(uint32_t)));
+    const auto* state = reinterpret_cast<const uint32_t*>(next());
 
     const size_t mlpN = im.mlpParamsPerNet;
     const size_t encN = static_cast<size_t>(im.encParamsPerNet);
     for (uint32_t n = 0; n < netCount; ++n) {
         const size_t gOff = static_cast<size_t>(n) * im.mlpStrideFloats;
         const size_t cOff = static_cast<size_t>(n) * mlpN;
-        std::memcpy(cpuNet.mlpMasterParams().data() + cOff, mlpMaster.data() + gOff, mlpN * sizeof(float));
-        std::memcpy(cpuNet.mlpEmaParams().data() + cOff, mlpEma.data() + gOff, mlpN * sizeof(float));
+        std::memcpy(cpuNet.mlpMasterParams().data() + cOff, mlpMaster + gOff, mlpN * sizeof(float));
+        std::memcpy(cpuNet.mlpEmaParams().data() + cOff, mlpEma + gOff, mlpN * sizeof(float));
 
-        const uint32_t* words = state.data() + static_cast<size_t>(n) * kTrainStateStrideU32;
-        if (n < cpuNet.mlpOptimStates().size()) {
+        const uint32_t* words = state + static_cast<size_t>(n) * kTrainStateStrideU32;
+        if (n < cpuNet.mlpOptimStates().size() && im.enableTraining) {
             auto& os = cpuNet.mlpOptimStates()[n];
-            if (im.enableTraining) {
-                os.m.assign(mlpM.begin() + gOff, mlpM.begin() + gOff + mlpN);
-                os.v.assign(mlpV.begin() + gOff, mlpV.begin() + gOff + mlpN);
-                os.step = words[kTrainStateMlpStep];
-                os.goodStepsSinceOverflow = words[kTrainStateGoodSteps];
-                std::memcpy(&os.currentLossScale, &words[kTrainStateLossScale], sizeof(float));
-            }
+            os.m.assign(mlpM + gOff, mlpM + gOff + mlpN);
+            os.v.assign(mlpV + gOff, mlpV + gOff + mlpN);
+            os.step = words[kTrainStateMlpStep];
+            os.goodStepsSinceOverflow = words[kTrainStateGoodSteps];
+            std::memcpy(&os.currentLossScale, &words[kTrainStateLossScale], sizeof(float));
         }
         if (encN > 0) {
             const size_t geOff = static_cast<size_t>(n) * static_cast<size_t>(im.encStrideFloats);
             const size_t ceOff = static_cast<size_t>(n) * encN;
-            std::memcpy(cpuNet.encMasterParams().data() + ceOff, encMaster.data() + geOff, encN * sizeof(float));
-            std::memcpy(cpuNet.encEmaParams().data() + ceOff, encEma.data() + geOff, encN * sizeof(float));
+            std::memcpy(cpuNet.encMasterParams().data() + ceOff, encMaster + geOff, encN * sizeof(float));
+            std::memcpy(cpuNet.encEmaParams().data() + ceOff, encEma + geOff, encN * sizeof(float));
             if (im.enableTraining && n < cpuNet.encOptimStates().size()) {
                 auto& os = cpuNet.encOptimStates()[n];
-                os.m.assign(encM.begin() + geOff, encM.begin() + geOff + encN);
-                os.v.assign(encV.begin() + geOff, encV.begin() + geOff + encN);
+                os.m.assign(encM + geOff, encM + geOff + encN);
+                os.v.assign(encV + geOff, encV + geOff + encN);
                 os.step = words[kTrainStateEncStep];
                 os.goodStepsSinceOverflow = words[kTrainStateGoodSteps];
                 std::memcpy(&os.currentLossScale, &words[kTrainStateLossScale], sizeof(float));
             }
         }
     }
-
     cpuNet.syncDerivedWeights();
     return Status::success();
+}
+
+Status VkNetwork::downloadToCpu(VkQueue queue, VkCommandPool cmdPool, CpuNetwork& cpuNet) const {
+    auto& im = *impl_;
+    CYNNL_TRY(checkCompatible(im.cfg, cpuNet.config()));
+    const uint64_t bytes = downloadStagingBytes();
+    auto stgRes = GpuBuffer::create(*im.ctx, std::max<VkDeviceSize>(bytes, 16u), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (!stgRes.ok()) return stgRes.status();
+    GpuBuffer stg = std::move(stgRes.value());
+    Status recordStatus = Status::success();
+    CYNNL_TRY(submitOneShot(*im.ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
+        recordStatus = recordDownloadToCpu(cmd, stg.slice());
+    }));
+    CYNNL_TRY(recordStatus);
+    std::vector<std::byte> host(static_cast<size_t>(bytes));
+    CYNNL_TRY(stg.downloadHost(host.data(), bytes));
+    return applyDownloadToCpu(host.data(), bytes, cpuNet);
 }
 
 // ---------------------------------------------------------------------------
@@ -2519,7 +2827,7 @@ Status VkNetwork::applyWeightsReadback(const void* data, uint64_t bytes, CpuNetw
     const uint32_t netCount = im.cfg.networkCount;
     const size_t mlpN = im.mlpParamsPerNet;
     const size_t encN = static_cast<size_t>(im.encParamsPerNet);
-    auto unpack = [&](std::vector<float>& mlpDst, std::vector<float>& encDst) {
+    auto unpack = [&](std::span<float> mlpDst, std::span<float> encDst) {
         for (uint32_t n = 0; n < netCount; ++n) {
             std::memcpy(mlpDst.data() + n * mlpN, src + static_cast<size_t>(n) * im.mlpStrideFloats, mlpN * sizeof(float));
         }
@@ -2550,12 +2858,11 @@ BufferSlice VkNetwork::encodingParamsSlice(uint32_t networkId, bool useEma) cons
             static_cast<VkDeviceSize>(impl_->encParamsPerNet) * sizeof(float)};
 }
 
-Status VkNetwork::uploadMlpLayer(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId, uint32_t layer,
-                                 std::span<const float> weights, std::span<const float> bias, bool updateEma) {
-    auto& im = *impl_;
-    CYNNL_TRY(im.checkNetworkId(networkId));
-    if (layer >= im.numLayers) return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: layer out of range");
-    const GpuLayerDesc& L = im.hostLayers[layer];
+Status VkNetwork::Impl::buildMlpLayerImage(uint32_t networkId, uint32_t layer, std::span<const float> weights,
+                                           std::span<const float> bias, bool updateEma, UploadImage& img) const {
+    CYNNL_TRY(checkNetworkId(networkId));
+    if (layer >= numLayers) return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: layer out of range");
+    const GpuLayerDesc& L = hostLayers[layer];
     if (weights.size() != static_cast<size_t>(L.inDim) * L.outDim) {
         return Status::error(StatusCode::InvalidArgument, "uploadMlpLayer: weights must hold outDim * inDim floats (row-major [out][in])");
     }
@@ -2569,45 +2876,46 @@ Status VkNetwork::uploadMlpLayer(VkQueue queue, VkCommandPool cmdPool, uint32_t 
     floatToHalfBuffer(weights, wHalf);
     floatToHalfBuffer(bias, bHalf);
 
-    std::vector<StagedCopy> copies;
-    const VkDeviceSize netBase = static_cast<VkDeviceSize>(networkId) * im.mlpStrideFloats;
-    auto add = [&](const GpuBuffer& dst, VkDeviceSize elemOff, VkDeviceSize elemSize, const void* src, VkDeviceSize n) {
-        if (n > 0) copies.push_back({dst.handle(), elemOff * elemSize, nullptr, src, n * elemSize, 0});
-    };
+    const VkDeviceSize netBase = static_cast<VkDeviceSize>(networkId) * mlpStrideFloats;
     auto addSet = [&](const GpuBuffer& f32, const GpuBuffer& f16) {
-        add(f32, netBase + L.weightOffset, sizeof(float), weights.data(), weights.size());
-        add(f16, netBase + L.weightOffset, sizeof(uint16_t), wHalf.data(), wHalf.size());
-        add(f32, netBase + L.biasOffset, sizeof(float), bias.data(), bias.size());
-        add(f16, netBase + L.biasOffset, sizeof(uint16_t), bHalf.data(), bHalf.size());
+        img.add(f32.handle(), (netBase + L.weightOffset) * sizeof(float), weights.data(), weights.size() * sizeof(float));
+        img.add(f16.handle(), (netBase + L.weightOffset) * sizeof(uint16_t), wHalf.data(), wHalf.size() * sizeof(uint16_t));
+        img.add(f32.handle(), (netBase + L.biasOffset) * sizeof(float), bias.data(), bias.size() * sizeof(float));
+        img.add(f16.handle(), (netBase + L.biasOffset) * sizeof(uint16_t), bHalf.data(), bHalf.size() * sizeof(uint16_t));
     };
-    addSet(im.mlpMasterBuf, im.mlpFp16Buf);
-    if (updateEma && im.cfg.ema.enabled) addSet(im.mlpEmaBuf, im.mlpEmaFp16Buf);
+    addSet(mlpMasterBuf, mlpFp16Buf);
+    if (updateEma && cfg.ema.enabled) addSet(mlpEmaBuf, mlpEmaFp16Buf);
+    return Status::success();
+}
 
-    auto stgRes = makeStaging(*im.ctx, copies, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    if (!stgRes.ok()) return stgRes.status();
-    auto stg = std::move(stgRes.value());
-    for (const auto& c : copies) CYNNL_TRY(stg.uploadHost(c.hostSrc, c.bytes, c.stagingOffset));
+uint64_t VkNetwork::mlpLayerStagingBytes(uint32_t layer, bool updateEma) const noexcept {
+    const auto& im = *impl_;
+    if (layer >= im.numLayers) return 0u;
+    const GpuLayerDesc& L = im.hostLayers[layer];
+    const VkDeviceSize w = static_cast<VkDeviceSize>(L.inDim) * L.outDim;
+    const VkDeviceSize b = (L.useBias != 0u) ? L.outDim : 0u;
+    const VkDeviceSize perSet = alignStaging(w * sizeof(float)) + alignStaging(w * sizeof(uint16_t)) +
+                                (b > 0u ? alignStaging(b * sizeof(float)) + alignStaging(b * sizeof(uint16_t)) : 0u);
+    return perSet * ((updateEma && im.cfg.ema.enabled) ? 2u : 1u);
+}
 
-    Status recordStatus = Status::success();
-    CYNNL_TRY(submitOneShot(*im.ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
-        im.ctx->barrierAllComputeTransfer(cmd);
-        for (const auto& c : copies) {
-            VkBufferCopy cp{c.stagingOffset, c.gpuOffset, c.bytes};
-            im.ctx->table().vkCmdCopyBuffer(cmd, stg.handle(), c.gpu, 1, &cp);
-        }
-        im.ctx->barrierAllComputeTransfer(cmd);
-        auto run = [&](Status st) { if (recordStatus.ok() && !st.ok()) recordStatus = st; };
-        for (bool ema : {false, true}) {
-            run(im.recordQuantizeInt8(cmd, networkId, ema));
-            run(im.recordSyncCoopWeights(cmd, networkId, ema));
-        }
-        if (im.useCoopVecOptimalLayout) {
-            im.ctx->barrierComputeToCompute(cmd);
-            run(im.recordConvertCoopVecOptimal(cmd, networkId, false));
-            run(im.recordConvertCoopVecOptimal(cmd, networkId, true));
-        }
-    }));
-    return recordStatus;
+Status VkNetwork::uploadMlpLayer(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId, uint32_t layer,
+                                 std::span<const float> weights, std::span<const float> bias, bool updateEma) {
+    UploadImage img;
+    CYNNL_TRY(impl_->buildMlpLayerImage(networkId, layer, weights, bias, updateEma, img));
+    return impl_->submitWithStaging(queue, cmdPool, img.bytes, [&](VkCommandBuffer cmd, VkBuffer stg) {
+        return impl_->recordUploadImage(cmd, stg, 0, img.copies, networkId, false);
+    });
+}
+
+Status VkNetwork::recordUploadMlpLayer(VkCommandBuffer cmd, const StagingRange& staging, uint32_t networkId,
+                                       uint32_t layer, std::span<const float> weights, std::span<const float> bias,
+                                       bool updateEma) {
+    UploadImage img;
+    CYNNL_TRY(impl_->buildMlpLayerImage(networkId, layer, weights, bias, updateEma, img));
+    CYNNL_TRY(checkStaging(staging, img.bytes.size(), true, "recordUploadMlpLayer"));
+    std::memcpy(staging.mapped, img.bytes.data(), img.bytes.size());
+    return impl_->recordUploadImage(cmd, staging.buffer.buffer, staging.buffer.offset, img.copies, networkId, false);
 }
 
 Status VkNetwork::reinitialize(VkQueue queue, VkCommandPool cmdPool, uint64_t seed) {
@@ -2617,6 +2925,15 @@ Status VkNetwork::reinitialize(VkQueue queue, VkCommandPool cmdPool, uint64_t se
     if (!cpu.ok()) return cpu.status();
     // Weights, EMA, moments, step counters and loss scale exactly as a fresh CpuNetwork with `seed`.
     return uploadFromCpu(queue, cmdPool, cpu.value());
+}
+
+Status VkNetwork::recordReinitialize(VkCommandBuffer cmd, const StagingRange& staging, uint64_t seed) {
+    CYNNL_TRY(checkStaging(staging, uploadStagingBytes(), true, "recordReinitialize"));
+    NetworkConfig cfg = impl_->cfg;
+    cfg.seed = seed;
+    auto cpu = CpuNetwork::create(cfg);
+    if (!cpu.ok()) return cpu.status();
+    return recordUploadFromCpu(cmd, cpu.value(), staging);
 }
 
 // ---------------------------------------------------------------------------
@@ -2632,18 +2949,30 @@ Status VkNetwork::recordLossReadback(VkCommandBuffer cmd, BufferSlice dst, uint3
     VkBufferCopy cp{src.offset + kTrainStateLoss * sizeof(uint32_t), dst.offset, sizeof(float)};
     impl_->ctx->table().vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, &cp);
     impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->ctx->barrierToHost(cmd);
     return Status::success();
 }
 
-Result<VkNetwork::TrainState> VkNetwork::readTrainState(VkQueue queue, VkCommandPool cmdPool,
-                                                        uint32_t networkId) const {
+Status VkNetwork::recordTrainStateReadback(VkCommandBuffer cmd, BufferSlice dst, uint32_t networkId) const {
     CYNNL_TRY(impl_->checkNetworkId(networkId));
-    CYNNL_TRY(submitOneShot(*impl_->ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
-        impl_->ctx->barrierToHost(cmd);
-    }));
+    if (!dst.valid() || dst.size < kTrainStateBytes) {
+        return Status::error(StatusCode::InvalidArgument, "recordTrainStateReadback: destination smaller than kTrainStateBytes");
+    }
+    impl_->entryBarrier(cmd);
+    const BufferSlice src = impl_->trainStateSlice(networkId);
+    VkBufferCopy cp{src.offset, dst.offset, kTrainStateBytes};
+    impl_->ctx->table().vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, &cp);
+    impl_->ctx->barrierAllComputeTransfer(cmd);
+    impl_->ctx->barrierToHost(cmd);
+    return Status::success();
+}
+
+Result<VkNetwork::TrainState> VkNetwork::decodeTrainState(const void* data, uint64_t bytes) {
+    if (data == nullptr || bytes < kTrainStateBytes) {
+        return Status::error(StatusCode::InvalidArgument, "decodeTrainState: fewer than kTrainStateBytes bytes");
+    }
     std::array<uint32_t, kTrainStateStrideU32> w{};
-    CYNNL_TRY(impl_->lossAccumBuf.downloadHost(
-        w.data(), sizeof(w), static_cast<VkDeviceSize>(networkId) * kTrainStateStrideU32 * sizeof(uint32_t)));
+    std::memcpy(w.data(), data, sizeof(w));
     TrainState ts{};
     std::memcpy(&ts.loss, &w[kTrainStateLoss], sizeof(float));
     std::memcpy(&ts.lossScale, &w[kTrainStateLossScale], sizeof(float));
@@ -2654,6 +2983,23 @@ Result<VkNetwork::TrainState> VkNetwork::readTrainState(VkQueue queue, VkCommand
     ts.skippedSteps = w[kTrainStateSkipped];
     ts.lastStepApplied = w[kTrainStateActive] != 0u;
     return ts;
+}
+
+Result<VkNetwork::TrainState> VkNetwork::readTrainState(VkQueue queue, VkCommandPool cmdPool,
+                                                        uint32_t networkId) const {
+    CYNNL_TRY(impl_->checkNetworkId(networkId));
+    auto stgRes = GpuBuffer::create(*impl_->ctx, kTrainStateBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (!stgRes.ok()) return stgRes.status();
+    GpuBuffer stg = std::move(stgRes.value());
+    Status recordStatus = Status::success();
+    CYNNL_TRY(submitOneShot(*impl_->ctx, queue, cmdPool, [&](VkCommandBuffer cmd) {
+        recordStatus = recordTrainStateReadback(cmd, stg.slice(), networkId);
+    }));
+    CYNNL_TRY(recordStatus);
+    std::array<uint32_t, kTrainStateStrideU32> w{};
+    CYNNL_TRY(stg.downloadHost(w.data(), sizeof(w)));
+    return decodeTrainState(w.data(), sizeof(w));
 }
 
 Result<uint64_t> VkNetwork::readStepCount(VkQueue queue, VkCommandPool cmdPool, uint32_t networkId) const {
@@ -2667,6 +3013,15 @@ Result<float> VkNetwork::readLastLoss(VkQueue queue, VkCommandPool cmdPool) cons
     if (!res.ok()) return res.status();
     return res.value().loss;
 }
+
+uint32_t VkNetwork::lastTrainedNetwork() const noexcept { return impl_->lastTrainedNetwork; }
+
+// ---------------------------------------------------------------------------
+// Frozen weights (v0.4)
+// ---------------------------------------------------------------------------
+void VkNetwork::setWeightsFrozen(bool frozen) noexcept { impl_->frozen = frozen; }
+bool VkNetwork::weightsFrozen() const noexcept { return impl_->frozen; }
+bool VkNetwork::trainingEnabled() const noexcept { return impl_->enableTraining; }
 
 // ---------------------------------------------------------------------------
 // Read-only BufferSlice accessors (zero-copy inline Slang integration)

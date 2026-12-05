@@ -58,7 +58,8 @@ struct DeviceAllocator::Impl {
         if (b.mapped != nullptr) {
             ctx.table().vkUnmapMemory(ctx.device(), b.memory);
         }
-        ctx.table().vkFreeMemory(ctx.device(), b.memory, nullptr);
+        ctx.table().vkFreeMemory(ctx.device(), b.memory, ctx.allocationCallbacks());
+        ctx.noteDeviceMemoryFreed(b.size);
         b.memory = VK_NULL_HANDLE;
         b.mapped = nullptr;
     }
@@ -80,16 +81,18 @@ struct DeviceAllocator::Impl {
         const VkDeviceSize maxSize = std::max<VkDeviceSize>(ctx.limits().maxMemoryAllocationSize, needed);
         VkDeviceSize size = dedicated ? needed : std::min(std::max(desc.blockSize, needed), maxSize);
 
-        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        VkMemoryAllocateFlagsInfo flags{};
+        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mai.memoryTypeIndex = type;
         mai.pNext = deviceAddress ? &flags : nullptr;
 
         VkDeviceMemory memory = VK_NULL_HANDLE;
         for (;;) {
             mai.allocationSize = size;
-            const VkResult r = ctx.table().vkAllocateMemory(ctx.device(), &mai, nullptr, &memory);
+            const VkResult r = ctx.table().vkAllocateMemory(ctx.device(), &mai, ctx.allocationCallbacks(), &memory);
             if (r == VK_SUCCESS) {
                 break;
             }
@@ -100,6 +103,7 @@ struct DeviceAllocator::Impl {
             size = std::max(needed, alignUp64(size / 2u, roundTo)); // retry with a smaller block
         }
 
+        ctx.noteDeviceMemoryAllocated(size);
         auto block = std::make_unique<Block>();
         block->memory = memory;
         block->size = size;
@@ -219,7 +223,8 @@ struct DeviceAllocator::Impl {
             return Status::success();
         }
         // Non-coherent sub-allocations start on an atom and own an atom-padded range.
-        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
         range.memory = a.memory;
         range.offset = a.offset + offset / atom * atom;
         range.size = std::min(alignUp64(a.offset + offset + size, atom), a.offset + a.reservedSize) - range.offset;

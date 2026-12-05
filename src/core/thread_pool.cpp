@@ -3,6 +3,8 @@
 
 #include "cynnl/core/thread_pool.hpp"
 
+#include "cynnl/core/executor.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -19,6 +21,7 @@ constexpr uint32_t kMaxThreads = 256u;
 thread_local bool t_inParallelRegion = false;
 
 std::atomic<uint32_t> g_requestedThreads{0u}; // 0 = automatic
+std::atomic<IParallelExecutor*> g_executor{nullptr};
 
 uint32_t automaticThreadCount() noexcept {
     static const uint32_t value = []() noexcept {
@@ -195,10 +198,57 @@ private:
     std::exception_ptr error_;
 };
 
+// CyNNL's own pool: created on the first parallel call without an executor, freed by
+// shutdownThreadPool() or by installing an executor. A process that ends without either keeps it:
+// worker threads must never be joined during static destruction (DLL loader lock, destroyed
+// globals), so the pool is intentionally not destroyed then.
+std::mutex g_poolMutex;
+std::atomic<ThreadPool*> g_pool{nullptr};
+
 ThreadPool& pool() {
-    // Intentionally leaked: worker threads must never be joined during static destruction.
-    static ThreadPool* instance = new ThreadPool();
-    return *instance;
+    if (ThreadPool* p = g_pool.load(std::memory_order_acquire)) {
+        return *p;
+    }
+    std::lock_guard<std::mutex> lock(g_poolMutex);
+    ThreadPool* p = g_pool.load(std::memory_order_relaxed);
+    if (p == nullptr) {
+        p = new ThreadPool();
+        g_pool.store(p, std::memory_order_release);
+    }
+    return *p;
+}
+
+void destroyPool() {
+    std::lock_guard<std::mutex> lock(g_poolMutex);
+    ThreadPool* p = g_pool.exchange(nullptr, std::memory_order_acq_rel);
+    if (p != nullptr) {
+        p->resize(); // joins the workers
+        delete p;
+    }
+}
+
+// One parallel call on the host's executor: tasks never throw; the exception of the lowest failing
+// task is kept and rethrown by the caller.
+struct ExecutorJob {
+    detail::ParallelTaskFn fn = nullptr;
+    void* context = nullptr;
+    std::mutex mutex;
+    uint32_t errorIndex = UINT32_MAX;
+    std::exception_ptr error;
+};
+
+void executorTask(void* job, uint32_t taskIndex) noexcept {
+    auto& j = *static_cast<ExecutorJob*>(job);
+    RegionGuard guard;
+    try {
+        j.fn(j.context, taskIndex);
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(j.mutex);
+        if (taskIndex < j.errorIndex) {
+            j.errorIndex = taskIndex;
+            j.error = std::current_exception();
+        }
+    }
 }
 
 } // namespace
@@ -208,12 +258,41 @@ void setThreadCount(uint32_t count) {
         return;
     }
     g_requestedThreads.store(std::min(count, kMaxThreads), std::memory_order_relaxed);
-    pool().resize();
+    if (ThreadPool* p = g_pool.load(std::memory_order_acquire)) {
+        p->resize(); // restarted lazily with the new size
+    }
 }
 
 uint32_t threadCount() noexcept {
     const uint32_t requested = g_requestedThreads.load(std::memory_order_relaxed);
-    return requested != 0u ? requested : automaticThreadCount();
+    if (requested != 0u) {
+        return requested;
+    }
+    if (const IParallelExecutor* executor = g_executor.load(std::memory_order_acquire)) {
+        return std::clamp(executor->concurrency(), 1u, kMaxThreads);
+    }
+    return automaticThreadCount();
+}
+
+void setParallelExecutor(IParallelExecutor* executor) {
+    g_executor.store(executor, std::memory_order_release);
+    if (executor != nullptr) {
+        destroyPool();
+    }
+}
+
+IParallelExecutor* parallelExecutor() noexcept {
+    return g_executor.load(std::memory_order_acquire);
+}
+
+void shutdownThreadPool() {
+    if (!t_inParallelRegion) {
+        destroyPool();
+    }
+}
+
+bool threadPoolRunning() noexcept {
+    return g_pool.load(std::memory_order_acquire) != nullptr;
 }
 
 namespace detail {
@@ -229,6 +308,16 @@ void runParallelTasks(uint32_t numTasks, ParallelTaskFn fn, void* context) {
         }
         return;
     }
+    if (IParallelExecutor* executor = g_executor.load(std::memory_order_acquire)) {
+        ExecutorJob job;
+        job.fn = fn;
+        job.context = context;
+        executor->run(numTasks, &executorTask, &job);
+        if (job.error) {
+            std::rethrow_exception(job.error);
+        }
+        return;
+    }
     pool().run(numTasks, fn, context);
 }
 
@@ -237,7 +326,7 @@ bool inParallelRegion() noexcept {
 }
 
 void warmUpThreadPool() {
-    if (!t_inParallelRegion) {
+    if (!t_inParallelRegion && g_executor.load(std::memory_order_acquire) == nullptr) {
         pool().warmUp();
     }
 }

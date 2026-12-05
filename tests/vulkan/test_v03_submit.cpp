@@ -289,7 +289,8 @@ TEST_CASE("Vulkan v0.3: StagingRing errors and retire bookkeeping") {
 namespace {
 
 VkMemoryRequirements bufferRequirements(const VkContext& ctx, VkDeviceSize size, VkBufferUsageFlags usage) {
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = size;
     bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;

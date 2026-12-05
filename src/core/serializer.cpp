@@ -68,8 +68,8 @@ public:
         return true;
     }
 
-    template <typename T>
-    bool readVec(std::vector<T>& out, uint64_t count) {
+    template <typename T, typename A>
+    bool readVec(std::vector<T, A>& out, uint64_t count) {
         static_assert(std::is_trivially_copyable_v<T>);
         // Bound check before any allocation (count may come from an untrusted file)
         if (count > remaining() / sizeof(T)) {
@@ -327,7 +327,7 @@ Result<std::vector<uint8_t>> serializeNetworkImpl(const CpuNetwork& network, Sav
     // 9. OPTM (Optional optimizer moments & step counters)
     if (hasFlag(flags, SaveFlags::OptimizerState)) {
         ByteWriter w;
-        auto writeOptimVec = [&](const std::vector<OptimizerState>& vec) {
+        auto writeOptimVec = [&](const Vector<OptimizerState>& vec) {
             w.writePod(static_cast<uint32_t>(vec.size()));
             for (const auto& st : vec) {
                 w.writePod(st.step);
@@ -676,12 +676,12 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
     }
 
     // OPTM: parse into temporaries with exact size expectations (validated before allocation).
-    std::vector<OptimizerState> mlpOptim;
-    std::vector<OptimizerState> encOptim;
+    Vector<OptimizerState> mlpOptim;
+    Vector<OptimizerState> encOptim;
     if (present[OPTM]) {
         const bool adam = cfg.optimizer.type == OptimizerType::Adam;
         ByteReader r(sectionData[OPTM]);
-        auto readOptimVec = [&](std::vector<OptimizerState>& vec, OptimExpectation ex) -> bool {
+        auto readOptimVec = [&](Vector<OptimizerState>& vec, OptimExpectation ex) -> bool {
             uint32_t count = 0;
             if (!r.readPod(count) || count != nets) {
                 return false;

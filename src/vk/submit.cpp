@@ -104,7 +104,7 @@ void SubmitContext::State::destroy() noexcept {
     const auto& tbl = ctx.table();
     for (Slot& slot : slots) {
         if (slot.fence != VK_NULL_HANDLE) {
-            tbl.vkDestroyFence(ctx.device(), slot.fence, nullptr);
+            tbl.vkDestroyFence(ctx.device(), slot.fence, ctx.allocationCallbacks());
         }
         if (slot.cmd != VK_NULL_HANDLE && !ownsPool) {
             tbl.vkFreeCommandBuffers(ctx.device(), pool, 1, &slot.cmd);
@@ -112,7 +112,7 @@ void SubmitContext::State::destroy() noexcept {
         slot = Slot{};
     }
     if (ownsPool && pool != VK_NULL_HANDLE) {
-        tbl.vkDestroyCommandPool(ctx.device(), pool, nullptr); // frees its command buffers
+        tbl.vkDestroyCommandPool(ctx.device(), pool, ctx.allocationCallbacks()); // frees its command buffers
     }
     pool = VK_NULL_HANDLE;
     alive = false;
@@ -162,10 +162,11 @@ Result<SubmitContext> SubmitContext::create(const VkContext& ctx, VkQueue queue,
 
     const auto& tbl = ctx.table();
     if (state->pool == VK_NULL_HANDLE) {
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cpci.queueFamilyIndex = ctx.computeQueueFamilyIndex();
-        if (const VkResult r = tbl.vkCreateCommandPool(ctx.device(), &cpci, nullptr, &state->pool); r != VK_SUCCESS) {
+        if (const VkResult r = tbl.vkCreateCommandPool(ctx.device(), &cpci, ctx.allocationCallbacks(), &state->pool); r != VK_SUCCESS) {
             state->pool = VK_NULL_HANDLE;
             return vkResultError("vkCreateCommandPool", r);
         }
@@ -174,7 +175,8 @@ Result<SubmitContext> SubmitContext::create(const VkContext& ctx, VkQueue queue,
     }
 
     std::vector<VkCommandBuffer> cmds(desc.ringSize, VK_NULL_HANDLE);
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = state->pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = desc.ringSize;
@@ -185,9 +187,10 @@ Result<SubmitContext> SubmitContext::create(const VkContext& ctx, VkQueue queue,
         state->slots[i].cmd = cmds[i];
     }
 
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     for (State::Slot& slot : state->slots) {
-        if (const VkResult r = tbl.vkCreateFence(ctx.device(), &fci, nullptr, &slot.fence); r != VK_SUCCESS) {
+        if (const VkResult r = tbl.vkCreateFence(ctx.device(), &fci, ctx.allocationCallbacks(), &slot.fence); r != VK_SUCCESS) {
             slot.fence = VK_NULL_HANDLE;
             return vkResultError("vkCreateFence", r);
         }
@@ -224,7 +227,8 @@ Result<SubmitTicket> SubmitContext::submitAsync(const std::function<void(VkComma
         // Host pool without RESET_COMMAND_BUFFER: replace the (executable) command buffer.
         tbl.vkFreeCommandBuffers(dev, st.pool, 1, &slot.cmd);
         slot.cmd = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         ai.commandPool = st.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
@@ -238,7 +242,8 @@ Result<SubmitTicket> SubmitContext::submitAsync(const std::function<void(VkComma
         return Status::error(StatusCode::DeviceError, "SubmitContext: slot has no command buffer (earlier allocation failed)");
     }
 
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (const VkResult r = tbl.vkBeginCommandBuffer(slot.cmd, &bi); r != VK_SUCCESS) {
         return vkResultError("vkBeginCommandBuffer", r);
@@ -254,7 +259,8 @@ Result<SubmitTicket> SubmitContext::submitAsync(const std::function<void(VkComma
     if (const VkResult r = tbl.vkResetFences(dev, 1, &slot.fence); r != VK_SUCCESS) {
         return vkResultError("vkResetFences", r);
     }
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cmd;
     if (const VkResult r = tbl.vkQueueSubmit(st.queue, 1, &si, slot.fence); r != VK_SUCCESS) {

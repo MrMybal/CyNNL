@@ -8,22 +8,8 @@
 
 module cynnl_coopvec;
 
-import cynnl_common;
-
-public struct CynnlCoopLayerMeta {
-    public uint inDim;
-    public uint outDim;
-    public uint paddedIn;
-    public uint paddedOut;
-    public uint srcWeightOffset;
-    public uint srcBiasOffset;
-    public uint dstWeightHalfOff;
-    public uint dstBiasHalfOff;
-    public uint optWeightByteOff;
-    public uint useBias;
-    public uint activation;
-    public uint pad0;
-};
+// CynnlCoopLayerMeta and the storage interfaces (ICynnlBytes, CynnlBytesAt) live in cynnl_common.
+__exported import cynnl_common;
 
 public CoopVec<half, N> cynnlCoopVecActivate<int N>(
     CoopVec<half, N> v, uint act, CynnlActivationParams ap)
@@ -39,53 +25,99 @@ public CoopVec<half, N> cynnlCoopVecActivate<int N>(
     return r;
 }
 
-public CoopVec<half, OutN> cynnlCoopVecLinear<int InN, int OutN>(
+// Byte storage CoopVec matrices and biases are read from (v0.4): a bound ByteAddressBuffer /
+// RWByteAddressBuffer or a device address (CynnlBytesAt). Weights and biases of one call use the
+// same kind of storage.
+//
+// y = W x + b; W at byte wByteOffset of this storage, b at byte bByteOffset of `biases`.
+// cynnlMatMulAddOptimal reads W in the InferencingOptimal layout, cynnlMatMulAddRowMajor row-major
+// with a stride of InN halves. Each method is one straight call: the layout choice stays in
+// cynnlCoopVecLinear, which keeps the SPIR-V shape the NVIDIA compiler handles quickly.
+public interface ICynnlCoopVecBytes : ICynnlBytes {
+    public CoopVec<half, OutN> cynnlMatMulAddOptimal<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, This biases, uint bByteOffset);
+    public CoopVec<half, OutN> cynnlMatMulAddRowMajor<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, This biases, uint bByteOffset);
+}
+
+public extension ByteAddressBuffer : ICynnlCoopVecBytes {
+    public CoopVec<half, OutN> cynnlMatMulAddOptimal<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, ByteAddressBuffer biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN, InN>(
+            x, CoopVecComponentType.Float16, this, wByteOffset, CoopVecComponentType.Float16,
+            biases, bByteOffset, CoopVecComponentType.Float16, CoopVecMatrixLayout.InferencingOptimal, false, 0u);
+    }
+    public CoopVec<half, OutN> cynnlMatMulAddRowMajor<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, ByteAddressBuffer biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN, InN>(
+            x, CoopVecComponentType.Float16, this, wByteOffset, CoopVecComponentType.Float16,
+            biases, bByteOffset, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, uint(InN) * 2u);
+    }
+}
+
+public extension RWByteAddressBuffer : ICynnlCoopVecBytes {
+    public CoopVec<half, OutN> cynnlMatMulAddOptimal<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, RWByteAddressBuffer biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN, InN>(
+            x, CoopVecComponentType.Float16, this, wByteOffset, CoopVecComponentType.Float16,
+            biases, bByteOffset, CoopVecComponentType.Float16, CoopVecMatrixLayout.InferencingOptimal, false, 0u);
+    }
+    public CoopVec<half, OutN> cynnlMatMulAddRowMajor<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, RWByteAddressBuffer biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN, InN>(
+            x, CoopVecComponentType.Float16, this, wByteOffset, CoopVecComponentType.Float16,
+            biases, bByteOffset, CoopVecComponentType.Float16, CoopVecMatrixLayout.RowMajor, false, uint(InN) * 2u);
+    }
+}
+
+public extension CynnlBytesAt : ICynnlCoopVecBytes {
+    public CoopVec<half, OutN> cynnlMatMulAddOptimal<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, CynnlBytesAt biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN>(
+            x, CoopVecComponentType.Float16, (void*)(address + uint64_t(wByteOffset)), CoopVecComponentType.Float16,
+            (void*)(biases.address + uint64_t(bByteOffset)), CoopVecComponentType.Float16,
+            CoopVecMatrixLayout.InferencingOptimal, false, 0u);
+    }
+    public CoopVec<half, OutN> cynnlMatMulAddRowMajor<int OutN, int InN>(
+        CoopVec<half, InN> x, uint wByteOffset, CynnlBytesAt biases, uint bByteOffset)
+    {
+        return coopVecMatMulAdd<half, OutN>(
+            x, CoopVecComponentType.Float16, (void*)(address + uint64_t(wByteOffset)), CoopVecComponentType.Float16,
+            (void*)(biases.address + uint64_t(bByteOffset)), CoopVecComponentType.Float16,
+            CoopVecMatrixLayout.RowMajor, false, uint(InN) * 2u);
+    }
+}
+
+public CoopVec<half, OutN> cynnlCoopVecLinear<int InN, int OutN, TBytes : ICynnlCoopVecBytes>(
     CoopVec<half, InN> x,
-    ByteAddressBuffer wBytes,
+    TBytes wBytes,
     uint wByteOffset,
-    ByteAddressBuffer bBytes,
+    TBytes bBytes,
     uint bByteOffset,
     bool useOptimalLayout)
 {
     if (useOptimalLayout) {
-        return coopVecMatMulAdd<half, OutN, InN>(
-            x,
-            CoopVecComponentType.Float16,
-            wBytes,
-            wByteOffset,
-            CoopVecComponentType.Float16,
-            bBytes,
-            bByteOffset,
-            CoopVecComponentType.Float16,
-            CoopVecMatrixLayout.InferencingOptimal,
-            false,
-            0u);
+        return wBytes.cynnlMatMulAddOptimal<OutN, InN>(x, wByteOffset, bBytes, bByteOffset);
     }
-    return coopVecMatMulAdd<half, OutN, InN>(
-        x,
-        CoopVecComponentType.Float16,
-        wBytes,
-        wByteOffset,
-        CoopVecComponentType.Float16,
-        bBytes,
-        bByteOffset,
-        CoopVecComponentType.Float16,
-        CoopVecMatrixLayout.RowMajor,
-        false,
-        uint(InN) * 2u);
+    return wBytes.cynnlMatMulAddRowMajor<OutN, InN>(x, wByteOffset, bBytes, bByteOffset);
 }
 
 // One CyNNL layer (weights + bias + activation) from its CynnlCoopLayerMeta. InN / OutN are the
 // layer's paddedIn / paddedOut (multiples of 16).
-public CoopVec<half, OutN> cynnlCoopVecLayer<int InN, int OutN>(
+public CoopVec<half, OutN> cynnlCoopVecLayer<int InN, int OutN, TBytes : ICynnlCoopVecBytes>(
     CoopVec<half, InN> x,
     CynnlCoopLayerMeta lm,
     uint netRowMajorWeightHalfOff,
     uint netOptWeightByteOff,
     uint netBiasHalfOff,
     bool useOptimalLayout,
-    ByteAddressBuffer gWeightBytes,
-    ByteAddressBuffer gBiasBytes,
+    TBytes gWeightBytes,
+    TBytes gBiasBytes,
     CynnlActivationParams ap)
 {
     uint wOff = useOptimalLayout
@@ -98,7 +130,7 @@ public CoopVec<half, OutN> cynnlCoopVecLayer<int InN, int OutN>(
 
 // First layer (paddedIn -> HidN) and the hidden layers (HidN -> HidN) of a network with
 // numLayers >= 2. paddedIn in {16, 32, ..., 128}; inputVec[i] for i >= paddedIn is ignored.
-public CoopVec<half, HidN> cynnlMlpEvalCoopVecHidden<int HidN>(
+public CoopVec<half, HidN> cynnlMlpEvalCoopVecHidden<int HidN, TLayers : ICynnlArray<CynnlCoopLayerMeta>, TBytes : ICynnlCoopVecBytes>(
     float inputVec[CYNNL_MAX_HIDDEN],
     uint paddedIn,
     uint numLayers,
@@ -106,9 +138,9 @@ public CoopVec<half, HidN> cynnlMlpEvalCoopVecHidden<int HidN>(
     uint netOptWeightByteOff,
     uint netBiasHalfOff,
     bool useOptimalLayout,
-    StructuredBuffer<CynnlCoopLayerMeta> gLayers,
-    ByteAddressBuffer gWeightBytes,
-    ByteAddressBuffer gBiasBytes,
+    TLayers gLayers,
+    TBytes gWeightBytes,
+    TBytes gBiasBytes,
     CynnlActivationParams ap)
 {
     CynnlCoopLayerMeta l0 = gLayers[0u];
@@ -157,7 +189,7 @@ public CoopVec<half, HidN> cynnlMlpEvalCoopVecHidden<int HidN>(
 // padded output width OutN in {16, 32, 48, 64} (= align16(outputDim) of the network).
 // numLayers must be >= 2 (CyNNL networks have 1..6 hidden layers); numLayers < 2 returns zeros.
 // paddedIn in {16, 32, 48, 64, 80, 96, 112, 128}.
-public CoopVec<half, OutN> cynnlMlpEvalCoopVecOut<int HidN, int OutN>(
+public CoopVec<half, OutN> cynnlMlpEvalCoopVecOut<int HidN, int OutN, TLayers : ICynnlArray<CynnlCoopLayerMeta>, TBytes : ICynnlCoopVecBytes>(
     float inputVec[CYNNL_MAX_HIDDEN],
     uint paddedIn,
     uint numLayers,
@@ -165,9 +197,9 @@ public CoopVec<half, OutN> cynnlMlpEvalCoopVecOut<int HidN, int OutN>(
     uint netOptWeightByteOff,
     uint netBiasHalfOff,
     bool useOptimalLayout,
-    StructuredBuffer<CynnlCoopLayerMeta> gLayers,
-    ByteAddressBuffer gWeightBytes,
-    ByteAddressBuffer gBiasBytes,
+    TLayers gLayers,
+    TBytes gWeightBytes,
+    TBytes gBiasBytes,
     CynnlActivationParams ap)
 {
     CoopVec<half, OutN> zero = CoopVec<half, OutN>(half(0.0));
@@ -182,7 +214,7 @@ public CoopVec<half, OutN> cynnlMlpEvalCoopVecOut<int HidN, int OutN>(
 }
 
 // 0.2-compatible entry point: outputDim <= 16.
-public CoopVec<half, 16> cynnlMlpEvalCoopVec<int HidN>(
+public CoopVec<half, 16> cynnlMlpEvalCoopVec<int HidN, TLayers : ICynnlArray<CynnlCoopLayerMeta>, TBytes : ICynnlCoopVecBytes>(
     float inputVec[CYNNL_MAX_HIDDEN],
     uint paddedIn,
     uint numLayers,
@@ -190,9 +222,9 @@ public CoopVec<half, 16> cynnlMlpEvalCoopVec<int HidN>(
     uint netOptWeightByteOff,
     uint netBiasHalfOff,
     bool useOptimalLayout,
-    StructuredBuffer<CynnlCoopLayerMeta> gLayers,
-    ByteAddressBuffer gWeightBytes,
-    ByteAddressBuffer gBiasBytes,
+    TLayers gLayers,
+    TBytes gWeightBytes,
+    TBytes gBiasBytes,
     CynnlActivationParams ap)
 {
     return cynnlMlpEvalCoopVecOut<HidN, 16>(inputVec, paddedIn, numLayers, netRowMajorWeightHalfOff,

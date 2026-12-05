@@ -383,7 +383,7 @@ GradCheckReport checkNetworkEndToEndGradient(const CpuNetwork& network,
     if (!checkEncodingParams) {
         const size_t baseOff = static_cast<size_t>(networkId) * mlpPerNet;
         auto dNet = std::span<const float>(dMlpAll).subspan(baseOff, mlpPerNet);
-        std::vector<float> pMut = network.mlpMasterParams();
+        std::vector<float> pMut(network.mlpMasterParams().begin(), network.mlpMasterParams().end());
 
         const auto indices = selectIndices(dNet, opt.maxIndicesToCheck, opt.seed + 41u);
         for (size_t localIdx : indices) {

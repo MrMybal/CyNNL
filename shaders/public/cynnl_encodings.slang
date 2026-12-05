@@ -48,10 +48,10 @@ public uint cynnlGridIndex3D(CynnlGridLevelDesc lvl, uint x, uint y, uint z) {
 // ===========================================================================
 // Public Inline Encoding Evaluators (callable from any compute/fragment/RT shader)
 // ===========================================================================
-public void cynnlEncodeSlice(
+public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParams : ICynnlArray<float>>(
     CynnlEncodingSliceDesc sl,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    StructuredBuffer<float> gEncParams,
+    TGridLevels gGridLevels,
+    TEncParams gEncParams,
     uint netEncBaseOffset,
     float inVec[CYNNL_MAX_HIDDEN],
     inout float outVec[CYNNL_MAX_HIDDEN])
@@ -247,9 +247,9 @@ public void cynnlEncodeSlice(
 }
 
 // Inline backward parameter gradient scatter for Grid2D / HashGrid3D
-public void cynnlEncodeSliceBackwardParams(
+public void cynnlEncodeSliceBackwardParams<TGridLevels : ICynnlArray<CynnlGridLevelDesc>>(
     CynnlEncodingSliceDesc sl,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
+    TGridLevels gGridLevels,
     uint netEncBaseOffset,
     float inVec[CYNNL_MAX_HIDDEN],
     float dOutVec[CYNNL_MAX_HIDDEN],
@@ -334,12 +334,12 @@ public void cynnlEncodeSliceBackwardParams(
     }
 }
 
-public void cynnlEncodeComposite(
+public void cynnlEncodeComposite<TSlices : ICynnlArray<CynnlEncodingSliceDesc>, TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParams : ICynnlArray<float>>(
     uint sliceCount,
     uint paddedOutDim,
-    StructuredBuffer<CynnlEncodingSliceDesc> gSlices,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    StructuredBuffer<float> gEncParams,
+    TSlices gSlices,
+    TGridLevels gGridLevels,
+    TEncParams gEncParams,
     uint netEncBaseOffset,
     float inVec[CYNNL_MAX_HIDDEN],
     out float outVec[CYNNL_MAX_HIDDEN])
@@ -356,15 +356,15 @@ public void cynnlEncodeComposite(
 // FP16 (half2 packed) Inline Encoding Evaluators (2x less VRAM bandwidth!)
 // Consumes VkNetwork::encodingParamsHalfBuffer() directly with zero copy.
 // ===========================================================================
-public float2 cynnlLoadHalf2At(ByteAddressBuffer gEncParamsFp16, uint halfElemBase) {
+public float2 cynnlLoadHalf2At<TEncParamsFp16 : ICynnlBytes>(TEncParamsFp16 gEncParamsFp16, uint halfElemBase) {
     uint word = gEncParamsFp16.Load(halfElemBase * 2u);
     return float2(f16tof32(word & 0xFFFFu), f16tof32(word >> 16u));
 }
 
-public void cynnlEncodeGrid2DFp16(
+public void cynnlEncodeGrid2DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParamsFp16 : ICynnlBytes>(
     CynnlEncodingSliceDesc sl,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    ByteAddressBuffer gEncParamsFp16,
+    TGridLevels gGridLevels,
+    TEncParamsFp16 gEncParamsFp16,
     uint netEncBaseOffset,
     float2 uvIn,
     inout float outVec[CYNNL_MAX_HIDDEN])
@@ -425,10 +425,10 @@ public void cynnlEncodeGrid2DFp16(
     }
 }
 
-public void cynnlEncodeHashGrid3DFp16(
+public void cynnlEncodeHashGrid3DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParamsFp16 : ICynnlBytes>(
     CynnlEncodingSliceDesc sl,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    ByteAddressBuffer gEncParamsFp16,
+    TGridLevels gGridLevels,
+    TEncParamsFp16 gEncParamsFp16,
     uint netEncBaseOffset,
     float3 posIn,
     inout float outVec[CYNNL_MAX_HIDDEN])
@@ -528,10 +528,10 @@ public void cynnlEncodeHashGrid3DFp16(
     }
 }
 
-public void cynnlEncodeSliceFp16(
+public void cynnlEncodeSliceFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParamsFp16 : ICynnlBytes>(
     CynnlEncodingSliceDesc sl,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    ByteAddressBuffer gEncParamsFp16,
+    TGridLevels gGridLevels,
+    TEncParamsFp16 gEncParamsFp16,
     uint netEncBaseOffset,
     float inVec[CYNNL_MAX_HIDDEN],
     inout float outVec[CYNNL_MAX_HIDDEN])
@@ -649,12 +649,12 @@ public void cynnlEncodeSliceFp16(
     }
 }
 
-public void cynnlEncodeCompositeFp16(
+public void cynnlEncodeCompositeFp16<TSlices : ICynnlArray<CynnlEncodingSliceDesc>, TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEncParamsFp16 : ICynnlBytes>(
     uint sliceCount,
     uint paddedOutDim,
-    StructuredBuffer<CynnlEncodingSliceDesc> gSlices,
-    StructuredBuffer<CynnlGridLevelDesc> gGridLevels,
-    ByteAddressBuffer gEncParamsFp16,
+    TSlices gSlices,
+    TGridLevels gGridLevels,
+    TEncParamsFp16 gEncParamsFp16,
     uint netEncBaseOffset,
     float inVec[CYNNL_MAX_HIDDEN],
     out float outVec[CYNNL_MAX_HIDDEN])

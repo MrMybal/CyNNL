@@ -3,6 +3,7 @@
 
 #include "cynnl/core/types.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 
@@ -104,18 +105,23 @@ void halfToFloatBuffer(std::span<const uint16_t> src, std::span<float> dst) noex
     }
 }
 
-uint32_t crc32(std::span<const uint8_t> data, uint32_t seed) noexcept {
-    static const auto kTable = []() {
-        uint32_t tbl[256]{};
-        for (uint32_t i = 0; i < 256u; ++i) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; ++b) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            }
-            tbl[i] = c;
+namespace {
+// Computed at compile time: no allocation, nothing initialised at run time.
+constexpr std::array<uint32_t, 256> kCrc32Table = []() {
+    std::array<uint32_t, 256> tbl{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
         }
-        return std::vector<uint32_t>(tbl, tbl + 256);
-    }();
+        tbl[i] = c;
+    }
+    return tbl;
+}();
+} // namespace
+
+uint32_t crc32(std::span<const uint8_t> data, uint32_t seed) noexcept {
+    const auto& kTable = kCrc32Table;
 
     uint32_t crc = ~seed;
     for (uint8_t byte : data) {

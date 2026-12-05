@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <span>
 #include <vector>
 
 using namespace cynnl;
@@ -66,7 +67,7 @@ std::vector<float> readFloats(const GpuBuffer& buf, size_t count) {
     return out;
 }
 
-float maxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+float maxAbsDiff(std::span<const float> a, std::span<const float> b) {
     float m = 0.0f;
     for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
     return m;
@@ -889,8 +890,8 @@ TEST_CASE("Vulkan v0.3: deterministicReductions gives bit-identical runs") {
         auto snap = CpuNetwork::create(cfg);
         REQUIRE(snap.ok());
         REQUIRE(net.downloadToCpu(h.queue(), h.commandPool(), snap.value()).ok());
-        r.mlp = snap.value().mlpMasterParams();
-        r.ema = snap.value().mlpEmaParams();
+        r.mlp.assign(snap.value().mlpMasterParams().begin(), snap.value().mlpMasterParams().end());
+        r.ema.assign(snap.value().mlpEmaParams().begin(), snap.value().mlpEmaParams().end());
         return r;
     };
 

@@ -53,10 +53,11 @@ void StagingRing::destroy() noexcept {
             tbl.vkUnmapMemory(ctx_.device(), memory_);
         }
         if (buffer_ != VK_NULL_HANDLE) {
-            tbl.vkDestroyBuffer(ctx_.device(), buffer_, nullptr);
+            tbl.vkDestroyBuffer(ctx_.device(), buffer_, ctx_.allocationCallbacks());
         }
         if (memory_ != VK_NULL_HANDLE) {
-            tbl.vkFreeMemory(ctx_.device(), memory_, nullptr);
+            tbl.vkFreeMemory(ctx_.device(), memory_, ctx_.allocationCallbacks());
+            ctx_.noteDeviceMemoryFreed(memorySize_);
         }
     }
     ctx_ = VkContext{};
@@ -87,11 +88,12 @@ Result<StagingRing> StagingRing::create(const VkContext& ctx, const SubmitContex
     ring.alwaysFlush_ = desc.alwaysFlush;
 
     const auto& tbl = ctx.table();
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = desc.capacity;
     bci.usage = desc.usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (const VkResult r = tbl.vkCreateBuffer(ctx.device(), &bci, nullptr, &ring.buffer_); r != VK_SUCCESS) {
+    if (const VkResult r = tbl.vkCreateBuffer(ctx.device(), &bci, ctx.allocationCallbacks(), &ring.buffer_); r != VK_SUCCESS) {
         ring.buffer_ = VK_NULL_HANDLE;
         return vkResultError("vkCreateBuffer", r);
     }
@@ -104,14 +106,16 @@ Result<StagingRing> StagingRing::create(const VkContext& ctx, const SubmitContex
     }
     ring.coherent_ = ctx.isHostCoherent(type.value());
 
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = type.value();
-    if (const VkResult r = tbl.vkAllocateMemory(ctx.device(), &mai, nullptr, &ring.memory_); r != VK_SUCCESS) {
+    if (const VkResult r = tbl.vkAllocateMemory(ctx.device(), &mai, ctx.allocationCallbacks(), &ring.memory_); r != VK_SUCCESS) {
         ring.memory_ = VK_NULL_HANDLE;
         return vkResultError("vkAllocateMemory", r);
     }
     ring.memorySize_ = req.size;
+    ctx.noteDeviceMemoryAllocated(req.size);
     if (const VkResult r = tbl.vkBindBufferMemory(ctx.device(), ring.buffer_, ring.memory_, 0); r != VK_SUCCESS) {
         return vkResultError("vkBindBufferMemory", r);
     }
@@ -220,7 +224,8 @@ Status StagingRing::flushOrInvalidate(const StagingAllocation& alloc, bool flush
     const VkDeviceSize atom = std::max<VkDeviceSize>(ctx_.limits().nonCoherentAtomSize, 1);
     const VkDeviceSize begin = alloc.offset / atom * atom;
     const VkDeviceSize end = alignUp64(alloc.offset + alloc.size, atom);
-    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
     range.memory = memory_;
     range.offset = begin;
     range.size = (end >= memorySize_) ? VK_WHOLE_SIZE : end - begin;

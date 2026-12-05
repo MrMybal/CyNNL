@@ -34,7 +34,7 @@ VkTimestampProfiler& VkTimestampProfiler::operator=(VkTimestampProfiler&& other)
 
 void VkTimestampProfiler::destroy() noexcept {
     if (ctx_.valid() && pool_ != VK_NULL_HANDLE) {
-        ctx_.table().vkDestroyQueryPool(ctx_.device(), pool_, nullptr);
+        ctx_.table().vkDestroyQueryPool(ctx_.device(), pool_, ctx_.allocationCallbacks());
     }
     ctx_ = VkContext{};
     pool_ = VK_NULL_HANDLE;
@@ -42,7 +42,8 @@ void VkTimestampProfiler::destroy() noexcept {
 }
 
 Result<VkTimestampProfiler> VkTimestampProfiler::create(const VkContext& ctx, uint32_t maxQueries) {
-    VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    VkQueryPoolCreateInfo qpci{};
+    qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
     qpci.queryCount = maxQueries;
 
@@ -64,7 +65,7 @@ Result<VkTimestampProfiler> VkTimestampProfiler::create(const VkContext& ctx, ui
             return Status::error(StatusCode::Unsupported, "Compute queue family does not support timestamps");
         }
     }
-    if (const VkResult r = ctx.table().vkCreateQueryPool(ctx.device(), &qpci, nullptr, &prof.pool_); r != VK_SUCCESS) {
+    if (const VkResult r = ctx.table().vkCreateQueryPool(ctx.device(), &qpci, ctx.allocationCallbacks(), &prof.pool_); r != VK_SUCCESS) {
         return Status::deviceError(r, "vkCreateQueryPool failed");
     }
     return prof;
