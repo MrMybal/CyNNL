@@ -22,21 +22,23 @@ set(CYNNL_SLANG_SHA256 "" CACHE STRING
     "SHA256 of the slang-<version>-<platform>.zip archive; only needed when CYNNL_SLANG_VERSION is not a pinned release")
 option(CYNNL_FETCH_SLANG "Automatically download the official prebuilt slangc when not found" ON)
 
-# SHA256 of the official release archives
-# https://github.com/shader-slang/slang/releases/download/v<ver>/slang-<ver>-<platform>.zip
-# 2026.23.1 (Cyngine's pin, CyngineCore/Cyngine.cytools): the Linux archive is a .tar.gz.
-set(_CYNNL_SLANG_SHA256_2026.23.1_windows-x86_64 88957ecbd51e0c45f6eab1c884138dc8a8f77a7f6b8963c9f01931a12e2eca43)
-set(_CYNNL_SLANG_SHA256_2026.23.1_linux-x86_64   2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea)
-set(_CYNNL_SLANG_EXT_2026.23.1_linux-x86_64      tar.gz)
-set(_CYNNL_SLANG_SHA256_2026.23_windows-x86_64  9fce5e31cc458a6e5752843c7b32f2f3c523efffdc65fad2031208fc0495c8b2)
-set(_CYNNL_SLANG_SHA256_2026.23_windows-aarch64 1305277cb0632326792cd4d57046ad08ad1588bc17d3d56e1a8183df3f7fc855)
-set(_CYNNL_SLANG_SHA256_2026.23_linux-x86_64    fba1b115f1a30875ca446967fc3fd4ca8371fbfe12c9f9b4655295912f06aee8)
-set(_CYNNL_SLANG_SHA256_2026.23_linux-aarch64   9a8be94c9c86d4ae80fefb7d22ec1dee65f8c1186149f56531b266f1d77a328c)
-set(_CYNNL_SLANG_SHA256_2026.23_macos-x86_64    8b13d3c471caf1576ba813cd7f35c8898edeb880dde96506b4fcd460ddb5b19f)
-set(_CYNNL_SLANG_SHA256_2026.23_macos-aarch64   caa214ee6773ccba83135ab15e600efa646b124a05a55e364ef868c81929ad53)
-
 # Downloads + extracts the pinned prebuilt Slang release for the host; returns the slangc path.
 function(_cynnl_fetch_slangc out_var)
+    # Function-local pins also work when an add_subdirectory() consumer calls this
+    # helper from its parent directory after the CyNNL directory scope has ended.
+    # SHA256 of the official release archives:
+    # https://github.com/shader-slang/slang/releases/download/v<ver>/slang-<ver>-<platform>.zip
+    # 2026.23.1 (Cyngine's pin): the Linux archive is a .tar.gz.
+    set(_CYNNL_SLANG_SHA256_2026.23.1_windows-x86_64 88957ecbd51e0c45f6eab1c884138dc8a8f77a7f6b8963c9f01931a12e2eca43)
+    set(_CYNNL_SLANG_SHA256_2026.23.1_linux-x86_64   2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea)
+    set(_CYNNL_SLANG_EXT_2026.23.1_linux-x86_64      tar.gz)
+    set(_CYNNL_SLANG_SHA256_2026.23_windows-x86_64  9fce5e31cc458a6e5752843c7b32f2f3c523efffdc65fad2031208fc0495c8b2)
+    set(_CYNNL_SLANG_SHA256_2026.23_windows-aarch64 1305277cb0632326792cd4d57046ad08ad1588bc17d3d56e1a8183df3f7fc855)
+    set(_CYNNL_SLANG_SHA256_2026.23_linux-x86_64    fba1b115f1a30875ca446967fc3fd4ca8371fbfe12c9f9b4655295912f06aee8)
+    set(_CYNNL_SLANG_SHA256_2026.23_linux-aarch64   9a8be94c9c86d4ae80fefb7d22ec1dee65f8c1186149f56531b266f1d77a328c)
+    set(_CYNNL_SLANG_SHA256_2026.23_macos-x86_64    8b13d3c471caf1576ba813cd7f35c8898edeb880dde96506b4fcd460ddb5b19f)
+    set(_CYNNL_SLANG_SHA256_2026.23_macos-aarch64   caa214ee6773ccba83135ab15e600efa646b124a05a55e364ef868c81929ad53)
+
     string(TOLOWER "${CMAKE_HOST_SYSTEM_PROCESSOR}" _cpu)
     if(_cpu MATCHES "^(arm64|aarch64)")
         set(_arch "aarch64")
