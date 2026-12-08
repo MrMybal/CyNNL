@@ -127,18 +127,27 @@ TEST_CASE("v0.4 host allocator: blocks are freed by the allocator that made them
     const HostAllocatorCallbacks cbSecond = second.callbacks();
     {
         AllocatorScope scope(&cbFirst);
-        Vector<float> a(1000, 1.0f);           // from `first`
-        setHostAllocator(&cbSecond);
-        Vector<float> b(500, 2.0f);            // from `second`
-        CHECK(first.liveBlocks == 1u);
-        CHECK(second.liveBlocks == 1u);
-        a = Vector<float>();                   // back to `first`, although `second` is installed
+        {
+            Vector<float> a(1000, 1.0f);       // from `first`
+            setHostAllocator(&cbSecond);
+            Vector<float> b(500, 2.0f);        // from `second`
+            const uint64_t firstBytes = first.liveBytes;
+            CHECK(firstBytes >= 1000u * sizeof(float));
+            CHECK(second.liveBytes >= 500u * sizeof(float));
+            a = Vector<float>();              // back to `first`, although `second` is installed
+            CHECK(first.liveBytes < firstBytes);
+            setHostAllocator(nullptr);
+            const uint64_t secondBytes = second.liveBytes;
+            b.clear();
+            b.shrink_to_fit();                 // back to `second`, although the default is installed
+            CHECK(second.liveBytes < secondBytes);
+            // A Debug STL can retain allocator-owned iterator proxies in empty vectors.
+            // Destruction must return those blocks through their original callbacks too.
+        }
         CHECK(first.liveBlocks == 0u);
-        CHECK(second.liveBlocks == 1u);
-        setHostAllocator(nullptr);
-        b.clear();
-        b.shrink_to_fit();                     // back to `second`, although the default is installed
+        CHECK(first.liveBytes == 0u);
         CHECK(second.liveBlocks == 0u);
+        CHECK(second.liveBytes == 0u);
     }
     CHECK(first.badFrees == 0u);
     CHECK(second.badFrees == 0u);
