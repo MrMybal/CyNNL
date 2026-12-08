@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 
-static_assert(CYNNL_VERSION_MAJOR == 0 && CYNNL_VERSION_MINOR >= 3, "CyNNL >= 0.3 expected");
+static_assert(CYNNL_VERSION_MAJOR == 0 && CYNNL_VERSION_MINOR >= 4, "CyNNL >= 0.4 expected");
 static_assert(cynnl::kVersion == CYNNL_VERSION);
 
 int main() {

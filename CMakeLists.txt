@@ -255,7 +255,6 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_grad_extra.cpp
         tests/cpu/test_thread_pool.cpp
         tests/cpu/test_infer_workspace.cpp
-        tests/cpu/test_alloc_count.cpp
         tests/cpu/test_train_step.cpp
         tests/cpu/test_parallel_grads.cpp
         tests/cpu/test_checked_api.cpp
@@ -263,6 +262,11 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_executor.cpp
         tests/cpu/test_host_allocator.cpp
     )
+    # TSan supplies its own global new/delete definitions. Keep allocation-counting
+    # instrumentation in the other configurations so TSan retains its interceptors.
+    if(NOT "thread" IN_LIST CYNNL_SANITIZE)
+        target_sources(cynnl-tests-cpu PRIVATE tests/cpu/test_alloc_count.cpp)
+    endif()
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
     target_compile_definitions(cynnl-tests-cpu PRIVATE CYNNL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/data")
     cynnl_configure_target(cynnl-tests-cpu)
@@ -281,7 +285,7 @@ if(CYNNL_BUILD_BENCHMARKS AND CYNNL_ENABLE_VULKAN AND TARGET cynnl::vk AND EXIST
 endif()
 
 # ---------------------------------------------------------------------------
-# Install / export: find_package(CyNNL 0.3) -> cynnl::core, cynnl::vk
+# Install / export: find_package(CyNNL 0.4) -> cynnl::core, cynnl::vk
 # ---------------------------------------------------------------------------
 # Layout (relative to CMAKE_INSTALL_PREFIX):
 #   include/cynnl/...                   public headers + generated version.hpp

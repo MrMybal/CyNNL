@@ -170,7 +170,7 @@ jobs:
       - name: Install CyNNL
         run: cmake --install build/cynnl
 
-      - name: Consumer via find_package(CyNNL 0.3)
+      - name: Consumer via find_package(CyNNL 0.4)
         run: >
           cmake -S tests/package_consumer -B build/consumer-package -G Ninja -DCMAKE_BUILD_TYPE=Release
           "-DCMAKE_PREFIX_PATH=${{ env.PREFIX }}" "-DFETCHCONTENT_BASE_DIR=${{ env.FC_DIR }}"

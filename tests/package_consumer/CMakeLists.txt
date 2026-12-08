@@ -18,7 +18,7 @@ set(CYNNL_CONSUMER_CYNNL_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../.." CACHE PATH
 if(CYNNL_CONSUMER_USE_SUBDIRECTORY)
     add_subdirectory("${CYNNL_CONSUMER_CYNNL_SOURCE_DIR}" cynnl)
 else()
-    find_package(CyNNL 0.3 REQUIRED COMPONENTS core)
+    find_package(CyNNL 0.4 REQUIRED COMPONENTS core)
     message(STATUS "Consumer: found CyNNL ${CyNNL_VERSION} (Vulkan: ${CYNNL_VULKAN_ENABLED})")
 endif()
 

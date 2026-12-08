@@ -274,7 +274,9 @@ Result<ComputeKernel> ComputeKernel::create(const VkContext& ctx, const ComputeK
     }
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.flags = k.pushDescriptors_ ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u;
+    dslci.flags = k.pushDescriptors_
+        ? static_cast<VkDescriptorSetLayoutCreateFlags>(VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)
+        : VkDescriptorSetLayoutCreateFlags{0};
     dslci.bindingCount = descriptorCount;
     dslci.pBindings = bindings.empty() ? nullptr : bindings.data();
     if (const VkResult r = tbl.vkCreateDescriptorSetLayout(ctx.device(), &dslci, ctx.allocationCallbacks(), &k.setLayout_); r != VK_SUCCESS) {
