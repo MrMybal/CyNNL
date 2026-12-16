@@ -15,7 +15,6 @@
 #include "cynnl/core/optimizer.hpp"
 #include "cynnl/vk/compute_kernel.hpp"
 #include "vk_test_harness.hpp"
-#include "optim_test_spv.hpp"
 
 #include <doctest/doctest.h>
 
@@ -110,7 +109,7 @@ void runScenario(VkTestHarness& h, const Scenario& sc) {
     auto changedBuf = h.makeEmptyHostStorageBuffer(kN * sizeof(uint32_t));
 
     ComputeKernelDesc kd{};
-    kd.spirv = cynnl::shaders::getOptimTestSpv();
+    kd.spirv = testSpirv("optim_test");
     kd.entryPoint = "mainOptimTest";
     kd.storageBufferCount = 7;
     kd.pushConstantBytes = sizeof(OptimTestPC);

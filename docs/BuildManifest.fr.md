@@ -1,7 +1,7 @@
 # Manifeste de construction de CyNNL
 
 Ce qu'un moteur qui compile lui-même les sources de CyNNL doit savoir (c'est le cas de Cyngine,
-qui ne lit pas le CMake de CyNNL). Tenu à jour à chaque version ; celui-ci décrit **CyNNL 0.4.0**.
+qui ne lit pas le CMake de CyNNL). Tenu à jour à chaque version ; celui-ci décrit **CyNNL 0.4.1**.
 
 ## Bibliothèques et sources
 
@@ -13,10 +13,20 @@ qui ne lit pas le CMake de CyNNL). Tenu à jour à chaque version ; celui-ci dé
 
 Dossier d'inclusion : `include/`. Un fichier est produit par CMake et doit l'être par le moteur :
 `include/cynnl/version.hpp` à partir de `include/cynnl/version.hpp.in` (`@PROJECT_VERSION_MAJOR@` = 0,
-`@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 0, `@PROJECT_VERSION@` = `0.4.0`).
+`@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 1, `@PROJECT_VERSION@` = `0.4.1`).
 
-Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 66 cas, sans GPU) et `tests/vulkan/*.cpp`
-(`cynnl-tests-vulkan`, se saute sans périphérique Vulkan). Mesures : `bench/` (facultatif).
+Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 70 cas, sans GPU) et `tests/vulkan/*.cpp`
+(`cynnl-tests-vulkan`, 60 cas, se saute sans périphérique Vulkan ; lié à `cynnl_vk_headless`).
+Mesures : `bench/` (facultatif). Deux fichiers de test sont faits pour être remplacés par un hôte
+qui compte lui-même sa mémoire ou compile lui-même ses shaders (0.4.1) :
+
+| Fichier | Ce qu'il fait | Un hôte qui le remplace |
+|---|---|---|
+| `tests/cpu/alloc_counter_new_delete.cpp` | remplace les `operator new` / `operator delete` globaux de `cynnl-tests-cpu` pour compter les allocations (`test_alloc_count.cpp`) | l'écarte et écrit `tests/cpu/alloc_counter.hpp` (`beginAllocationCount`, `endAllocationCount`) sur son propre compteur |
+| `tests/vulkan/test_programs.cpp` | le seul endroit où les suites Vulkan apprennent où sont leurs SPIR-V et leurs caches : `testSpirv(nom)` lit `CYNNL_TEST_PROGRAMS_DIR/<nom>.spv`, `librarySpirvDirectory()` donne `CYNNL_TEST_SPIRV_DIR`, `testPipelineCacheFile()` un fichier du dossier temporaire | garde les trois fonctions de `vk_test_harness.hpp` et lit ses propres dossiers |
+
+Les constructions TSan (`CYNNL_SANITIZE=thread`) écartent `test_alloc_count.cpp` et
+`alloc_counter_new_delete.cpp`.
 
 ## 1. Fichiers compilés avec des options à eux
 
@@ -29,7 +39,8 @@ seul fichier C est tiers : `third_party/volk/volk.c` (compilé sans les avertiss
 |---|---|---|
 | `VK_NO_PROTOTYPES` | publique (utilisateurs de `cynnl_vk`) | toujours ; `cynnl/vk/context.hpp` la pose aussi avant d'inclure `volk.h` |
 | `CYNNL_EMBEDDED_SPIRV` | `src/vk/shader_source.cpp` seulement | `0` (défaut si absente) : l'hôte donne les SPIR-V (`SpirvLibrary`, `ExternalVkContext::shaderSource`). `1` : le CMake de CyNNL embarque chaque programme (en-têtes `<nom>_spv.hpp` générés, inutiles au moteur) |
-| `NOMINMAX`, `_CRT_SECURE_NO_WARNINGS` | Windows, sources de CyNNL | toujours (privées) |
+| `NOMINMAX`, `_CRT_SECURE_NO_WARNINGS` | Windows, toutes les cibles de CyNNL : les bibliothèques, `cynnl_vk_headless` (`src/vk/headless_host.cpp`), les tests et `bench/` | toujours (privées) ; `headless_host.cpp` et `thread_pool.cpp` appellent `getenv`, que `/W4 /WX` sous clang-cl refuse sans `_CRT_SECURE_NO_WARNINGS` |
+| `CYNNL_TEST_PROGRAMS_DIR`, `CYNNL_TEST_SPIRV_DIR` | `tests/vulkan/test_programs.cpp` seulement (et `CYNNL_TEST_SPIRV_DIR` pour `bench/`) | les dossiers des programmes de test et des programmes de CyNNL, en chaînes entre guillemets ; un hôte qui remplace `test_programs.cpp` n'en a pas besoin |
 | `CYNGINE_BUILD_<PALIER>`, `CYNGINE_ASSERTS`, `NDEBUG` | posées par le moteur | CyNNL n'en lit aucune ; `assert` suit `NDEBUG` |
 
 CyNNL n'a pas de macro de trace : `CYINSIGHTLIB_ENABLED` ne change rien. Aucun `#pragma warning`
@@ -94,12 +105,46 @@ Deux programmes sont nouveaux en 0.4 (`image_to_buffer`, `buffer_to_image`, util
 `VkNetwork::recordInferImages`). Un hôte qui ne pose jamais `VkNetworkCreateInfo::imageInference`
 peut les omettre (`loadDirectory(dossier, false)`).
 
-Les noyaux CoopVec (`mlp_infer_coopvec`, `mlp_infer_fused_coopvec*`) sont gros (environ 3 Mo de
-SPIR-V chacun). Sans cache de pipelines, le pilote NVIDIA met environ 3 min 30 à compiler
-`mlp_infer_coopvec` sur une RTX 3090 (mesuré sans cache du pilote, décembre 2026) ; avec le cache,
-c'est immédiat. Donner à `VkNetworkCreateInfo::pipelineCache` (ou `ExternalVkContext::pipelineCache`)
-un cache que le moteur garde d'une exécution à l'autre, et créer les réseaux CoopVec pendant le
-chargement.
+### Ce qu'un réseau compile, et ce que ça coûte
+
+Depuis la 0.4.1, `VkNetwork::create` ne construit que les pipelines du chemin du réseau ; les autres
+sont construites à leur premier usage (`VkNetwork::builtPipelineCount()` dit combien un réseau en
+tient). Sur une RTX 3090 (toutes les fonctions activées), un réseau avec l'encodage en fréquences,
+une largeur de 32 et le chemin FP16 construit maintenant 3 pipelines en inférence seule (0.4.0 : 12)
+et 10 avec l'entraînement (0.4.0 : 25). Le détail, et ce qui est construit au premier usage :
+[vk-utilities.fr.md](vk-utilities.fr.md), « Les pipelines et leur coût ».
+
+Une pipeline que le pilote n'a pas en cache coûte d'une fraction de seconde (petits noyaux) à
+plusieurs secondes (noyaux d'entraînement et fusionnés) ; les noyaux CoopVec non spécialisés sont
+gros (environ 3 Mo de SPIR-V chacun) et `mlp_infer_coopvec` prenait environ 3 min 30 avant d'être
+spécialisé (RTX 3090, décembre 2026). Cyngine a mesuré 51 s pour un `VkNetwork::create` de la 0.4.0
+sans rien en cache. Donner à `ExternalVkContext::pipelineCache` (ou `VkNetworkCreateInfo::pipelineCache`)
+un cache que le moteur garde d'une exécution à l'autre, et créer les réseaux pendant le chargement.
+
+### Programmes de test (`cynnl-tests-vulkan`)
+
+Compilés comme les programmes ci-dessus, avec `-I shaders/public` et les fichiers de
+`tests/vulkan/shaders/` ; lus à l'exécution par `testSpirv(nom)` (`tests/vulkan/test_programs.cpp`).
+13 programmes, 9 sources :
+
+| SPIR-V | Source (`tests/vulkan/shaders/`) | Point d'entrée | Profil | Options |
+|---|---|---|---|---|
+| `client_inline_test.spv` | `client_inline_test.slang` | `mainClientInline` | `spirv_1_6` | — |
+| `inline_eval_test.spv` | `inline_eval_test.slang` | `mainInlineEvalFp16` | `spirv_1_5` | — |
+| `inline_eval_dp4a_test.spv` | `inline_eval_dp4a_test.slang` | `mainInlineEvalDp4a` | `spirv_1_6` | `-capability sm_6_4` |
+| `inline_eval_coopvec_test.spv` | `inline_eval_coopvec_test.slang` | `mainInlineEvalCoopVec` | `spirv_1_6` | `-capability spvCooperativeVectorNV` |
+| `mlp_fixed_width_fp16_test.spv` | `mlp_fixed_width_fp16_test.slang` | `mainFixedWidthFp16` | `spirv_1_5` | — |
+| `mlp_fixed_width_fp16_limit64_test.spv` | `mlp_fixed_width_fp16_test.slang` | `mainFixedWidthFp16` | `spirv_1_5` | `-DCYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64` |
+| `mlp_fixed_width_dp4a_test.spv` | `mlp_fixed_width_dp4a_test.slang` | `mainFixedWidthDp4a` | `spirv_1_6` | `-capability sm_6_4` |
+| `optim_test.spv` | `optim_test.slang` | `mainOptimTest` | `spirv_1_5` | — |
+| `shader_types_test.spv` | `shader_types_test.slang` | `mainShaderTypes` | `spirv_1_6` | `-capability spvCooperativeVectorNV` |
+| `inline_common_test.spv` | `inline_common_test.slang` | `mainInlineCommon` | `spirv_1_6` | `-fvk-use-scalar-layout` |
+| `inline_common_test_addr.spv` | `inline_common_test.slang` | `mainInlineCommon` | `spirv_1_6` | `-fvk-use-scalar-layout` `-DCYNNL_TEST_ADDRESSES=1` |
+| `inline_common_test_coopvec.spv` | `inline_common_test.slang` | `mainInlineCommon` | `spirv_1_6` | `-fvk-use-scalar-layout` `-capability spvCooperativeVectorNV` `-DCYVEYL_COOPVEC=1` |
+| `inline_common_test_coopvec_addr.spv` | `inline_common_test.slang` | `mainInlineCommon` | `spirv_1_6` | `-fvk-use-scalar-layout` `-capability spvCooperativeVectorNV` `-DCYVEYL_COOPVEC=1` `-DCYNNL_TEST_ADDRESSES=1` |
+
+`test_v04_host.cpp` charge aussi les programmes de CyNNL depuis `librarySpirvDirectory()`, et l'hôte
+de test les lit de là quand `cynnl_vk` n'en embarque aucun (`HeadlessHostOptions::spirvDirectory`).
 
 ### Modules publics (importés par les shaders de l'hôte)
 
@@ -112,6 +157,12 @@ ceux de l'hôte. `cynnl_coopvec` et `cynnl_inline_eval_coopvec` demandent
 `-capability spvCooperativeVectorNV`. La variante `…_coopvec` a la même interface
 (`cynnlEvalInline`) : un shader de l'hôte compilé deux fois, avec et sans `CYVEYL_COOPVEC=1`, ne
 change pas d'autre chose (voir `tests/vulkan/shaders/inline_common_test.slang`).
+
+`-DCYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=<W>` (0.4.1, 128 par défaut) borne la plus large variante à
+largeur fixe que tient `cynnlMlpEvalFp16Auto` : un shader de l'hôte dont les réseaux font 64 de
+large au plus passe 64 et perd les quatre plus grosses variantes à chaque site d'appel (traceur hors
+ligne de Cyngine : 1 350 840 → 873 308 octets de SPIR-V) ; un réseau plus large reste évalué, par
+l'évaluateur dynamique, avec les mêmes bits. Les programmes de CyNNL gardent la valeur par défaut.
 
 ## 4. Bibliothèques du système
 

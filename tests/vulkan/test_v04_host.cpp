@@ -30,9 +30,6 @@ using namespace cynnl;
 using namespace cynnl::vk;
 using namespace cynnl::vk::test;
 
-#ifndef CYNNL_TEST_SPIRV_DIR
-#define CYNNL_TEST_SPIRV_DIR ""
-#endif
 
 namespace {
 
@@ -65,7 +62,13 @@ struct CountingAllocator {
         return _aligned_malloc(size, alignment);
 #else
         const size_t rounded = (size + alignment - 1) / alignment * alignment;
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+        // Bionic has aligned_alloc from API 28 only.
+        void* block = nullptr;
+        return posix_memalign(&block, alignment, rounded) == 0 ? block : nullptr;
+#else
         return std::aligned_alloc(alignment, rounded);
+#endif
 #endif
     }
     static void alignedFree(void* p) {
@@ -204,7 +207,7 @@ TEST_CASE("v0.4: program list and embedded SPIR-V") {
 TEST_CASE("v0.4: SpirvLibrary loads the build's SPIR-V folder and feeds a VkContext") {
     auto& h = VkTestHarness::shared();
     REQUIRE_MESSAGE(h.ok(), h.initError());
-    const std::filesystem::path dir = CYNNL_TEST_SPIRV_DIR;
+    const std::filesystem::path dir = librarySpirvDirectory();
     if (dir.empty() || !std::filesystem::exists(dir)) {
         MESSAGE("SPIR-V folder not available, skipped");
         return;

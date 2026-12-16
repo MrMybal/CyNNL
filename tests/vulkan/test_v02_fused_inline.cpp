@@ -12,7 +12,6 @@
 #include "cynnl/core/network.hpp"
 #include "cynnl/vk/network.hpp"
 #include "vk_test_harness.hpp"
-#include "client_inline_test_spv.hpp"
 
 #include <doctest/doctest.h>
 
@@ -417,8 +416,10 @@ TEST_CASE("Vulkan v0.2: Zero-copy read-only BufferSlice accessors in client inli
 
     VkShaderModuleCreateInfo smCi{};
     smCi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smCi.codeSize = sizeof(cynnl::shaders::kClientInlineTestSpv);
-    smCi.pCode = cynnl::shaders::kClientInlineTestSpv;
+    const std::span<const uint32_t> clientSpv = testSpirv("client_inline_test");
+    REQUIRE_FALSE(clientSpv.empty());
+    smCi.codeSize = clientSpv.size_bytes();
+    smCi.pCode = clientSpv.data();
     VkShaderModule sm = VK_NULL_HANDLE;
     REQUIRE(tbl.vkCreateShaderModule(dev, &smCi, nullptr, &sm) == VK_SUCCESS);
 

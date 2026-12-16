@@ -1,10 +1,35 @@
-# CyNNL 0.4.0
+# CyNNL 0.4.1
 
 [Français](VERSION.fr.md) · [README](README.md) · [Migration guide](docs/migration-0.4.md) · [Build manifest](docs/BuildManifest.md)
 
-This source snapshot uses **0.4.0**, as declared by CMake and exposed by the generated `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). No stable/alpha/beta designation or binary release is established by this snapshot. CyDoc **0.2.0** is a separate documentation dependency.
+This source snapshot uses **0.4.1**, as declared by CMake and exposed by the generated `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). No stable/alpha/beta designation or binary release is established by this snapshot. CyDoc **0.2.0** is a separate documentation dependency.
 
 0.4.0 prepares CyNNL for an engine that compiles its sources and owns the GPU: Cyngine and its renderer Cyveyl 2.3.0 (handoff sheet "Neural libraries"). Most changes are additive; what can break a 0.3 build is listed under [Breaking changes](#breaking-changes) and in the [migration guide](docs/migration-0.4.md). Notes of earlier versions are in the git history.
+
+## Changes in 0.4.1
+
+Asked by Cyngine (handoff of 2026-12-13 and part A of the addenda for CyNNL 0.4). Additive: nothing
+that builds against 0.4.0 needs a change, and no numerical result changes.
+
+- **Pipelines built when a network needs them**: `VkNetwork::create` builds only the pipelines of
+  the network's own path (inference backend, fused or not, training when enabled); a kernel only
+  another call uses (indirect dispatch, `recordEncode`, `recordInferMlpOnly` of a fused network...)
+  is built at its first use, with the same bits. 12 → 3 pipelines for an inference-only FP16
+  network on an RTX 3090, 25 → 10 with training. `VkNetwork::builtPipelineCount()`. What a creation
+  costs without a cache, and why a host keeps `ExternalVkContext::pipelineCache` between runs:
+  [vk-utilities.md](docs/vk-utilities.md#pipelines-and-their-cost-041).
+- **`CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT`** (Slang define, default 128): bounds the fixed-width variants
+  `cynnlMlpEvalFp16Auto` holds; a host shader with networks 64 wide at most passes 64 (Cyngine's path
+  tracer: 1.35 → 0.87 MB of SPIR-V). Wider networks use the dynamic evaluator, same bits.
+- **Test host**: `HeadlessHostOptions::pipelineCacheFile` (`CYNNL_VK_PIPELINE_CACHE`) keeps compiled
+  pipelines in a file; `shaderSource` / `spirvDirectory` (`CYNNL_VK_SPIRV_DIR`) give CyNNL's programs
+  to a build without embedded SPIR-V. `externalContext()` now carries both.
+- **Tests**: one access point for the test programs (`testSpirv(name)` in
+  `tests/vulkan/test_programs.cpp`, read from files; the list is in the build manifest); the
+  replacement of the global `operator new` / `delete` is in its own file
+  (`tests/cpu/alloc_counter_new_delete.cpp`) behind `tests/cpu/alloc_counter.hpp`; the test
+  allocators build for Android below API 28 (`posix_memalign`). New Vulkan cases: the width limit,
+  the pipelines of a network, the test host's cache and SPIR-V folder (60 cases).
 
 ## Highlights in 0.4.0
 
@@ -54,7 +79,7 @@ This source snapshot uses **0.4.0**, as declared by CMake and exposed by the gen
 ## Known limitations
 
 - The host creates the Vulkan device, enables the required features (see `queryDeviceRequirements`), and manages submission, synchronization and device lifetime.
-- Without a pipeline cache, the NVIDIA driver needs minutes to compile the large CoopVec kernels the first time (about 3.5 minutes for `mlp_infer_coopvec` on an RTX 3090): keep a `VkPipelineCache` between runs ([build manifest](docs/BuildManifest.md)).
+- Without a pipeline cache, every pipeline a network builds is compiled by the driver (seconds each, minutes for an unspecialized CoopVec kernel): keep a `VkPipelineCache` between runs and create networks while loading ([vk-utilities](docs/vk-utilities.md#pipelines-and-their-cost-041)).
 - `recordInferImages` adds two conversion passes around `recordInfer`; reading textures with no extra pass at all is the inline path (`cynnlEvalInline` in the host's own shader).
 - GPU QAT uses the FP16 training kernels (no cooperative-matrix QAT).
 - By default GPU gradient reductions use float atomics and are not bit-reproducible between runs. `deterministicReductions` makes the loss and the MLP gradients reproducible; gradients of trainable encodings (grids) still use atomics. The CPU reference is deterministic.

@@ -537,36 +537,97 @@ struct VkNetwork::Impl : HostAllocated {
     Vector<GpuLayerDesc> hostLayers;
     Vector<GpuCoopLayerMeta> hostCoopLayers;
 
-    ComputeKernel pipeIndirect;
-    ComputeKernel pipeEncodeFwd;
-    ComputeKernel pipeEncodeBwd;
-    ComputeKernel pipeInferFp16;
-    ComputeKernel pipeInferDp4a;
-    ComputeKernel pipeTrainFwd;
-    ComputeKernel pipeTrainBwd;
-    ComputeKernel pipeTrainBwdDw;
-    ComputeKernel pipeOptimAdamEma;
-    ComputeKernel pipeScanNonFinite;
-    ComputeKernel pipeBeginStep;
-    ComputeKernel pipeReduceGrads;  // deterministicReductions
-    ComputeKernel pipeFakeQuant;    // QAT: fake-quantized weight shadow
-    ComputeKernel pipeReduceLoss;
-    ComputeKernel pipeQuantizeInt8;
-    ComputeKernel pipeSyncCoop;
-    ComputeKernel pipeInferCoopMat;
-    ComputeKernel pipeTrainFwdCoopMat;
-    ComputeKernel pipeTrainBwdDxCoopMat;
-    ComputeKernel pipeTrainBwdDwCoopMat;
-    ComputeKernel pipeInferCoopVec;
+    // v0.4.1: one compute kernel of this network. create() writes the recipe of every kernel the
+    // network may use and builds the pipelines of its own path (inference backend, fused or not,
+    // training when enabled; see prepareOwnPath); the others (indirect dispatch, recordEncode,
+    // recordInferMlpOnly with fused inference...) are built at their first use. A pipeline costs
+    // seconds to compile when no cache has it.
+    struct NetKernel {
+        ComputeKernel k;
+        const char* program = nullptr; // programs.inc name; nullptr: never used by this network
+        const char* entry = nullptr;
+        uint32_t buffers = 0;
+        uint32_t pcBytes = 0;
+        uint32_t subgroupSize = 0;
+        uint32_t sampledImages = 0;
+        uint32_t storageImages = 0;
+        std::array<uint32_t, 4> spec{};
+        uint32_t specCount = 0;
+        bool failed = false;           // the pipeline did not build: never tried again
+
+        // Built, or can be built: the network may use it.
+        [[nodiscard]] bool available() const noexcept { return k.valid() || (program != nullptr && !failed); }
+        [[nodiscard]] bool built() const noexcept { return k.valid(); }
+    };
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE; // VkNetworkCreateInfo::pipelineCache
+
+    // Builds `nk` if it is not yet; an error when it is not available or does not build.
+    Status ensure(NetKernel& nk) {
+        if (nk.k.valid()) return Status::success();
+        if (nk.program == nullptr || nk.failed) {
+            return Status::error(StatusCode::Unsupported,
+                                 std::string("VkNetwork: kernel not available on this network: ") +
+                                     (nk.entry != nullptr ? nk.entry : "(none)"));
+        }
+        auto spv = ctx->programSpirv(nk.program);
+        if (!spv.ok()) {
+            nk.failed = true;
+            return spv.status();
+        }
+        ComputeKernelDesc kd{};
+        kd.spirv = spv.value();
+        kd.entryPoint = nk.entry;
+        kd.storageBufferCount = nk.buffers;
+        kd.sampledImageCount = nk.sampledImages;
+        kd.storageImageCount = nk.storageImages;
+        kd.pushConstantBytes = nk.pcBytes;
+        kd.requiredSubgroupSize = nk.subgroupSize;
+        kd.specializationConstants = std::span<const uint32_t>(nk.spec.data(), nk.specCount);
+        kd.pipelineCache = pipelineCache;
+        auto res = ComputeKernel::create(*ctx, kd);
+        if (!res.ok()) {
+            nk.failed = true;
+            return res.status();
+        }
+        nk.k = std::move(res.value());
+        ++builtKernelCount;
+        return Status::success();
+    }
+    // Optional kernel: built now when available; a failure only makes it unavailable.
+    bool tryBuild(NetKernel& nk) { return nk.available() && ensure(nk).ok(); }
+    uint32_t builtKernelCount = 0;
+    Status prepareOwnPath();
+
+    NetKernel pipeIndirect;
+    NetKernel pipeEncodeFwd;
+    NetKernel pipeEncodeBwd;
+    NetKernel pipeInferFp16;
+    NetKernel pipeInferDp4a;
+    NetKernel pipeTrainFwd;
+    NetKernel pipeTrainBwd;
+    NetKernel pipeTrainBwdDw;
+    NetKernel pipeOptimAdamEma;
+    NetKernel pipeScanNonFinite;
+    NetKernel pipeBeginStep;
+    NetKernel pipeReduceGrads;  // deterministicReductions
+    NetKernel pipeFakeQuant;    // QAT: fake-quantized weight shadow
+    NetKernel pipeReduceLoss;
+    NetKernel pipeQuantizeInt8;
+    NetKernel pipeSyncCoop;
+    NetKernel pipeInferCoopMat;
+    NetKernel pipeTrainFwdCoopMat;
+    NetKernel pipeTrainBwdDxCoopMat;
+    NetKernel pipeTrainBwdDwCoopMat;
+    NetKernel pipeInferCoopVec;
     // v0.2 Fused single-pass inference pipelines
-    ComputeKernel pipeInferFusedFp16;
-    ComputeKernel pipeInferFusedDp4a;
-    ComputeKernel pipeInferFusedCoopMat;
-    ComputeKernel pipeInferFusedCoopVec;
+    NetKernel pipeInferFusedFp16;
+    NetKernel pipeInferFusedDp4a;
+    NetKernel pipeInferFusedCoopMat;
+    NetKernel pipeInferFusedCoopVec;
     // v0.4 image inputs / output (VkNetworkCreateInfo::imageInference)
     bool imageInference = false;
-    ComputeKernel pipeImagesToBuffer;
-    ComputeKernel pipeBufferToImage;
+    NetKernel pipeImagesToBuffer;
+    NetKernel pipeBufferToImage;
     GpuBuffer imageInputsBuf;   // [maxInferBatchSize][inputDim] FP32
     GpuBuffer imageOutputsBuf;  // [maxInferBatchSize][outputDim] FP32
 
@@ -626,9 +687,10 @@ struct VkNetwork::Impl : HostAllocated {
     GpuBuffer indirectCmdBuf;   // 64 bytes: [0]=wg64, [16]=wg32, [32]=wg16, [48]=wg64 x maxGridLevels
 
     template <size_t N, typename PC>
-    Status bindKernel(ComputeKernel& k, VkCommandBuffer cmd, const std::array<BufferSlice, N>& bufs,
+    Status bindKernel(NetKernel& nk, VkCommandBuffer cmd, const std::array<BufferSlice, N>& bufs,
                       const PC& pc, BindingHint hint) {
-        return k.bind(cmd, bufs, &pc, static_cast<uint32_t>(sizeof(PC)), &arena, hint);
+        CYNNL_TRY(ensure(nk)); // first use of a kernel outside the network's own path
+        return nk.k.bind(cmd, bufs, &pc, static_cast<uint32_t>(sizeof(PC)), &arena, hint);
     }
 
     [[nodiscard]] BufferSlice trainStateSlice(uint32_t networkId) const noexcept {
@@ -671,7 +733,7 @@ struct VkNetwork::Impl : HostAllocated {
     }
 
     Status recordSyncCoopWeights(VkCommandBuffer cmd, uint32_t networkId, bool forEma) {
-        if (!pipeSyncCoop.valid()) return Status::success();
+        if (!pipeSyncCoop.available()) return Status::success();
         const std::array<BufferSlice, 4> bufs = {
             coopLayersBuf.slice(),
             forEma ? mlpEmaBuf.slice() : mlpMasterBuf.slice(),
@@ -786,7 +848,7 @@ struct VkNetwork::Impl : HostAllocated {
         const bool useEma = useEmaWeights && cfg.ema.enabled;
         const BufferSlice encFp16Slice = useEma ? encEmaFp16Buf.slice() : encFp16Buf.slice();
 
-        if (inferBackend == ExecutionBackend::GpuCoopVec && pipeInferFusedCoopVec.valid()) {
+        if (inferBackend == ExecutionBackend::GpuCoopVec && pipeInferFusedCoopVec.available()) {
             const BufferSlice wSlice = useCoopVecOptimalLayout
                 ? (useEma ? mlpEmaCoopVecOptBuf.slice() : mlpCoopVecOptBuf.slice())
                 : (useEma ? mlpEmaCoopWeightsBuf.slice() : mlpCoopWeightsBuf.slice());
@@ -832,7 +894,7 @@ struct VkNetwork::Impl : HostAllocated {
             return Status::success();
         }
 
-        if (inferBackend == ExecutionBackend::GpuCoopMat && pipeInferFusedCoopMat.valid()) {
+        if (inferBackend == ExecutionBackend::GpuCoopMat && pipeInferFusedCoopMat.available()) {
             const std::array<BufferSlice, 9> bufs = {
                 slicesBuf.slice(),
                 gridLevelsBuf.slice(),
@@ -893,7 +955,7 @@ struct VkNetwork::Impl : HostAllocated {
         pc.softplusBeta = cfg.mlp.softplusBeta;
         pc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
 
-        if (inferBackend == ExecutionBackend::GpuDp4a && pipeInferFusedDp4a.valid()) {
+        if (inferBackend == ExecutionBackend::GpuDp4a && pipeInferFusedDp4a.available()) {
             const std::array<BufferSlice, 11> bufs = {
                 slicesBuf.slice(),
                 gridLevelsBuf.slice(),
@@ -938,7 +1000,7 @@ struct VkNetwork::Impl : HostAllocated {
         const auto& tbl = ctx->table();
         const bool useEma = useEmaWeights && cfg.ema.enabled;
 
-        if (inferBackend == ExecutionBackend::GpuCoopVec && pipeInferCoopVec.valid()) {
+        if (inferBackend == ExecutionBackend::GpuCoopVec && pipeInferCoopVec.available()) {
             const BufferSlice wSlice = useCoopVecOptimalLayout
                 ? (useEma ? mlpEmaCoopVecOptBuf.slice() : mlpCoopVecOptBuf.slice())
                 : (useEma ? mlpEmaCoopWeightsBuf.slice() : mlpCoopWeightsBuf.slice());
@@ -978,7 +1040,7 @@ struct VkNetwork::Impl : HostAllocated {
             return Status::success();
         }
 
-        if (inferBackend == ExecutionBackend::GpuCoopMat && pipeInferCoopMat.valid()) {
+        if (inferBackend == ExecutionBackend::GpuCoopMat && pipeInferCoopMat.available()) {
             const std::array<BufferSlice, 13> bufs = {
                 coopLayersBuf.slice(),
                 useEma ? mlpEmaCoopWeightsBuf.slice() : mlpCoopWeightsBuf.slice(),
@@ -1039,7 +1101,7 @@ struct VkNetwork::Impl : HostAllocated {
         pc.softplusBeta = cfg.mlp.softplusBeta;
         pc.safeExpMaxLog = cfg.mlp.safeExpMaxLog;
 
-        if (inferBackend == ExecutionBackend::GpuDp4a && pipeInferDp4a.valid()) {
+        if (inferBackend == ExecutionBackend::GpuDp4a && pipeInferDp4a.available()) {
             const std::array<BufferSlice, 8> bufs = {
                 layersBuf.slice(),
                 useEma ? mlpEmaFp16Buf.slice() : mlpFp16Buf.slice(),
@@ -1115,7 +1177,7 @@ struct VkNetwork::Impl : HostAllocated {
         const uint32_t effectiveDirectCount = std::min(sampleCount, maxTrainBatchSize);
         const bool useCoopMatTrain =
             (trainBackend == ExecutionBackend::GpuCoopMat) &&
-            (pipeTrainFwdCoopMat.valid());
+            (pipeTrainFwdCoopMat.available());
 
         const BufferSlice stateSlice = trainStateSlice(networkId);
         lastTrainedNetwork = networkId;
@@ -1709,32 +1771,25 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     impl->arena = std::move(arenaRes.value());
     impl->maxFramesInFlight = arenaDesc.frameSlots;
 
-    // `program` is a name of programs.inc: its SPIR-V comes from the host's shader source, or from
-    // the copy embedded in cynnl_vk (VkContext::programSpirv).
-    auto build = [&](ComputeKernel& dst, const char* program, const char* entry,
-                     uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
-                     std::span<const uint32_t> spec = {}) -> Status {
-        auto spv = ctx.programSpirv(program);
-        if (!spv.ok()) return spv.status();
-        ComputeKernelDesc kd{};
-        kd.specializationConstants = spec;
-        kd.spirv = spv.value();
-        kd.entryPoint = entry;
-        kd.storageBufferCount = bufferCount;
-        kd.pushConstantBytes = pcBytes;
-        kd.requiredSubgroupSize = subgroupSize;
-        kd.pipelineCache = info.pipelineCache;
-        auto res = ComputeKernel::create(ctx, kd);
-        if (!res.ok()) return res.status();
-        dst = std::move(res.value());
-        return Status::success();
+    // v0.4.1: every kernel this network may use gets its recipe here; only the kernels that decide
+    // the backends are built now, the rest of the network's own path at the end of create()
+    // (prepareOwnPath), anything else at its first use. `program` is a name of programs.inc: its
+    // SPIR-V comes from the host's shader source, or from the copy embedded in cynnl_vk.
+    impl->pipelineCache = info.pipelineCache;
+    using NetKernel = Impl::NetKernel;
+    auto recipe = [](NetKernel& k, const char* program, const char* entry, uint32_t bufferCount,
+                     uint32_t pcBytes, uint32_t subgroupSize = 0u, std::span<const uint32_t> spec = {}) {
+        k.program = program;
+        k.entry = entry;
+        k.buffers = bufferCount;
+        k.pcBytes = pcBytes;
+        k.subgroupSize = subgroupSize;
+        k.specCount = static_cast<uint32_t>(std::min(spec.size(), k.spec.size()));
+        std::copy_n(spec.begin(), k.specCount, k.spec.begin());
     };
 
-    // Required kernels: failure is an error.
-    CYNNL_TRY(build(impl->pipeIndirect, "indirect_dispatch",
-                    "mainBuildIndirectDispatch", 2, sizeof(IndirectDispatchPC)));
-    CYNNL_TRY(build(impl->pipeEncodeFwd, "encode_forward",
-                    "mainEncodeForward", 6, sizeof(EncodePC)));
+    recipe(impl->pipeIndirect, "indirect_dispatch", "mainBuildIndirectDispatch", 2, sizeof(IndirectDispatchPC));
+    recipe(impl->pipeEncodeFwd, "encode_forward", "mainEncodeForward", 6, sizeof(EncodePC));
     // FP16/DP4a inference: the hidden width is a specialization constant (constant_id 0), so each
     // pipeline keeps only the fixed-width evaluator of this network.
     // Measured on an RTX 3090 (cynnl-bench, fused and unfused): specializing the FP16 kernels is
@@ -1745,87 +1800,53 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     const std::span<const uint32_t> dp4aWidthSpec(widthSpecArr);
     const std::span<const uint32_t> fp16WidthSpec =
         (hiddenW <= 32u) ? std::span<const uint32_t>(widthSpecArr) : std::span<const uint32_t>{};
-    CYNNL_TRY(build(impl->pipeInferFp16, "mlp_infer_fp16",
-                    "mainInferFp16", 5, sizeof(MlpInferPC), 0u, fp16WidthSpec));
-    CYNNL_TRY(build(impl->pipeInferFusedFp16, "mlp_infer_fused_fp16",
-                    "mainInferFusedFp16", 8, sizeof(FusedUniversalPC), 0u, fp16WidthSpec));
-    CYNNL_TRY(build(impl->pipeQuantizeInt8, "quantize_int8",
-                    "mainQuantizeInt8", 4, sizeof(QuantizeInt8PC)));
+    recipe(impl->pipeInferFp16, "mlp_infer_fp16", "mainInferFp16", 5, sizeof(MlpInferPC), 0u, fp16WidthSpec);
+    recipe(impl->pipeInferFusedFp16, "mlp_infer_fused_fp16", "mainInferFusedFp16", 8, sizeof(FusedUniversalPC),
+           0u, fp16WidthSpec);
+    recipe(impl->pipeQuantizeInt8, "quantize_int8", "mainQuantizeInt8", 4, sizeof(QuantizeInt8PC));
     if (info.enableTraining) {
-        const auto encBwdSpv = caps.supportsFloat32AtomicAdd
-            ? "encode_backward_atomicf32"
-            : "encode_backward";
-        CYNNL_TRY(build(impl->pipeEncodeBwd, encBwdSpv, "mainEncodeBackward", 6, sizeof(EncodePC)));
-        CYNNL_TRY(build(impl->pipeTrainFwd, "mlp_train_fwd_fp16",
-                        "mainTrainForward", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeTrainBwd, "mlp_train_bwd_fp16",
-                        "mainTrainBackward", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeTrainBwdDw, "mlp_train_bwd_dw_fp16",
-                        "mainTrainBackwardDw", 11, sizeof(TrainMlpPC)));
-        CYNNL_TRY(build(impl->pipeOptimAdamEma, "optim_adam_ema",
-                        "mainAdamEmaStep", 9, sizeof(OptimStepPC)));
-        CYNNL_TRY(build(impl->pipeScanNonFinite, "optim_scan_nonfinite",
-                        "mainScanNonFinite", 2, sizeof(ScanPC)));
-        CYNNL_TRY(build(impl->pipeBeginStep, "optim_begin_step",
-                        "mainBeginStep", 2, sizeof(BeginStepPC)));
-        CYNNL_TRY(build(impl->pipeFakeQuant, "qat_fake_quant",
-                        "mainFakeQuantWeights", 3, sizeof(FakeQuantPC)));
-        CYNNL_TRY(build(impl->pipeReduceGrads, "optim_reduce_grads",
-                        "mainReduceGrads", 3, sizeof(OrderedReducePC)));
-        CYNNL_TRY(build(impl->pipeReduceLoss, "optim_reduce_loss",
-                        "mainReduceLoss", 3, sizeof(OrderedReducePC)));
+        recipe(impl->pipeEncodeBwd, caps.supportsFloat32AtomicAdd ? "encode_backward_atomicf32" : "encode_backward",
+               "mainEncodeBackward", 6, sizeof(EncodePC));
+        recipe(impl->pipeTrainFwd, "mlp_train_fwd_fp16", "mainTrainForward", 11, sizeof(TrainMlpPC));
+        recipe(impl->pipeTrainBwd, "mlp_train_bwd_fp16", "mainTrainBackward", 11, sizeof(TrainMlpPC));
+        recipe(impl->pipeTrainBwdDw, "mlp_train_bwd_dw_fp16", "mainTrainBackwardDw", 11, sizeof(TrainMlpPC));
+        recipe(impl->pipeOptimAdamEma, "optim_adam_ema", "mainAdamEmaStep", 9, sizeof(OptimStepPC));
+        recipe(impl->pipeScanNonFinite, "optim_scan_nonfinite", "mainScanNonFinite", 2, sizeof(ScanPC));
+        recipe(impl->pipeBeginStep, "optim_begin_step", "mainBeginStep", 2, sizeof(BeginStepPC));
+        recipe(impl->pipeFakeQuant, "qat_fake_quant", "mainFakeQuantWeights", 3, sizeof(FakeQuantPC));
+        recipe(impl->pipeReduceGrads, "optim_reduce_grads", "mainReduceGrads", 3, sizeof(OrderedReducePC));
+        recipe(impl->pipeReduceLoss, "optim_reduce_loss", "mainReduceLoss", 3, sizeof(OrderedReducePC));
     }
 
     // Optional kernels: a failure (driver bug, missing feature) only disables that backend.
-    auto optional = [&](ComputeKernel& dst, const char* spv, const char* entry,
-                        uint32_t bufferCount, uint32_t pcBytes, uint32_t subgroupSize = 0u,
-                        std::span<const uint32_t> spec = {}) {
-        if (!build(dst, spv, entry, bufferCount, pcBytes, subgroupSize, spec).ok()) dst = ComputeKernel{};
-    };
-
     if (caps.supportsDp4a) {
-        optional(impl->pipeInferDp4a, "mlp_infer_dp4a", "mainInferDp4a", 8, sizeof(MlpInferPC),
-                 0u, dp4aWidthSpec);
-        optional(impl->pipeInferFusedDp4a, "mlp_infer_fused_dp4a",
-                 "mainInferFusedDp4a", 11, sizeof(FusedUniversalPC), 0u, dp4aWidthSpec);
+        recipe(impl->pipeInferDp4a, "mlp_infer_dp4a", "mainInferDp4a", 8, sizeof(MlpInferPC), 0u, dp4aWidthSpec);
+        recipe(impl->pipeInferFusedDp4a, "mlp_infer_fused_dp4a", "mainInferFusedDp4a", 11,
+               sizeof(FusedUniversalPC), 0u, dp4aWidthSpec);
     }
 
     const bool useW64 = (hiddenW <= 64u) && (impl->paddedEncodedDim <= 64u) && (paddedOut <= 64u);
     if (coopMatCompatible || coopVecCompatible) {
-        optional(impl->pipeSyncCoop, "sync_coop_weights",
-                 "mainSyncCoopWeights", 4, sizeof(SyncCoopPC));
+        recipe(impl->pipeSyncCoop, "sync_coop_weights", "mainSyncCoopWeights", 4, sizeof(SyncCoopPC));
     }
 
-    if (coopMatCompatible && impl->pipeSyncCoop.valid()) {
-        const auto inferCmSpv = useW64 ? "mlp_infer_coopmat_w64"
-                                       : "mlp_infer_coopmat";
-        const auto fusedCmSpv = useW64 ? "mlp_infer_fused_coopmat_w64"
-                                       : "mlp_infer_fused_coopmat";
-        optional(impl->pipeInferCoopMat, inferCmSpv, "mainInferCoopMat", 13, sizeof(CoopMatPC), 32u);
-        optional(impl->pipeInferFusedCoopMat, fusedCmSpv, "mainInferFusedCoopMat", 9,
-                 sizeof(FusedCoopMatPC), 32u);
-
+    if (coopMatCompatible) {
+        recipe(impl->pipeInferCoopMat, useW64 ? "mlp_infer_coopmat_w64" : "mlp_infer_coopmat",
+               "mainInferCoopMat", 13, sizeof(CoopMatPC), 32u);
+        recipe(impl->pipeInferFusedCoopMat, useW64 ? "mlp_infer_fused_coopmat_w64" : "mlp_infer_fused_coopmat",
+               "mainInferFusedCoopMat", 9, sizeof(FusedCoopMatPC), 32u);
         if (info.enableTraining && caps.coopMatSupportsFp32Accum) {
-            const auto fwdCmSpv = useW64 ? "mlp_train_fwd_coopmat_w64"
-                                         : "mlp_train_fwd_coopmat";
-            const auto dxCmSpv  = useW64 ? "mlp_train_bwd_dx_coopmat_w64"
-                                         : "mlp_train_bwd_dx_coopmat";
-            const auto dwCmSpv  = caps.supportsFloat32AtomicAdd
-                ? "mlp_train_bwd_dw_coopmat_atomicf32"
-                : "mlp_train_bwd_dw_coopmat";
-            optional(impl->pipeTrainFwdCoopMat, fwdCmSpv, "mainTrainForwardCoopMat", 14, sizeof(CoopMatPC), 32u);
-            optional(impl->pipeTrainBwdDxCoopMat, dxCmSpv, "mainTrainBackwardDxCoopMat", 14, sizeof(CoopMatPC), 32u);
-            optional(impl->pipeTrainBwdDwCoopMat, dwCmSpv, "mainTrainBackwardDwCoopMat", 14, sizeof(CoopMatPC), 32u);
-            if (!impl->pipeTrainFwdCoopMat.valid() || !impl->pipeTrainBwdDxCoopMat.valid() ||
-                !impl->pipeTrainBwdDwCoopMat.valid()) {
-                impl->pipeTrainFwdCoopMat = ComputeKernel{};
-                impl->pipeTrainBwdDxCoopMat = ComputeKernel{};
-                impl->pipeTrainBwdDwCoopMat = ComputeKernel{};
-            }
+            recipe(impl->pipeTrainFwdCoopMat, useW64 ? "mlp_train_fwd_coopmat_w64" : "mlp_train_fwd_coopmat",
+                   "mainTrainForwardCoopMat", 14, sizeof(CoopMatPC), 32u);
+            recipe(impl->pipeTrainBwdDxCoopMat, useW64 ? "mlp_train_bwd_dx_coopmat_w64" : "mlp_train_bwd_dx_coopmat",
+                   "mainTrainBackwardDxCoopMat", 14, sizeof(CoopMatPC), 32u);
+            recipe(impl->pipeTrainBwdDwCoopMat,
+                   caps.supportsFloat32AtomicAdd ? "mlp_train_bwd_dw_coopmat_atomicf32" : "mlp_train_bwd_dw_coopmat",
+                   "mainTrainBackwardDwCoopMat", 14, sizeof(CoopMatPC), 32u);
         }
     }
 
-    if (coopVecCompatible && impl->pipeSyncCoop.valid()) {
+    if (coopVecCompatible) {
         // The unfused kernel is specialized on this network's hidden width, padded input and output
         // widths and weight layout (constant_id 0..3): unspecialized, it holds every width
         // combination, an NVIDIA driver takes minutes to build it and does not keep it in its disk
@@ -1836,12 +1857,10 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
         // slower timings on an RTX 3090 (to be revisited).
         const std::array<uint32_t, 4> coopVecSpecArr = {
             hiddenW, impl->paddedEncodedDim, paddedOut, impl->useCoopVecOptimalLayout ? 2u : 1u};
-        const std::span<const uint32_t> coopVecSpec(coopVecSpecArr);
-        optional(impl->pipeInferCoopVec, "mlp_infer_coopvec",
-                 "mainInferCoopVec", 6, sizeof(CoopVecInferPC), 0u, coopVecSpec);
-        const auto fusedCvSpv = useW64 ? "mlp_infer_fused_coopvec_w64"
-                                       : "mlp_infer_fused_coopvec";
-        optional(impl->pipeInferFusedCoopVec, fusedCvSpv, "mainInferFusedCoopVec", 9, sizeof(FusedCoopVecPC));
+        recipe(impl->pipeInferCoopVec, "mlp_infer_coopvec", "mainInferCoopVec", 6, sizeof(CoopVecInferPC), 0u,
+               std::span<const uint32_t>(coopVecSpecArr));
+        recipe(impl->pipeInferFusedCoopVec, useW64 ? "mlp_infer_fused_coopvec_w64" : "mlp_infer_fused_coopvec",
+               "mainInferFusedCoopVec", 9, sizeof(FusedCoopVecPC));
     }
 
     if (info.imageInference) {
@@ -1853,42 +1872,43 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
             return Status::error(StatusCode::Unsupported,
                                  "VkNetworkCreateInfo::imageInference needs shaderStorageImageWriteWithoutFormat");
         }
-        auto buildImage = [&](ComputeKernel& dst, const char* program, const char* entry, uint32_t pcBytes,
-                              uint32_t sampled, uint32_t storage) -> Status {
-            auto spv = ctx.programSpirv(program);
-            if (!spv.ok()) return spv.status();
-            ComputeKernelDesc kd{};
-            kd.spirv = spv.value();
-            kd.entryPoint = entry;
-            kd.storageBufferCount = 1;
-            kd.sampledImageCount = sampled;
-            kd.storageImageCount = storage;
-            kd.pushConstantBytes = pcBytes;
-            kd.pipelineCache = info.pipelineCache;
-            auto res = ComputeKernel::create(ctx, kd);
-            if (!res.ok()) return res.status();
-            dst = std::move(res.value());
-            return Status::success();
-        };
-        CYNNL_TRY(buildImage(impl->pipeImagesToBuffer, "image_to_buffer", "mainImagesToBuffer",
-                             sizeof(ImagesToBufferPC), kMaxImageInputs, 0u));
-        CYNNL_TRY(buildImage(impl->pipeBufferToImage, "buffer_to_image", "mainBufferToImage",
-                             sizeof(BufferToImagePC), 0u, 1u));
+        recipe(impl->pipeImagesToBuffer, "image_to_buffer", "mainImagesToBuffer", 1, sizeof(ImagesToBufferPC));
+        impl->pipeImagesToBuffer.sampledImages = kMaxImageInputs;
+        recipe(impl->pipeBufferToImage, "buffer_to_image", "mainBufferToImage", 1, sizeof(BufferToImagePC));
+        impl->pipeBufferToImage.storageImages = 1u;
+        CYNNL_TRY(impl->ensure(impl->pipeImagesToBuffer));
+        CYNNL_TRY(impl->ensure(impl->pipeBufferToImage));
         impl->imageInference = true;
     }
 
-    // Re-resolve the backends against the kernels that actually built.
-    if (impl->inferBackend == ExecutionBackend::GpuCoopVec && !impl->pipeInferCoopVec.valid()) {
-        impl->inferBackend = impl->pipeInferCoopMat.valid() ? ExecutionBackend::GpuCoopMat : ExecutionBackend::GpuFp16;
+    // Resolve the backends against the kernels that build: a backend is kept when the kernels that
+    // decide it build (the weight sync of the cooperative paths and the unfused inference kernel,
+    // or the three CoopMat training kernels), otherwise the next one is tried, as in 0.4.0. The
+    // kernels of the backends not chosen are never built.
+    if (impl->inferBackend == ExecutionBackend::GpuCoopVec &&
+        !(impl->tryBuild(impl->pipeSyncCoop) && impl->tryBuild(impl->pipeInferCoopVec))) {
+        impl->inferBackend = impl->pipeInferCoopMat.available() ? ExecutionBackend::GpuCoopMat
+                                                                : ExecutionBackend::GpuFp16;
     }
-    if (impl->inferBackend == ExecutionBackend::GpuCoopMat && !impl->pipeInferCoopMat.valid()) {
+    if (impl->inferBackend == ExecutionBackend::GpuCoopMat &&
+        !(impl->tryBuild(impl->pipeSyncCoop) && impl->tryBuild(impl->pipeInferCoopMat))) {
         impl->inferBackend = ExecutionBackend::GpuFp16;
     }
-    if (impl->inferBackend == ExecutionBackend::GpuDp4a && !impl->pipeInferDp4a.valid()) {
+    if (impl->inferBackend == ExecutionBackend::GpuDp4a && !impl->tryBuild(impl->pipeInferDp4a)) {
         impl->inferBackend = ExecutionBackend::GpuFp16;
     }
-    if (impl->trainBackend == ExecutionBackend::GpuCoopMat && !impl->pipeTrainFwdCoopMat.valid()) {
-        impl->trainBackend = ExecutionBackend::GpuFp16;
+    if (impl->trainBackend == ExecutionBackend::GpuCoopMat) {
+        const bool trainCoopMatOk = impl->pipeTrainFwdCoopMat.available() &&
+                                    impl->tryBuild(impl->pipeSyncCoop) &&
+                                    impl->tryBuild(impl->pipeTrainFwdCoopMat) &&
+                                    impl->tryBuild(impl->pipeTrainBwdDxCoopMat) &&
+                                    impl->tryBuild(impl->pipeTrainBwdDwCoopMat);
+        if (!trainCoopMatOk) {
+            impl->pipeTrainFwdCoopMat = NetKernel{};
+            impl->pipeTrainBwdDxCoopMat = NetKernel{};
+            impl->pipeTrainBwdDwCoopMat = NetKernel{};
+            impl->trainBackend = ExecutionBackend::GpuFp16;
+        }
     }
     if (impl->inferBackend != ExecutionBackend::GpuCoopVec) {
         impl->useCoopVecOptimalLayout = false;
@@ -2062,6 +2082,8 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
     }
     if (auto st = allocDev(impl->indirectCmdBuf, 64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT); !st.ok()) return st;
 
+    CYNNL_TRY(impl->prepareOwnPath());
+
     VkNetwork net;
     net.impl_ = std::move(impl);
     return net;
@@ -2072,6 +2094,51 @@ Result<VkNetwork> VkNetwork::create(const VkContext& ctx, const VkNetworkCreateI
 // writes -> compute/transfer/indirect reads+writes), so successive calls on one queue are safe without
 // host barriers. The host still owns synchronisation of CyNNL outputs with its own later passes.
 // ---------------------------------------------------------------------------
+// v0.4.1: the pipelines of the network's own path, built by create() so that no frame waits for a
+// compile: inference (the fused kernel of the backend, or the encoder and the unfused kernel), the
+// weight conversions every upload runs, and training when it is enabled. What only another call
+// uses (recordInferIndirect / record*Indirect, recordEncode, recordInferMlpOnly with fused
+// inference, recordInfer's FP16 fallback...) is built at its first use.
+Status VkNetwork::Impl::prepareOwnPath() {
+    // Every upload (uploadFromCpu, recordUploadFromCpu, recordReinitialize...) refreshes the INT8
+    // weights and, on a cooperative device, the CoopMat/CoopVec copies the inline evaluators read.
+    CYNNL_TRY(ensure(pipeQuantizeInt8));
+    (void)tryBuild(pipeSyncCoop);
+
+    // Inference. The backend's own kernel was built when the backend was decided; the fused kernel
+    // of a special backend is optional (recordInfer falls back to the FP16 fused kernel).
+    if (enableFusedInference) {
+        bool special = false;
+        if (inferBackend == ExecutionBackend::GpuCoopVec) special = tryBuild(pipeInferFusedCoopVec);
+        if (inferBackend == ExecutionBackend::GpuCoopMat) special = tryBuild(pipeInferFusedCoopMat);
+        if (inferBackend == ExecutionBackend::GpuDp4a) special = tryBuild(pipeInferFusedDp4a);
+        if (!special) CYNNL_TRY(ensure(pipeInferFusedFp16));
+    } else {
+        CYNNL_TRY(ensure(pipeEncodeFwd));
+        if (inferBackend == ExecutionBackend::GpuFp16) CYNNL_TRY(ensure(pipeInferFp16));
+    }
+
+    // Training.
+    if (enableTraining && maxTrainBatchSize > 0u) {
+        CYNNL_TRY(ensure(pipeEncodeFwd));
+        if (encParamsPerNet > 0) CYNNL_TRY(ensure(pipeEncodeBwd));
+        if (trainBackend != ExecutionBackend::GpuCoopMat) {
+            CYNNL_TRY(ensure(pipeTrainFwd));
+            CYNNL_TRY(ensure(pipeTrainBwd));
+            CYNNL_TRY(ensure(pipeTrainBwdDw));
+        }
+        CYNNL_TRY(ensure(pipeOptimAdamEma));
+        CYNNL_TRY(ensure(pipeScanNonFinite));
+        CYNNL_TRY(ensure(pipeBeginStep));
+        if (qat) CYNNL_TRY(ensure(pipeFakeQuant));
+        if (deterministic) {
+            CYNNL_TRY(ensure(pipeReduceGrads));
+            CYNNL_TRY(ensure(pipeReduceLoss));
+        }
+    }
+    return Status::success();
+}
+
 Status VkNetwork::Impl::checkNetworkId(uint32_t networkId) const {
     if (networkId >= cfg.networkCount) {
         return Status::error(StatusCode::InvalidArgument, "networkId out of range");
@@ -2336,16 +2403,18 @@ Status VkNetwork::recordInferImages(VkCommandBuffer cmd, const ImageInferInfo& i
 
     im.entryBarrier(cmd);
     const std::array<BufferSlice, 1> inBufs{inputs};
-    CYNNL_TRY(im.pipeImagesToBuffer.bind(cmd, inBufs, inImages, &inPc, sizeof(inPc), &im.arena, BindingHint::Transient));
-    im.pipeImagesToBuffer.dispatch(cmd, groupsX, groupsY);
+    CYNNL_TRY(im.ensure(im.pipeImagesToBuffer));
+    CYNNL_TRY(im.pipeImagesToBuffer.k.bind(cmd, inBufs, inImages, &inPc, sizeof(inPc), &im.arena, BindingHint::Transient));
+    im.pipeImagesToBuffer.k.dispatch(cmd, groupsX, groupsY);
     im.ctx->barrierComputeToCompute(cmd);
     // recordInfer records its own entry barrier (which also orders the pass above) and, with
     // emitExitBarrier, an exit barrier.
     CYNNL_TRY(recordInfer(cmd, inputs, outputs, n, ii.useEmaWeights, ii.networkId));
     im.ctx->barrierComputeToCompute(cmd);
     const std::array<BufferSlice, 1> outBufs{outputs};
-    CYNNL_TRY(im.pipeBufferToImage.bind(cmd, outBufs, outImages, &outPc, sizeof(outPc), &im.arena, BindingHint::Transient));
-    im.pipeBufferToImage.dispatch(cmd, groupsX, groupsY);
+    CYNNL_TRY(im.ensure(im.pipeBufferToImage));
+    CYNNL_TRY(im.pipeBufferToImage.k.bind(cmd, outBufs, outImages, &outPc, sizeof(outPc), &im.arena, BindingHint::Transient));
+    im.pipeBufferToImage.k.dispatch(cmd, groupsX, groupsY);
     return im.finish(cmd, Status::success());
 }
 
@@ -3084,6 +3153,7 @@ uint32_t VkNetwork::maxBatchSize() const noexcept { return std::max(impl_->maxIn
 uint32_t VkNetwork::maxInferBatchSize() const noexcept { return impl_->maxInferBatchSize; }
 uint32_t VkNetwork::maxTrainBatchSize() const noexcept { return impl_->maxTrainBatchSize; }
 uint64_t VkNetwork::allocatedDeviceMemoryBytes() const noexcept { return impl_->allocatedDeviceBytes; }
+uint32_t VkNetwork::builtPipelineCount() const noexcept { return impl_->builtKernelCount; }
 BufferSlice VkNetwork::lossBuffer(uint32_t networkId) const noexcept {
     const uint32_t n = std::min(networkId, impl_->cfg.networkCount - 1u);
     const BufferSlice st = impl_->trainStateSlice(n);

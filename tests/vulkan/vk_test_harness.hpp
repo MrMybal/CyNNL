@@ -7,10 +7,31 @@
 #include "cynnl/vk/context.hpp"
 #include "cynnl/vk/headless_host.hpp"
 
+#include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 
 namespace cynnl::vk::test {
+
+// ---- Test programs and files (test_programs.cpp) -------------------------------------------------
+// The only place the suites learn where their SPIR-V and caches are. A host that builds the
+// programs itself (an engine with its own shader build) replaces test_programs.cpp; the programs
+// are listed in docs/BuildManifest.md ("Test programs") and in tests/vulkan/CMakeLists.txt.
+
+// The SPIR-V of test program `name` (<name>.spv, read once and kept for the run). Empty, with the
+// reason on stderr, when the file is missing or is not SPIR-V.
+[[nodiscard]] std::span<const uint32_t> testSpirv(std::string_view name) noexcept;
+
+// The folder of CyNNL's own programs (src/vk/programs.inc) as the build wrote them, for
+// SpirvLibrary::loadDirectory; empty when unknown.
+[[nodiscard]] std::filesystem::path librarySpirvDirectory();
+
+// The file the test host keeps its pipelines in from one run to the next
+// (HeadlessHostOptions::pipelineCacheFile); empty: none.
+[[nodiscard]] std::filesystem::path testPipelineCacheFile();
 
 // Host-side Vulkan 1.3 fixture: thin wrapper over cynnl::vk::HeadlessHost, which OWNS VkInstance &
 // VkDevice and injects a non-owning ExternalVkContext (with the exact enabled feature chain) into

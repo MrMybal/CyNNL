@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -96,6 +97,61 @@ bool hasInstanceExtension(const char* name, const char* layer = nullptr) {
     return false;
 }
 
+// v0.4.1 HeadlessHostOptions::pipelineCacheFile. Device functions come from the device itself:
+// volk's global pointers may have been loaded for another device of the process.
+VkPipelineCache openPipelineCache(VkDevice device, const std::filesystem::path& file) {
+    const auto create =
+        reinterpret_cast<PFN_vkCreatePipelineCache>(vkGetDeviceProcAddr(device, "vkCreatePipelineCache"));
+    if (create == nullptr) return VK_NULL_HANDLE;
+    std::vector<char> data;
+    if (std::ifstream in(file, std::ios::binary | std::ios::ate); in) {
+        const std::streamoff bytes = in.tellg();
+        if (bytes > 0) {
+            data.resize(static_cast<size_t>(bytes));
+            in.seekg(0);
+            if (!in.read(data.data(), bytes)) data.clear();
+        }
+    }
+    VkPipelineCacheCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    info.initialDataSize = data.size();
+    info.pInitialData = data.empty() ? nullptr : data.data();
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    if (create(device, &info, nullptr, &cache) != VK_SUCCESS) {
+        info.initialDataSize = 0; // data of another driver or device: start empty
+        info.pInitialData = nullptr;
+        if (create(device, &info, nullptr, &cache) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    return cache;
+}
+
+void saveAndDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const std::filesystem::path& file) {
+    const auto read =
+        reinterpret_cast<PFN_vkGetPipelineCacheData>(vkGetDeviceProcAddr(device, "vkGetPipelineCacheData"));
+    const auto destroy =
+        reinterpret_cast<PFN_vkDestroyPipelineCache>(vkGetDeviceProcAddr(device, "vkDestroyPipelineCache"));
+    size_t bytes = 0;
+    if (read != nullptr && read(device, cache, &bytes, nullptr) == VK_SUCCESS && bytes > 0) {
+        std::vector<char> data(bytes);
+        if (read(device, cache, &bytes, data.data()) == VK_SUCCESS) {
+            // Written beside the file, then renamed: a torn file never replaces a good one.
+            std::filesystem::path tmp = file;
+            tmp += ".tmp";
+            bool ok = false;
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                ok = static_cast<bool>(out.write(data.data(), static_cast<std::streamsize>(bytes)));
+                out.close();
+                ok = ok && !out.fail();
+            }
+            std::error_code ec;
+            if (ok) std::filesystem::rename(tmp, file, ec);
+            if (!ok || ec) std::filesystem::remove(tmp, ec);
+        }
+    }
+    if (destroy != nullptr) destroy(device, cache, nullptr);
+}
+
 } // namespace
 
 HeadlessHost::~HeadlessHost() {
@@ -111,6 +167,12 @@ void HeadlessHost::destroy() noexcept {
         cmdPool_ = VK_NULL_HANDLE;
     }
     ctx_.reset();
+    if (pipelineCache_ != VK_NULL_HANDLE) { // written for the next run
+        saveAndDestroyPipelineCache(device_, pipelineCache_, pipelineCacheFile_);
+        pipelineCache_ = VK_NULL_HANDLE;
+    }
+    ownedSpirv_.reset();
+    shaderSource_ = nullptr;
     if (device_ != VK_NULL_HANDLE) {
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
@@ -160,6 +222,8 @@ ExternalVkContext HeadlessHost::externalContext() const {
     ext.device = device_;
     ext.computeQueueFamilyIndex = queueFamily_;
     ext.getInstanceProcAddr = vkGetInstanceProcAddr;
+    ext.shaderSource = shaderSource_;
+    ext.pipelineCache = pipelineCache_;
     if (req_) {
         ext.enabledFeatureChain = req_->featureChain(nullptr);
         ext.enabledExtensionNames = req_->extensions.empty() ? nullptr : req_->extensions.data();
@@ -191,6 +255,14 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
             if (listContains(list, "bda")) opt.features.bufferDeviceAddress = false;
             if (listContains(list, "sgsc")) opt.features.subgroupSizeControl = false;
         }
+        if (const char* file = std::getenv("CYNNL_VK_PIPELINE_CACHE"); file != nullptr && file[0] != '\0') {
+            const std::string f = lower(file);
+            opt.pipelineCacheFile = (f == "off" || f == "0" || f == "none") ? std::filesystem::path{}
+                                                                         : std::filesystem::path(file);
+        }
+        if (const char* dir = std::getenv("CYNNL_VK_SPIRV_DIR"); dir != nullptr && dir[0] != '\0') {
+            opt.spirvDirectory = dir;
+        }
     }
 
     if (volkInitialize() != VK_SUCCESS) {
@@ -199,6 +271,15 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
 
     std::unique_ptr<HeadlessHost> host(new HeadlessHost());
     host->debug_ = std::make_unique<DebugState>();
+
+    // ---- Programs (v0.4.1) ----------------------------------------------------------------------
+    host->shaderSource_ = opt.shaderSource;
+    if (host->shaderSource_ == nullptr && !opt.spirvDirectory.empty()) {
+        host->ownedSpirv_ = std::make_unique<SpirvLibrary>();
+        auto read = host->ownedSpirv_->loadDirectory(opt.spirvDirectory, /*requireAll=*/true);
+        if (!read.ok()) return read.status();
+        host->shaderSource_ = host->ownedSpirv_.get();
+    }
 
     // ---- Instance -----------------------------------------------------------------------------
     const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
@@ -336,6 +417,12 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
 
     if (vkCreateDevice(host->physicalDevice_, &dci, nullptr, &host->device_) != VK_SUCCESS) {
         return Status::error(StatusCode::Unsupported, "vkCreateDevice failed");
+    }
+
+    // The pipelines of earlier runs, before the context that uses them (v0.4.1).
+    if (!opt.pipelineCacheFile.empty()) {
+        host->pipelineCacheFile_ = opt.pipelineCacheFile;
+        host->pipelineCache_ = openPipelineCache(host->device_, host->pipelineCacheFile_);
     }
 
     ExternalVkContext ext = host->externalContext();

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 
 project(CyNNL
-    VERSION 0.4.0
+    VERSION 0.4.1
     DESCRIPTION "Cy NeuralNetworkLibrary - Cross-vendor real-time neural rendering library (C++20 + Slang + Vulkan 1.3)"
     LANGUAGES C CXX
 )
@@ -264,8 +264,10 @@ if(CYNNL_BUILD_TESTS)
     )
     # TSan supplies its own global new/delete definitions. Keep allocation-counting
     # instrumentation in the other configurations so TSan retains its interceptors.
+    # alloc_counter_new_delete.cpp replaces the global operator new / delete; a host that replaces
+    # them itself implements alloc_counter.hpp instead (docs/BuildManifest.md).
     if(NOT "thread" IN_LIST CYNNL_SANITIZE)
-        target_sources(cynnl-tests-cpu PRIVATE tests/cpu/test_alloc_count.cpp)
+        target_sources(cynnl-tests-cpu PRIVATE tests/cpu/test_alloc_count.cpp tests/cpu/alloc_counter_new_delete.cpp)
     endif()
     target_link_libraries(cynnl-tests-cpu PRIVATE cynnl::core doctest::doctest)
     target_compile_definitions(cynnl-tests-cpu PRIVATE CYNNL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/data")

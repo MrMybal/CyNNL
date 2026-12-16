@@ -18,9 +18,6 @@
 #include "cynnl/vk/inline_eval.hpp"
 #include "cynnl/vk/network.hpp"
 #include "vk_test_harness.hpp"
-#include "inline_eval_test_spv.hpp"
-#include "inline_eval_dp4a_test_spv.hpp"
-#include "inline_eval_coopvec_test_spv.hpp"
 
 #include <doctest/doctest.h>
 
@@ -102,9 +99,9 @@ float maxRelDiff(const std::vector<float>& a, const std::vector<float>& b) {
 
 std::span<const uint32_t> spvFor(InlinePath p) {
     switch (p) {
-    case InlinePath::Fp16: return cynnl::shaders::getInlineEvalTestSpv();
-    case InlinePath::Dp4a: return cynnl::shaders::getInlineEvalDp4aTestSpv();
-    default: return cynnl::shaders::getInlineEvalCoopvecTestSpv();
+    case InlinePath::Fp16: return testSpirv("inline_eval_test");
+    case InlinePath::Dp4a: return testSpirv("inline_eval_dp4a_test");
+    default: return testSpirv("inline_eval_coopvec_test");
     }
 }
 

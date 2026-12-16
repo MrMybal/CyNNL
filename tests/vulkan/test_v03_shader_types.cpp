@@ -8,7 +8,6 @@
 #include "cynnl/vk/compute_kernel.hpp"
 #include "cynnl/vk/network.hpp"
 #include "cynnl/vk/shader_types.hpp"
-#include "shader_types_test_spv.hpp"
 #include "vk_test_harness.hpp"
 
 #include <doctest/doctest.h>
@@ -59,7 +58,7 @@ TEST_CASE("Vulkan v0.3: shader_types.hpp mirrors the public Slang descriptor str
     auto outBuf = h.makeEmptyHostStorageBuffer(40 * sizeof(uint32_t));
 
     ComputeKernelDesc kd{};
-    kd.spirv = cynnl::shaders::getShaderTypesTestSpv();
+    kd.spirv = testSpirv("shader_types_test");
     kd.entryPoint = "mainShaderTypes";
     kd.storageBufferCount = 5;
     auto kRes = ComputeKernel::create(h.ctx(), kd);

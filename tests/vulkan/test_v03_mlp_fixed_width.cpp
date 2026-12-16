@@ -17,14 +17,15 @@
 //      the margin only covers FMA contraction choices of other drivers in the encoders).
 // The networks are trained a few steps first (non-zero biases, live INT8 quantization), and every
 // network of a multi-network VkNetwork is checked (per-network parameter offsets).
+//   3. (v0.4.1) The same FP16 client kernel compiled with -DCYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64: the
+//      dispatcher reports 64 as its widest variant and still gives the dynamic evaluator's bits for
+//      every width, the wider ones through the dynamic evaluator itself.
 
 #include "cynnl/core/network.hpp"
 #include "cynnl/vk/compute_kernel.hpp"
 #include "cynnl/vk/inline_eval.hpp"
 #include "cynnl/vk/network.hpp"
 #include "vk_test_harness.hpp"
-#include "mlp_fixed_width_fp16_test_spv.hpp"
-#include "mlp_fixed_width_dp4a_test_spv.hpp"
 
 #include <doctest/doctest.h>
 
@@ -52,6 +53,18 @@ constexpr float kTolFusedDp4a = 1e-3f; // a 1-ulp encoder difference may flip on
 // CYNNL_MLP_FP16_AUTO_MAX_WIDTH / CYNNL_MLP_DP4A_AUTO_MAX_WIDTH (cynnl_mlp_inline.slang)
 constexpr uint32_t kFp16AutoMaxWidth = 128;
 constexpr uint32_t kDp4aAutoMaxWidth = 64;
+
+// One client kernel: test program (vk_test_harness.hpp, testSpirv), entry point, and the widest
+// width its dispatcher holds.
+struct ClientKernel {
+    const char* program;
+    const char* entry;
+    uint32_t autoMaxWidth;
+};
+constexpr ClientKernel kFp16Kernel{"mlp_fixed_width_fp16_test", "mainFixedWidthFp16", kFp16AutoMaxWidth};
+constexpr ClientKernel kDp4aKernel{"mlp_fixed_width_dp4a_test", "mainFixedWidthDp4a", kDp4aAutoMaxWidth};
+// The FP16 kernel compiled with -DCYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64 (tests/vulkan/CMakeLists.txt).
+constexpr ClientKernel kFp16Limit64Kernel{"mlp_fixed_width_fp16_limit64_test", "mainFixedWidthFp16", 64};
 
 enum class EncKind {
     Composite,    // HashGrid3D + SH + OneBlob, aligned to 16 (even layer-0 rows)
@@ -135,9 +148,10 @@ float maxRelDiff(const std::vector<float>& a, const std::vector<float>& b) {
     return mx;
 }
 
-void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path) {
+void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path, const ClientKernel& client) {
     CAPTURE(c.width);
     CAPTURE(static_cast<int>(path));
+    CAPTURE(client.program);
     const NetworkConfig cfg = makeConfig(c, 9000u + c.width);
     auto cpuRes = CpuNetwork::create(cfg);
     REQUIRE(cpuRes.ok());
@@ -158,9 +172,9 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
     REQUIRE(net.uploadFromCpu(h.queue(), h.commandPool(), cpuRes.value()).ok());
 
     ComputeKernelDesc kd{};
-    kd.spirv = (path == InlinePath::Fp16) ? cynnl::shaders::getMlpFixedWidthFp16TestSpv()
-                                          : cynnl::shaders::getMlpFixedWidthDp4aTestSpv();
-    kd.entryPoint = (path == InlinePath::Fp16) ? "mainFixedWidthFp16" : "mainFixedWidthDp4a";
+    kd.spirv = testSpirv(client.program);
+    REQUIRE_FALSE(kd.spirv.empty());
+    kd.entryPoint = client.entry;
     kd.storageBufferCount = 1u + static_cast<uint32_t>(inlineInferBindings(net, true).forPath(path).size()) + 6u;
     kd.pushConstantBytes = sizeof(FixedWidthTestPC);
     auto kRes = ComputeKernel::create(h.ctx(), kd);
@@ -249,7 +263,7 @@ void checkFixedWidth(VkTestHarness& h, const FixedWidthCase& c, InlinePath path)
 
             // The precondition checks accept the network (bit 0) and reject a wrong width (bit 1)
             // and an odd FP16 parameter offset (bit 2); bit 3: the dispatcher covers the width.
-            const uint32_t autoMax = (path == InlinePath::Fp16) ? kFp16AutoMaxWidth : kDp4aAutoMaxWidth;
+            const uint32_t autoMax = client.autoMaxWidth;
             const uint32_t expectedFlags = 1u | ((c.width <= autoMax) ? 8u : 0u);
             CHECK(std::all_of(flags.begin(), flags.end(), [&](uint32_t f) { return f == expectedFlags; }));
 
@@ -284,7 +298,7 @@ TEST_CASE("Vulkan v0.3 P1: fixed hidden width MLP == dynamic MLP, bit for bit (F
     auto& h = VkTestHarness::shared();
     REQUIRE_MESSAGE(h.ok(), h.initError());
     for (const auto& c : fixedWidthCases()) {
-        checkFixedWidth(h, c, InlinePath::Fp16);
+        checkFixedWidth(h, c, InlinePath::Fp16, kFp16Kernel);
     }
 }
 
@@ -296,6 +310,17 @@ TEST_CASE("Vulkan v0.3 P1: fixed hidden width MLP == dynamic MLP, bit for bit (D
         return;
     }
     for (const auto& c : fixedWidthCases()) {
-        checkFixedWidth(h, c, InlinePath::Dp4a);
+        checkFixedWidth(h, c, InlinePath::Dp4a, kDp4aKernel);
+    }
+}
+
+TEST_CASE("Vulkan v0.4.1: CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64 keeps the dispatcher's bits at every width") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    // Fewer variants: the limited kernel is smaller than the default one (both hold every width in
+    // their direct calls, so only the dispatcher's copies differ).
+    CHECK(testSpirv(kFp16Limit64Kernel.program).size() < testSpirv(kFp16Kernel.program).size());
+    for (const auto& c : fixedWidthCases()) {
+        checkFixedWidth(h, c, InlinePath::Fp16, kFp16Limit64Kernel);
     }
 }

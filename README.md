@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.4.0</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.4.1</strong></a></p>
       <p><sub>Distribution</sub><br>Source build</p>
     </td>
   </tr>
@@ -18,7 +18,7 @@
 
 CyNNL is a C++20, Slang and Vulkan library for developers integrating small neural networks into a renderer. It combines differentiable graphical encodings, fused single-pass tiny MLP inference and online training, and a multithreaded CPU reference backend. It has no Python or CUDA dependency and does not depend on a particular engine.
 
-> **0.4.0 · Source distribution**
+> **0.4.1 · Source distribution**
 >
 > Build from source and validate the selected backend on your target device. Read the [version notes and limitations](VERSION.md) and, when upgrading from 0.3, the [migration guide](docs/migration-0.4.md). Engines that compile CyNNL's sources themselves read the [build manifest](docs/BuildManifest.md). A stable/alpha/beta designation has not been established.
 

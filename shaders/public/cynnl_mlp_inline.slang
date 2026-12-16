@@ -413,8 +413,18 @@ public void cynnlMlpEvalDp4aW<int W, TLayers : ICynnlArray<CynnlLayerDesc>, TInt
 //         dynamic evaluator, so the DP4a dispatcher stops at CYNNL_MLP_DP4A_AUTO_MAX_WIDTH and
 //         wider networks use cynnlMlpEvalDp4a.
 // Call cynnlMlpEvalFp16W<W> / cynnlMlpEvalDp4aW<W> directly when W is fixed in your shader.
+//
+// CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT (compile-time define, default 128) lowers the widest fixed-width
+// FP16 variant the dispatcher holds: -DCYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64 keeps 16..64. Every call
+// site of cynnlMlpEvalFp16Auto is a copy of its variants and of the dynamic evaluator, and the
+// variants above 64 are the largest: a path tracer with three networks of width 64 at most went
+// from 1 350 840 to 873 308 bytes of SPIR-V with the limit at 64 (Cyngine, 2026-12-12). A wider
+// network is still evaluated, by the dynamic evaluator, with the same result.
 // ===========================================================================
-public static const uint CYNNL_MLP_FP16_AUTO_MAX_WIDTH = 128u;
+#ifndef CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT
+#define CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT 128
+#endif
+public static const uint CYNNL_MLP_FP16_AUTO_MAX_WIDTH = CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT;
 public static const uint CYNNL_MLP_DP4A_AUTO_MAX_WIDTH = 64u;
 
 public void cynnlMlpEvalFp16Auto<TLayers : ICynnlArray<CynnlLayerDesc>, TFp16Params : ICynnlBytes>(
@@ -430,13 +440,27 @@ public void cynnlMlpEvalFp16Auto<TLayers : ICynnlArray<CynnlLayerDesc>, TFp16Par
         cynnlMlpFp16FixedWidthOk(hiddenWidth, numLayers, netMlpParamOffset, gLayers)) {
         switch (hiddenWidth) {
         case 16u:  cynnlMlpEvalFp16W<16>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 32
         case 32u:  cynnlMlpEvalFp16W<32>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 48
         case 48u:  cynnlMlpEvalFp16W<48>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 64
         case 64u:  cynnlMlpEvalFp16W<64>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 80
         case 80u:  cynnlMlpEvalFp16W<80>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 96
         case 96u:  cynnlMlpEvalFp16W<96>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 112
         case 112u: cynnlMlpEvalFp16W<112>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
+#if CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT >= 128
         case 128u: cynnlMlpEvalFp16W<128>(numLayers, netMlpParamOffset, gLayers, gFp16Params, actParams, bufA); return;
+#endif
         default: break;
         }
     }

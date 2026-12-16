@@ -64,6 +64,19 @@ cynnl_add_slang_shader(
     DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
 )
 
+# v0.4.1: the same client kernel with the FP16 dispatcher limited to width 64
+# (CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT, cynnl_mlp_inline.slang)
+cynnl_add_slang_shader(
+    NAME mlp_fixed_width_fp16_limit64_test
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mlp_fixed_width_fp16_test.slang"
+    ENTRY mainFixedWidthFp16
+    STAGE compute
+    PROFILE spirv_1_5
+    DEFINES CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT=64
+    OUTPUT_DIR "${_vk_test_gen_dir}"
+    DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
+)
+
 cynnl_add_slang_shader(
     NAME mlp_fixed_width_dp4a_test
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mlp_fixed_width_dp4a_test.slang"
@@ -131,13 +144,33 @@ foreach(_coop IN ITEMS 0 1)
             OUTPUT_DIR "${_vk_test_gen_dir}"
             DEPENDS ${CYNNL_PUBLIC_SLANG_DEPS}
         )
-        list(APPEND _cynnl_inline_common_variants "${_vk_test_gen_dir}/${_name}_spv.hpp")
+        list(APPEND _cynnl_inline_common_variants "${_name}")
     endforeach()
+endforeach()
+
+# The test programs, read at run time by test_programs.cpp (testSpirv(name)) from
+# CYNNL_TEST_PROGRAMS_DIR; docs/BuildManifest.md lists them ("Test programs").
+set(_vk_test_programs
+    client_inline_test
+    inline_eval_test
+    inline_eval_dp4a_test
+    inline_eval_coopvec_test
+    mlp_fixed_width_fp16_test
+    mlp_fixed_width_fp16_limit64_test
+    mlp_fixed_width_dp4a_test
+    optim_test
+    shader_types_test
+    ${_cynnl_inline_common_variants}
+)
+set(_vk_test_spv "")
+foreach(_program IN LISTS _vk_test_programs)
+    list(APPEND _vk_test_spv "${_vk_test_gen_dir}/${_program}.spv")
 endforeach()
 
 add_executable(cynnl-tests-vulkan
     main.cpp
     vk_test_harness.cpp
+    test_programs.cpp
     test_parity_encodings.cpp
     test_parity_mlp_backends.cpp
     test_parity_training.cpp
@@ -154,20 +187,8 @@ add_executable(cynnl-tests-vulkan
     test_v04_inline_common.cpp
     test_v04_record.cpp
     test_v04_images.cpp
-    "${_vk_test_gen_dir}/client_inline_test_spv.hpp"
-    "${_vk_test_gen_dir}/inline_eval_test_spv.hpp"
-    "${_vk_test_gen_dir}/inline_eval_dp4a_test_spv.hpp"
-    "${_vk_test_gen_dir}/inline_eval_coopvec_test_spv.hpp"
-    "${_vk_test_gen_dir}/optim_test_spv.hpp"
-    "${_vk_test_gen_dir}/shader_types_test_spv.hpp"
-    "${_vk_test_gen_dir}/mlp_fixed_width_fp16_test_spv.hpp"
-    "${_vk_test_gen_dir}/mlp_fixed_width_dp4a_test_spv.hpp"
-    ${_cynnl_inline_common_variants}
-)
-
-target_include_directories(cynnl-tests-vulkan
-    PRIVATE
-        "${_vk_test_gen_dir}"
+    test_v041_pipelines.cpp
+    ${_vk_test_spv}
 )
 
 target_link_libraries(cynnl-tests-vulkan
@@ -177,9 +198,10 @@ target_link_libraries(cynnl-tests-vulkan
         doctest::doctest
 )
 
-# v0.4: the folder of the compiled programs, for SpirvLibrary::loadDirectory
-target_compile_definitions(cynnl-tests-vulkan PRIVATE
-    CYNNL_TEST_SPIRV_DIR="${CYNNL_SPIRV_OUTPUT_DIR}")
+# v0.4: the folder of the compiled programs, for SpirvLibrary::loadDirectory; v0.4.1: the folder of
+# the test programs (test_programs.cpp only)
+set_source_files_properties(test_programs.cpp PROPERTIES COMPILE_DEFINITIONS
+    "CYNNL_TEST_SPIRV_DIR=\"${CYNNL_SPIRV_OUTPUT_DIR}\";CYNNL_TEST_PROGRAMS_DIR=\"${_vk_test_gen_dir}\"")
 
 cynnl_configure_target(cynnl-tests-vulkan)
 add_test(NAME cynnl-tests-vulkan COMMAND cynnl-tests-vulkan)

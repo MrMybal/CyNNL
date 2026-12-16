@@ -1,10 +1,39 @@
-# CyNNL 0.4.0
+# CyNNL 0.4.1
 
 [English](VERSION.md) · [README](README.fr.md) · [Guide de migration](docs/migration-0.4.fr.md) · [Manifeste de construction](docs/BuildManifest.fr.md)
 
-Cet état des sources utilise la version **0.4.0** déclarée par CMake et exposée par l’en-tête généré `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). Il n’établit aucun statut stable, alpha ou bêta ni aucune release binaire. CyDoc **0.2.0** est une dépendance documentaire distincte.
+Cet état des sources utilise la version **0.4.1** déclarée par CMake et exposée par l’en-tête généré `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). Il n’établit aucun statut stable, alpha ou bêta ni aucune release binaire. CyDoc **0.2.0** est une dépendance documentaire distincte.
 
 La 0.4.0 prépare CyNNL pour un moteur qui compile ses sources et possède le GPU : Cyngine et son moteur de rendu Cyveyl 2.3.0 (fiche de passation « Bibliothèques neuronales »). La plupart des changements sont additifs ; ce qui peut casser une construction 0.3 est listé dans [Ruptures](#ruptures) et dans le [guide de migration](docs/migration-0.4.fr.md). Les notes des versions précédentes sont dans l’historique git.
+
+## Changements de la 0.4.1
+
+Demandés par Cyngine (fiche du 2026-12-13 et partie A de l’addenda pour CyNNL 0.4). Additifs : rien
+de ce qui se construit contre la 0.4.0 n’a à changer, et aucun résultat numérique ne change.
+
+- **Pipelines construites quand un réseau en a besoin** : `VkNetwork::create` ne construit que les
+  pipelines du chemin du réseau (chemin d’inférence, fusionné ou non, entraînement s’il est
+  activé) ; un noyau dont seul un autre appel se sert (dispatch indirect, `recordEncode`,
+  `recordInferMlpOnly` d’un réseau fusionné…) est construit à son premier usage, avec les mêmes
+  bits. 12 → 3 pipelines pour un réseau FP16 en inférence seule sur une RTX 3090, 25 → 10 avec
+  l’entraînement. `VkNetwork::builtPipelineCount()`. Ce que coûte une création sans cache, et pourquoi
+  un hôte garde `ExternalVkContext::pipelineCache` d’une exécution à l’autre :
+  [vk-utilities.fr.md](docs/vk-utilities.fr.md#les-pipelines-et-leur-coût-041).
+- **`CYNNL_MLP_FP16_AUTO_WIDTH_LIMIT`** (définition Slang, 128 par défaut) : borne les variantes à
+  largeur fixe que tient `cynnlMlpEvalFp16Auto` ; un shader de l’hôte dont les réseaux font 64 de
+  large au plus passe 64 (traceur de Cyngine : 1,35 → 0,87 Mo de SPIR-V). Les réseaux plus larges
+  passent par l’évaluateur dynamique, mêmes bits.
+- **Hôte de test** : `HeadlessHostOptions::pipelineCacheFile` (`CYNNL_VK_PIPELINE_CACHE`) garde les
+  pipelines compilées dans un fichier ; `shaderSource` / `spirvDirectory` (`CYNNL_VK_SPIRV_DIR`)
+  donnent les programmes de CyNNL à une construction sans SPIR-V embarqué. `externalContext()` porte
+  maintenant les deux.
+- **Tests** : un seul point d’accès aux programmes de test (`testSpirv(nom)` dans
+  `tests/vulkan/test_programs.cpp`, lus depuis des fichiers ; la liste est dans le manifeste) ; le
+  remplacement des `operator new` / `delete` globaux est dans un fichier à part
+  (`tests/cpu/alloc_counter_new_delete.cpp`) derrière `tests/cpu/alloc_counter.hpp` ; les
+  allocateurs de test se construisent pour Android sous l’API 28 (`posix_memalign`). Nouveaux cas
+  Vulkan : la borne de largeur, les pipelines d’un réseau, le cache et le dossier SPIR-V de l’hôte
+  de test (60 cas).
 
 ## Nouveautés de la 0.4.0
 
@@ -54,7 +83,7 @@ Les fichiers `.cynnl` écrits par la 0.3 restent lisibles, et un fichier entraî
 ## Limites connues
 
 - L’hôte crée le périphérique Vulkan, active les fonctionnalités requises (voir `queryDeviceRequirements`) et gère la soumission, la synchronisation et la durée de vie du périphérique.
-- Sans cache de pipelines, le pilote NVIDIA met plusieurs minutes à compiler la première fois les gros noyaux CoopVec (environ 3 min 30 pour `mlp_infer_coopvec` sur une RTX 3090) : garder un `VkPipelineCache` d’une exécution à l’autre ([manifeste de construction](docs/BuildManifest.fr.md)).
+- Sans cache de pipelines, chaque pipeline qu’un réseau construit est compilée par le pilote (quelques secondes chacune, des minutes pour un noyau CoopVec non spécialisé) : garder un `VkPipelineCache` d’une exécution à l’autre et créer les réseaux pendant le chargement ([vk-utilities](docs/vk-utilities.fr.md#les-pipelines-et-leur-coût-041)).
 - `recordInferImages` ajoute deux passes de conversion autour de `recordInfer` ; lire des textures sans aucune passe de plus, c’est le chemin en ligne (`cynnlEvalInline` dans le shader de l’hôte).
 - La QAT GPU utilise les kernels d’entraînement FP16 (pas de QAT par matrices coopératives).
 - Par défaut, les réductions de gradients GPU utilisent des atomiques flottants et ne sont pas reproductibles au bit près d’une exécution à l’autre. `deterministicReductions` rend la perte et les gradients MLP reproductibles ; les gradients des encodages entraînables (grilles) restent atomiques. La référence CPU est déterministe.

@@ -115,3 +115,24 @@ retire.collectGarbage(submit.completedValue());   // destroys every entry with t
 - The queue accepts any movable object (`GpuBuffer`, `VkNetwork`, `ComputeKernel`, `DescriptorArena`, ...) or a callback, tagged with a `uint64_t` token. CyNNL never waits here: the host says what completed (fence of a frame index, `vkGetSemaphoreCounterValue`, `SubmitContext::completedValue()`).
 - Entries are destroyed in retire order. The destructor destroys the remaining entries, so destroy the queue only once the GPU is idle for those resources.
 - The queue is not thread-safe. A destructor may retire further objects into the same queue; they are kept for a later collection.
+
+## Pipelines and their cost (0.4.1)
+
+A compute pipeline is compiled by the driver when it is created, unless a `VkPipelineCache` (or the driver's own disk cache) already holds it: from a fraction of a second for a small kernel to seconds for the training and fused kernels, and minutes for an unspecialized CoopVec kernel. Cyngine measured 51 s for one `VkNetwork::create` of 0.4.0 with nothing cached (RTX 3090, a driver cache that was full and kept nothing), all of it on the calling thread.
+
+**What a host does**: give `ExternalVkContext::pipelineCache` (every CyNNL object of the context uses it; `VkNetworkCreateInfo::pipelineCache` overrides it for one network), fill it from a file at start-up (`VkPipelineCacheCreateInfo::pInitialData`) and write it back at shut-down (`vkGetPipelineCacheData`); create networks while loading, not in a frame. The cache is the host's: CyNNL never creates, writes or destroys it. Identical pipelines of several networks of one context (same program, same specialization constants) are then compiled once: the second network finds them in the cache. The `VkPipeline` objects themselves are not shared between networks; each network destroys its own.
+
+**What `VkNetwork::create` builds** since 0.4.1: only the pipelines of the network's own path.
+
+| Built by `create` | When |
+|---|---|
+| the kernel that decides the inference backend: CoopVec or CoopMat unfused kernel and the weight sync, or the DP4a unfused kernel | that backend was resolved (if it does not build, the next backend is tried, as in 0.4.0) |
+| the fused kernel of the backend (FP16 fused when the backend has none or it does not build) | `enableFusedInference` |
+| the encoder and the FP16 unfused kernel | `enableFusedInference == false` |
+| the INT8 quantization and, on a cooperative device, the CoopMat/CoopVec weight sync | always: every upload refreshes the weights the inline evaluators read |
+| the encoder, its backward pass (trainable encodings), the training kernels of the training backend, the optimizer, the non-finite scan and the step kernel; QAT and ordered reductions when enabled | `enableTraining` |
+| the image conversions | `imageInference` |
+
+Everything else is built at its **first use**, on the thread that records it: the indirect dispatch builder (`recordInferIndirect`, `record…Indirect`), `recordEncode` and `recordInferMlpOnly` of a fused network, the FP16 fused fallback. A kernel built at first use gives the same bits as one built at creation; when it does not build, that call returns the error. 0.4.0 built every kernel the device supported: a network with the frequency encoding, width 32 and the FP16 backend held 12 pipelines for inference only and 25 with training on an RTX 3090; it now holds 3 and 10. `VkNetwork::builtPipelineCount()` gives the number at any time.
+
+**Test host**: `HeadlessHostOptions::pipelineCacheFile` (environment `CYNNL_VK_PIPELINE_CACHE`, `off` for none) keeps the test host's pipelines in a file, read when the host is created and written when it is destroyed; `cynnl-tests-vulkan` uses one in the temporary directory. `HeadlessHostOptions::shaderSource` / `spirvDirectory` (`CYNNL_VK_SPIRV_DIR`) give the host CyNNL's programs when `cynnl_vk` embeds none (`CYNNL_EMBED_SPIRV=OFF`).

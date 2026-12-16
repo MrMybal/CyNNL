@@ -90,6 +90,10 @@ struct VkNetworkCreateInfo {
     // waiting for the command buffers recorded N frames earlier (only needed without push descriptors).
     uint32_t maxFramesInFlight = 0;
     // v0.3: pipeline cache for this network's kernels (VK_NULL_HANDLE = ExternalVkContext::pipelineCache).
+    // v0.4.1: create() builds only the pipelines of the network's own path (inference backend,
+    // fused or not, training when enabled); the others are built at their first use. Each one the
+    // driver has to compile costs seconds (docs/vk-utilities.md, "Pipelines and their cost"): a host
+    // gives a cache here or in ExternalVkContext and keeps it from one run to the next.
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     // v0.3: sum the training loss and the MLP gradients in a fixed order (per-workgroup / per-split
     // partials + an ordered reduction pass) instead of float atomics, so identical inputs give
@@ -404,6 +408,9 @@ public:
     [[nodiscard]] uint32_t maxInferBatchSize() const noexcept;
     [[nodiscard]] uint32_t maxTrainBatchSize() const noexcept;
     [[nodiscard]] uint64_t allocatedDeviceMemoryBytes() const noexcept;
+    // v0.4.1: compute pipelines this network has built so far (create() builds those of its own
+    // path; another call may build one at its first use, see VkNetworkCreateInfo::pipelineCache).
+    [[nodiscard]] uint32_t builtPipelineCount() const noexcept;
     [[nodiscard]] BufferSlice lossBuffer(uint32_t networkId = 0) const noexcept;       // 4 bytes, float
     [[nodiscard]] BufferSlice trainStateBuffer(uint32_t networkId = 0) const noexcept; // 256 bytes, see TrainState
 

@@ -15,10 +15,6 @@
 #include "cynnl/vk/inline_eval.hpp"
 #include "cynnl/vk/network.hpp"
 #include "vk_test_harness.hpp"
-#include "inline_common_test_spv.hpp"
-#include "inline_common_test_addr_spv.hpp"
-#include "inline_common_test_coopvec_spv.hpp"
-#include "inline_common_test_coopvec_addr_spv.hpp"
 
 #include <doctest/doctest.h>
 
@@ -54,10 +50,10 @@ struct Variant {
 
 std::vector<Variant> variants() {
     return {
-        {"fp16 / buffers", false, false, cynnl::shaders::getInlineCommonTestSpv()},
-        {"fp16 / addresses", false, true, cynnl::shaders::getInlineCommonTestAddrSpv()},
-        {"coopvec / buffers", true, false, cynnl::shaders::getInlineCommonTestCoopvecSpv()},
-        {"coopvec / addresses", true, true, cynnl::shaders::getInlineCommonTestCoopvecAddrSpv()},
+        {"fp16 / buffers", false, false, testSpirv("inline_common_test")},
+        {"fp16 / addresses", false, true, testSpirv("inline_common_test_addr")},
+        {"coopvec / buffers", true, false, testSpirv("inline_common_test_coopvec")},
+        {"coopvec / addresses", true, true, testSpirv("inline_common_test_coopvec_addr")},
     };
 }
 

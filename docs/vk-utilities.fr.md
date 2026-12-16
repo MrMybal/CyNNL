@@ -115,3 +115,24 @@ retire.collectGarbage(submit.completedValue());   // détruit toutes les entrée
 - La file accepte tout objet déplaçable (`GpuBuffer`, `VkNetwork`, `ComputeKernel`, `DescriptorArena`…) ou un callback, associé à un token `uint64_t`. CyNNL n’attend jamais ici : c’est l’hôte qui indique ce qui est terminé (fence d’un index de frame, `vkGetSemaphoreCounterValue`, `SubmitContext::completedValue()`).
 - Les entrées sont détruites dans l’ordre de retrait. Le destructeur détruit les entrées restantes : ne détruisez donc la file qu’une fois le GPU inactif pour ces ressources.
 - La file n’est pas thread-safe. Un destructeur peut retirer d’autres objets dans la même file ; ils sont conservés pour une collecte ultérieure.
+
+## Les pipelines et leur coût (0.4.1)
+
+Une pipeline de calcul est compilée par le pilote à sa création, sauf si un `VkPipelineCache` (ou le cache disque du pilote) la tient déjà : d'une fraction de seconde pour un petit noyau à plusieurs secondes pour les noyaux d'entraînement et fusionnés, et des minutes pour un noyau CoopVec non spécialisé. Cyngine a mesuré 51 s pour un `VkNetwork::create` de la 0.4.0 sans rien en cache (RTX 3090, cache du pilote plein qui ne gardait plus rien), entièrement sur le fil appelant.
+
+**Ce que fait un hôte** : donner `ExternalVkContext::pipelineCache` (tous les objets CyNNL du contexte s'en servent ; `VkNetworkCreateInfo::pipelineCache` le remplace pour un réseau), le remplir depuis un fichier au démarrage (`VkPipelineCacheCreateInfo::pInitialData`) et l'écrire à l'arrêt (`vkGetPipelineCacheData`) ; créer les réseaux pendant le chargement, pas dans une image. Le cache est à l'hôte : CyNNL ne le crée, ne l'écrit ni ne le détruit jamais. Les pipelines identiques de plusieurs réseaux d'un même contexte (même programme, mêmes constantes de spécialisation) ne sont alors compilées qu'une fois : le deuxième réseau les trouve dans le cache. Les objets `VkPipeline` eux-mêmes ne sont pas partagés entre réseaux ; chaque réseau détruit les siens.
+
+**Ce que construit `VkNetwork::create`** depuis la 0.4.1 : seulement les pipelines du chemin du réseau.
+
+| Construit par `create` | Quand |
+|---|---|
+| le noyau qui décide du chemin d'inférence : noyau non fusionné CoopVec ou CoopMat et la synchronisation des poids, ou le noyau non fusionné DP4a | ce chemin a été choisi (s'il ne se construit pas, le chemin suivant est essayé, comme en 0.4.0) |
+| le noyau fusionné du chemin (le FP16 fusionné quand le chemin n'en a pas ou qu'il ne se construit pas) | `enableFusedInference` |
+| l'encodeur et le noyau FP16 non fusionné | `enableFusedInference == false` |
+| la quantification INT8 et, sur un périphérique coopératif, la synchronisation des poids CoopMat/CoopVec | toujours : chaque envoi rafraîchit les poids que lisent les évaluateurs en ligne |
+| l'encodeur, son passage arrière (encodages entraînables), les noyaux d'entraînement du chemin d'entraînement, l'optimiseur, la recherche de valeurs non finies et le noyau de pas ; QAT et réductions ordonnées quand elles sont activées | `enableTraining` |
+| les conversions d'images | `imageInference` |
+
+Tout le reste est construit à son **premier usage**, sur le fil qui l'enregistre : le constructeur de dispatch indirect (`recordInferIndirect`, `record…Indirect`), `recordEncode` et `recordInferMlpOnly` d'un réseau fusionné, le repli FP16 fusionné. Un noyau construit au premier usage donne les mêmes bits que s'il l'avait été à la création ; s'il ne se construit pas, cet appel rend l'erreur. La 0.4.0 construisait tous les noyaux que le périphérique permettait : un réseau avec l'encodage en fréquences, une largeur de 32 et le chemin FP16 tenait 12 pipelines en inférence seule et 25 avec l'entraînement sur une RTX 3090 ; il en tient maintenant 3 et 10. `VkNetwork::builtPipelineCount()` donne le nombre à tout moment.
+
+**Hôte de test** : `HeadlessHostOptions::pipelineCacheFile` (variable d'environnement `CYNNL_VK_PIPELINE_CACHE`, `off` pour aucun) garde les pipelines de l'hôte de test dans un fichier, lu à la création de l'hôte et écrit à sa destruction ; `cynnl-tests-vulkan` en utilise un dans le dossier temporaire. `HeadlessHostOptions::shaderSource` / `spirvDirectory` (`CYNNL_VK_SPIRV_DIR`) donnent à l'hôte les programmes de CyNNL quand `cynnl_vk` n'en embarque aucun (`CYNNL_EMBED_SPIRV=OFF`).
