@@ -17,6 +17,11 @@ Corrections of the audit of 2026-12-22. No API or file format change.
   path no longer disturb each other. On Windows a file held by another program is tried again for
   about half a second before `IoError` is returned. A read-only target on Windows is now left alone
   (`IoError`); it used to be deleted and written again.
+- **B2, CPU training of large grids is reproducible** (also closes A1): beyond 32 MiB of per-thread
+  gradient buffers (524 288 grid parameters with 16 threads), the remaining levels of a grid were
+  summed with atomic adds, in an order that changed with every run. They are now summed in sample
+  order, with the bits of a single thread, at about the same speed. Results change only for those
+  grids, which never gave the same result twice; everything else keeps its bits.
 
 ## Changes in 0.4.1
 
@@ -94,7 +99,7 @@ that builds against 0.4.0 needs a change, and no numerical result changes.
 - Without a pipeline cache, every pipeline a network builds is compiled by the driver (seconds each, minutes for an unspecialized CoopVec kernel): keep a `VkPipelineCache` between runs and create networks while loading ([vk-utilities](docs/vk-utilities.md#pipelines-and-their-cost-041)).
 - `recordInferImages` adds two conversion passes around `recordInfer`; reading textures with no extra pass at all is the inline path (`cynnlEvalInline` in the host's own shader).
 - GPU QAT uses the FP16 training kernels (no cooperative-matrix QAT).
-- By default GPU gradient reductions use float atomics and are not bit-reproducible between runs. `deterministicReductions` makes the loss and the MLP gradients reproducible; gradients of trainable encodings (grids) still use atomics. The CPU reference is deterministic.
+- By default GPU gradient reductions use float atomics and are not bit-reproducible between runs. `deterministicReductions` makes the loss and the MLP gradients reproducible; gradients of trainable encodings (grids) still use atomics. The CPU reference is deterministic for a given thread count, whatever the size of the grids.
 - Cooperative backends require compatible hardware and dimensions; requests can fall back. Cooperative vector inference supports hidden widths 16, 32, 64 and 128 and up to 64 outputs. Cooperative vector and INT8 are inference paths, not separate training engines.
 - CPU FP16 and INT8 modes emulate inference precision without GPU hardware.
 - CI targets Windows and Linux. Validate other platforms/devices directly. Benchmark values describe one configuration and do not predict performance elsewhere.

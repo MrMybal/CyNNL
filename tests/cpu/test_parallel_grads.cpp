@@ -5,6 +5,7 @@
 
 #include "cynnl/core/encoding.hpp"
 #include "cynnl/core/mlp.hpp"
+#include "cynnl/core/network.hpp"
 #include "cynnl/core/thread_pool.hpp"
 
 #include <algorithm>
@@ -87,12 +88,74 @@ void checkEncoding(const EncodingConfig& cfg) {
     }
 }
 
+// Parameter gradients of one backward pass on 16 threads (or on one).
+std::vector<float> paramGrads(const EncodingConfig& cfg, uint32_t sampleCount, uint32_t threads) {
+    ThreadCountGuard guard(threads);
+    auto res = createEncoding(cfg);
+    REQUIRE(res.ok());
+    const IEncoding& enc = *res.value();
+    const std::vector<float> params(static_cast<size_t>(enc.paramCount()), 0.01f);
+    const auto in = randomVec(static_cast<size_t>(sampleCount) * enc.inputDim(), 4, 0.0f, 1.0f);
+    const auto dOut = randomVec(static_cast<size_t>(sampleCount) * enc.outputDim(), 5, -1.0f, 1.0f);
+    std::vector<float> dP(params.size(), 0.0f);
+    enc.backward(in, params, dOut, dP, {}, sampleCount);
+    return dP;
+}
+
 } // namespace
 
 TEST_CASE("Multithreaded Grid2D / HashGrid3D gradients == sum of single-chunk sub-batches, deterministic") {
     ThreadCountGuard guard(8);
     SUBCASE("Grid2D") { checkEncoding(EncodingConfig::makeGrid2D(4, 2, 8, 2.0f)); }
     SUBCASE("HashGrid3D dense + hashed levels") { checkEncoding(EncodingConfig::makeHashGrid3D(6, 2, 4, 1.8f, 12)); }
+}
+
+// 16 workers x 4 bytes: levels beyond 524 288 parameters in total do not fit the 32 MiB of
+// per-worker buffers and take the other accumulation path.
+TEST_CASE("Grid gradients beyond the per-worker buffer budget are deterministic") {
+    SUBCASE("some levels beyond the budget: 12x2, T=2^15 (689 520 parameters)") {
+        const auto cfg = EncodingConfig::makeHashGrid3D(12, 2, 16, 1.4f, 15);
+        const auto first = paramGrads(cfg, 16384, 16);
+        CHECK(first.size() > 524288u);
+        for (int run = 0; run < 4; ++run) {
+            CHECK(sameBits(paramGrads(cfg, 16384, 16), first));
+        }
+        checkClose(first, paramGrads(cfg, 16384, 1));
+    }
+    // Every level beyond the budget: summed in sample order, so the bits are those of one thread.
+    SUBCASE("HashGrid3D, every level beyond the budget, large batch") {
+        const auto cfg = EncodingConfig::makeHashGrid3D(2, 2, 128, 2.0f, 19);
+        CHECK(sameBits(paramGrads(cfg, 100000, 16), paramGrads(cfg, 100000, 1)));
+    }
+    SUBCASE("Grid2D, every level beyond the budget") {
+        const auto cfg = EncodingConfig::makeGrid2D(2, 2, 800, 1.5f);
+        CHECK(sameBits(paramGrads(cfg, 16384, 16), paramGrads(cfg, 16384, 1)));
+    }
+}
+
+TEST_CASE("CPU training of a large hash grid gives the same bits in every run") {
+    ThreadCountGuard guard(16);
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeHashGrid3D(12, 2, 16, 1.4f, 15);
+    cfg.mlp.hiddenWidth = 16;
+    cfg.mlp.hiddenLayers = 1;
+    constexpr uint32_t n = 8192;
+    const auto train = [&] {
+        auto res = CpuNetwork::create(cfg);
+        REQUIRE(res.ok());
+        auto& net = res.value();
+        for (uint32_t step = 0; step < 3u; ++step) {
+            const auto in = randomVec(static_cast<size_t>(n) * net.inputDim(), 10 + step, 0.0f, 1.0f);
+            const auto target = randomVec(static_cast<size_t>(n) * net.outputDim(), 20 + step, 0.0f, 1.0f);
+            net.trainStep(in, target, n);
+        }
+        const auto enc = net.encMasterParams();
+        return std::vector<float>(enc.begin(), enc.end());
+    };
+    const auto first = train();
+    for (int run = 0; run < 3; ++run) {
+        CHECK(sameBits(train(), first));
+    }
 }
 
 TEST_CASE("Multithreaded MLP gradients == sum of single-chunk sub-batches, deterministic") {

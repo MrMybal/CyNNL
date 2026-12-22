@@ -4,9 +4,10 @@
 #include "cynnl/core/encoding.hpp"
 
 #include <algorithm>
-#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace cynnl {
@@ -15,23 +16,21 @@ std::unique_ptr<IEncoding> createAnalyticEncoding(const EncodingConfig& cfg);
 
 namespace {
 
-inline void atomicAddFloat(float& target, float delta) noexcept {
-    if (delta != 0.0f) {
-        std::atomic_ref<float>(target).fetch_add(delta, std::memory_order_relaxed);
-    }
-}
-
 // Per-worker gradient buffers used by the multithreaded grid backward passes.
 constexpr uint64_t kGridGradBufferBudgetBytes = 32ull << 20;
 constexpr uint64_t kNoGradBuffer = ~0ull;
+// Contribution lists of the levels without such buffers (addLargeLevels). Allocated by every call:
+// larger lists cost more in page faults than they save in dispatches.
+constexpr uint64_t kGridContributionBudgetBytes = 4ull << 20;
 
-// How the parameter gradients of a grid backward pass are accumulated:
-//  * 1 worker: directly into dParams (deterministic).
+// How the parameter gradients of a grid backward pass are accumulated. Every path adds in a fixed
+// order: a given worker count gives the same bits in every run.
+//  * 1 worker: directly into dParams, in sample order.
 //  * several workers: levels are taken in order (coarse first) while
 //    sum(levelParams) * workers * 4 bytes <= 32 MiB; those levels accumulate into private
-//    per-worker buffers, then dParams[i] += buf[0][i] + buf[1][i] + ... in worker order
-//    (deterministic). The remaining (large) levels use atomic float adds, whose summation
-//    order is not deterministic.
+//    per-worker buffers, then dParams[i] += buf[0][i] + buf[1][i] + ... in worker order.
+//  * several workers, remaining (large) levels: addLargeLevels() adds straight into dParams in
+//    sample order, each parameter range by one worker (the bits of the 1 worker path).
 class GridGradAccumulator {
 public:
     GridGradAccumulator(std::span<const GridLevelInfo> levels, uint32_t F, uint32_t workers,
@@ -47,6 +46,8 @@ public:
             if ((total + count) * workers_ * sizeof(float) <= kGridGradBufferBudgetBytes) {
                 bufOffset_[l] = total;
                 total += count;
+            } else {
+                largeLevels_.push_back(static_cast<uint32_t>(l));
             }
         }
         perWorker_ = total;
@@ -55,15 +56,17 @@ public:
         }
     }
 
-    // Destination of level l's gradients for a worker; atomic(l) tells how to add into it.
+    // Destination of level l's gradients for a worker; nullptr: left to addLargeLevels().
     [[nodiscard]] float* levelTarget(size_t l, uint32_t worker) noexcept {
-        if (workers_ > 1u && bufOffset_[l] != kNoGradBuffer) {
-            return buffers_.data() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
+        if (dParams_.empty()) {
+            return nullptr;
+        }
+        if (workers_ > 1u) {
+            return bufOffset_[l] == kNoGradBuffer
+                ? nullptr
+                : buffers_.data() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
         }
         return dParams_.data() + levels_[l].paramOffset;
-    }
-    [[nodiscard]] bool atomic(size_t l) const noexcept {
-        return workers_ > 1u && bufOffset_[l] == kNoGradBuffer;
     }
 
     // Ordered reduction of the buffers of the chunks that ran (parallel over parameters).
@@ -90,12 +93,113 @@ public:
         }
     }
 
+    // Gradients of the levels levelTarget() refuses. corners(sample, level, entries, weights) gives
+    // the kCorners grid entries around a sample and their weights, in the order the 1 worker path
+    // adds them. The workers list the contributions of their samples sorted by parameter range
+    // (bin); each bin is then added by one worker, in sample order. The result depends neither on
+    // the worker count nor on the block and bin sizes.
+    template <uint32_t kCorners, typename CornersFn>
+    void addLargeLevels(std::span<const float> dOutputs, uint32_t outDim, uint32_t sampleCount,
+                        const CornersFn& corners) {
+        if (largeLevels_.empty()) {
+            return;
+        }
+        struct Contribution {
+            uint32_t entry;
+            uint32_t sample;
+            float weight;
+        };
+        const uint32_t levelCount = static_cast<uint32_t>(largeLevels_.size());
+        const uint32_t binBits = static_cast<uint32_t>(std::bit_width(4u * workers_ / levelCount));
+        const uint32_t binCount = levelCount << binBits;
+        std::vector<uint32_t> binShift(levelCount);
+        for (uint32_t k = 0; k < levelCount; ++k) {
+            const uint32_t entryBits =
+                static_cast<uint32_t>(std::bit_width(levels_[largeLevels_[k]].entryCount - 1u));
+            binShift[k] = entryBits > binBits ? entryBits - binBits : 0u;
+        }
+
+        // The batch is taken in blocks of samples: the lists stay within their budget.
+        const size_t perSample = static_cast<size_t>(levelCount) * kCorners;
+        const uint32_t block = static_cast<uint32_t>(std::clamp<uint64_t>(
+            kGridContributionBudgetBytes / (2u * sizeof(Contribution) * perSample), 1u, sampleCount));
+        const std::unique_ptr<Contribution[]> listed(new Contribution[block * perSample]);
+        const std::unique_ptr<Contribution[]> sorted(new Contribution[block * perSample]);
+        const size_t binStride = static_cast<size_t>(binCount) + 1u;
+        std::vector<uint32_t> binEnds(binStride * workers_); // per chunk: [0, end of bin 0, end of bin 1, ...]
+        std::vector<size_t> chunkStart(workers_);            // per chunk: its first contribution
+
+        for (uint32_t first = 0; first < sampleCount;) {
+            const uint32_t n = std::min(block, sampleCount - first);
+
+            const uint32_t chunks = parallelForWorkers(n, workers_, [&](uint32_t begin, uint32_t end, uint32_t w) {
+                const size_t start = begin * perSample;
+                chunkStart[w] = start;
+                uint32_t* next = binEnds.data() + w * binStride + 1u;
+                std::fill_n(next - 1, binStride, 0u);
+
+                Contribution* out = listed.get() + start;
+                uint32_t entries[kCorners];
+                float weights[kCorners];
+                for (uint32_t s = first + begin; s < first + end; ++s) {
+                    for (uint32_t k = 0; k < levelCount; ++k) {
+                        corners(s, levels_[largeLevels_[k]], entries, weights);
+                        for (uint32_t c = 0; c < kCorners; ++c) {
+                            *out++ = Contribution{entries[c], s, weights[c]};
+                            ++next[(k << binBits) + (entries[c] >> binShift[k])];
+                        }
+                    }
+                }
+
+                // Stable sort by bin: next[b] goes from the start of bin b to its end.
+                uint32_t offset = 0;
+                for (uint32_t b = 0; b < binCount; ++b) {
+                    const uint32_t count = next[b];
+                    next[b] = offset;
+                    offset += count;
+                }
+                const Contribution* in = listed.get() + start;
+                Contribution* dst = sorted.get() + start;
+                for (uint32_t s = begin; s < end; ++s) {
+                    for (uint32_t k = 0; k < levelCount; ++k) {
+                        for (uint32_t c = 0; c < kCorners; ++c, ++in) {
+                            dst[next[(k << binBits) + (in->entry >> binShift[k])]++] = *in;
+                        }
+                    }
+                }
+            });
+
+            // One task per bin: the pool deals them out in turn, which evens out crowded ranges.
+            parallelForWorkers(binCount, binCount, [&](uint32_t binBegin, uint32_t binEnd, uint32_t) {
+                for (uint32_t b = binBegin; b < binEnd; ++b) {
+                    const uint32_t l = largeLevels_[b >> binBits];
+                    float* dst = dParams_.data() + levels_[l].paramOffset;
+                    const float* dOut = dOutputs.data() + static_cast<size_t>(l) * F_;
+                    for (uint32_t w = 0; w < chunks; ++w) {
+                        const Contribution* list = sorted.get() + chunkStart[w];
+                        const uint32_t* ends = binEnds.data() + w * binStride;
+                        for (uint32_t i = ends[b]; i < ends[b + 1u]; ++i) {
+                            const Contribution& c = list[i];
+                            const float* g = dOut + static_cast<size_t>(c.sample) * outDim;
+                            float* p = dst + static_cast<size_t>(c.entry) * F_;
+                            for (uint32_t f = 0; f < F_; ++f) {
+                                p[f] += c.weight * g[f];
+                            }
+                        }
+                    }
+                }
+            });
+            first += n;
+        }
+    }
+
 private:
     std::span<const GridLevelInfo> levels_;
     uint32_t F_ = 0;
     uint32_t workers_ = 1;
     std::span<float> dParams_;
     std::vector<uint64_t> bufOffset_;
+    std::vector<uint32_t> largeLevels_;
     uint64_t perWorker_ = 0;
     std::vector<float> buffers_;
 };
@@ -213,6 +317,10 @@ public:
                 float dv = 0.0f;
 
                 for (uint32_t l = 0; l < L; ++l) {
+                    float* dpBase = acc.levelTarget(l, worker);
+                    if (dpBase == nullptr && !needInputs) {
+                        continue; // large level: addLargeLevels() below
+                    }
                     const auto& lvl = levels_[l];
                     const uint32_t N = lvl.resolution;
                     const uint32_t stride = N + 1u;
@@ -236,24 +344,13 @@ public:
 
                     const float* g = dOut + l * F;
 
-                    if (needParams) {
-                        float* dpBase = acc.levelTarget(l, worker);
-                        if (acc.atomic(l)) {
-                            for (uint32_t f = 0; f < F; ++f) {
-                                const float gf = g[f];
-                                atomicAddFloat(dpBase[i00 + f], w00 * gf);
-                                atomicAddFloat(dpBase[i10 + f], w10 * gf);
-                                atomicAddFloat(dpBase[i01 + f], w01 * gf);
-                                atomicAddFloat(dpBase[i11 + f], w11 * gf);
-                            }
-                        } else {
-                            for (uint32_t f = 0; f < F; ++f) {
-                                const float gf = g[f];
-                                dpBase[i00 + f] += w00 * gf;
-                                dpBase[i10 + f] += w10 * gf;
-                                dpBase[i01 + f] += w01 * gf;
-                                dpBase[i11 + f] += w11 * gf;
-                            }
+                    if (dpBase != nullptr) {
+                        for (uint32_t f = 0; f < F; ++f) {
+                            const float gf = g[f];
+                            dpBase[i00 + f] += w00 * gf;
+                            dpBase[i10 + f] += w10 * gf;
+                            dpBase[i01 + f] += w01 * gf;
+                            dpBase[i11 + f] += w11 * gf;
                         }
                     }
 
@@ -287,6 +384,26 @@ public:
             }
         });
         acc.reduce(used);
+        acc.addLargeLevels<4>(dOutputs, outDim_, sampleCount, [&](uint32_t s, const GridLevelInfo& lvl,
+                                                                  uint32_t* entries, float* weights) {
+            const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
+            const uint32_t N = lvl.resolution;
+            const float px = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f) * static_cast<float>(N);
+            const float py = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f) * static_cast<float>(N);
+            const uint32_t ix = std::min(static_cast<uint32_t>(std::floor(px)), N - 1u);
+            const uint32_t iy = std::min(static_cast<uint32_t>(std::floor(py)), N - 1u);
+            const float fx = px - static_cast<float>(ix);
+            const float fy = py - static_cast<float>(iy);
+            const uint32_t i00 = iy * (N + 1u) + ix;
+            entries[0] = i00;
+            entries[1] = i00 + 1u;
+            entries[2] = i00 + N + 1u;
+            entries[3] = i00 + N + 2u;
+            weights[0] = (1.0f - fx) * (1.0f - fy);
+            weights[1] = fx * (1.0f - fy);
+            weights[2] = (1.0f - fx) * fy;
+            weights[3] = fx * fy;
+        });
     }
 
 private:
@@ -439,6 +556,10 @@ public:
                 float gradZ = 0.0f;
 
                 for (uint32_t l = 0; l < L; ++l) {
+                    float* dpBase = acc.levelTarget(l, worker);
+                    if (dpBase == nullptr && !needInputs) {
+                        continue; // large level: addLargeLevels() below
+                    }
                     const auto& lvl = levels_[l];
                     const uint32_t N = lvl.resolution;
 
@@ -462,8 +583,6 @@ public:
                     const float* g = dOut + l * F;
                     const float scaleN = static_cast<float>(N);
 
-                    float* dpBase = needParams ? acc.levelTarget(l, worker) : nullptr;
-                    const bool useAtomics = needParams && acc.atomic(l);
                     const float* pBase = needInputs ? (params.data() + lvl.paramOffset) : nullptr;
 
                     for (uint32_t dz = 0; dz < 2u; ++dz) {
@@ -471,16 +590,10 @@ public:
                             for (uint32_t dx = 0; dx < 2u; ++dx) {
                                 const uint32_t idx = gridIndex3D(lvl, ix + dx, iy + dy, iz + dz) * F;
 
-                                if (needParams) {
+                                if (dpBase != nullptr) {
                                     const float w = wx[dx] * wy[dy] * wz[dz];
-                                    if (useAtomics) {
-                                        for (uint32_t f = 0; f < F; ++f) {
-                                            atomicAddFloat(dpBase[idx + f], w * g[f]);
-                                        }
-                                    } else {
-                                        for (uint32_t f = 0; f < F; ++f) {
-                                            dpBase[idx + f] += w * g[f];
-                                        }
+                                    for (uint32_t f = 0; f < F; ++f) {
+                                        dpBase[idx + f] += w * g[f];
                                     }
                                 }
 
@@ -511,6 +624,24 @@ public:
             }
         });
         acc.reduce(used);
+        acc.addLargeLevels<8>(dOutputs, outDim_, sampleCount, [&](uint32_t s, const GridLevelInfo& lvl,
+                                                                  uint32_t* entries, float* weights) {
+            const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
+            const uint32_t N = lvl.resolution;
+            uint32_t cell[3];
+            float w[3][2];
+            for (uint32_t a = 0; a < 3u; ++a) {
+                const float p = std::clamp(sanitizeInput(in[a]), 0.0f, 1.0f) * static_cast<float>(N);
+                cell[a] = std::min(static_cast<uint32_t>(std::floor(p)), N - 1u);
+                w[a][1] = p - static_cast<float>(cell[a]);
+                w[a][0] = 1.0f - w[a][1];
+            }
+            for (uint32_t c = 0; c < 8u; ++c) {
+                const uint32_t dx = c & 1u, dy = (c >> 1u) & 1u, dz = c >> 2u;
+                entries[c] = gridIndex3D(lvl, cell[0] + dx, cell[1] + dy, cell[2] + dz);
+                weights[c] = w[0][dx] * w[1][dy] * w[2][dz];
+            }
+        });
     }
 
 private:

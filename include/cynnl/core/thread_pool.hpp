@@ -14,10 +14,11 @@
 //  * threadCount(): value set by setThreadCount(n) if n > 0; otherwise the executor's
 //    concurrency() when one is installed; otherwise the environment variable CYNNL_THREADS (if a
 //    valid integer >= 1), otherwise std::thread::hardware_concurrency(). Clamped to [1, 256].
-//    CPU training gradients are summed from one partial per chunk, in chunk order: a given
-//    threadCount() gives the same bits on every machine and with or without an executor. Fix it
-//    with setThreadCount() when training must be reproducible across machines. Inference and
-//    encodings do not depend on it.
+//    CPU training gradients are summed from one partial per chunk, in chunk order (the levels of a
+//    trainable grid too large for that, in sample order): a given threadCount() gives the same
+//    bits in every run, whatever the size of the grids, on every machine and with or without an
+//    executor. Fix it with setThreadCount() when training must be reproducible across machines.
+//    Inference and encodings do not depend on it.
 //  * Partitioning is static and deterministic: for a given threadCount() the chunk
 //    boundaries are exactly those of CyNNL 0.2 (see parallelWorkerCount). The workerIndex
 //    passed to the callback is the chunk index, so per-worker buffers indexed by it are

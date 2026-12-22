@@ -15,7 +15,7 @@ Dossier d'inclusion : `include/`. Un fichier est produit par CMake et doit l'êt
 `include/cynnl/version.hpp` à partir de `include/cynnl/version.hpp.in` (`@PROJECT_VERSION_MAJOR@` = 0,
 `@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 1, `@PROJECT_VERSION@` = `0.4.1`).
 
-Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 72 cas, sans GPU) et `tests/vulkan/*.cpp`
+Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 74 cas, sans GPU) et `tests/vulkan/*.cpp`
 (`cynnl-tests-vulkan`, 60 cas, se saute sans périphérique Vulkan ; lié à `cynnl_vk_headless`).
 Mesures : `bench/` (facultatif). Deux fichiers de test sont faits pour être remplacés par un hôte
 qui compte lui-même sa mémoire ou compile lui-même ses shaders (0.4.1) :

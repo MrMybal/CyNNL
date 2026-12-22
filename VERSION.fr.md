@@ -18,6 +18,12 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
   Windows, un fichier tenu par un autre programme est réessayé pendant une demi-seconde environ
   avant de rendre `IoError`. Sous Windows, une cible en lecture seule est maintenant laissée telle
   quelle (`IoError`) ; elle était effacée puis réécrite.
+- **B2, l’entraînement CPU des grandes grilles est reproductible** (règle aussi A1) : au-delà de
+  32 Mio de tampons de gradients par fil (524 288 paramètres de grille avec 16 fils), les niveaux
+  restants d’une grille étaient additionnés par des atomiques, dans un ordre qui changeait à chaque
+  exécution. Ils le sont maintenant dans l’ordre des échantillons, avec les bits d’un seul fil, à
+  peu près à la même vitesse. Les résultats ne changent que pour ces grilles, qui ne donnaient
+  jamais deux fois le même ; tout le reste garde ses bits.
 
 ## Changements de la 0.4.1
 
@@ -99,7 +105,7 @@ Les fichiers `.cynnl` écrits par la 0.3 restent lisibles, et un fichier entraî
 - Sans cache de pipelines, chaque pipeline qu’un réseau construit est compilée par le pilote (quelques secondes chacune, des minutes pour un noyau CoopVec non spécialisé) : garder un `VkPipelineCache` d’une exécution à l’autre et créer les réseaux pendant le chargement ([vk-utilities](docs/vk-utilities.fr.md#les-pipelines-et-leur-coût-041)).
 - `recordInferImages` ajoute deux passes de conversion autour de `recordInfer` ; lire des textures sans aucune passe de plus, c’est le chemin en ligne (`cynnlEvalInline` dans le shader de l’hôte).
 - La QAT GPU utilise les kernels d’entraînement FP16 (pas de QAT par matrices coopératives).
-- Par défaut, les réductions de gradients GPU utilisent des atomiques flottants et ne sont pas reproductibles au bit près d’une exécution à l’autre. `deterministicReductions` rend la perte et les gradients MLP reproductibles ; les gradients des encodages entraînables (grilles) restent atomiques. La référence CPU est déterministe.
+- Par défaut, les réductions de gradients GPU utilisent des atomiques flottants et ne sont pas reproductibles au bit près d’une exécution à l’autre. `deterministicReductions` rend la perte et les gradients MLP reproductibles ; les gradients des encodages entraînables (grilles) restent atomiques. La référence CPU est déterministe pour un nombre de fils donné, quelle que soit la taille des grilles.
 - Les backends coopératifs exigent du matériel et des dimensions compatibles ; une demande peut utiliser un backend de repli. L’inférence par vecteurs coopératifs accepte les largeurs cachées 16, 32, 64 et 128 et jusqu’à 64 sorties. Les vecteurs coopératifs et INT8 servent à l’inférence, sans moteur d’entraînement distinct.
 - Les modes CPU FP16 et INT8 émulent la précision d’inférence sans matériel GPU.
 - La CI cible Windows et Linux. Validez directement les autres plateformes et périphériques. Les benchmarks décrivent une configuration et ne prédisent pas les performances sur d’autres machines.
