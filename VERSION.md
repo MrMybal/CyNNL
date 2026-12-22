@@ -8,7 +8,7 @@ This source snapshot uses **0.4.1**, as declared by CMake and exposed by the gen
 
 ## Since 0.4.1 (not released yet)
 
-Corrections of the audit of 2026-12-22. No API or file format change.
+Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` files load as before.
 
 - **B1, a failed save no longer deletes the previous file**: `saveNetworkToFile` / `CpuNetwork::save`
   deleted the target when the rename failed, then tried again; when that failed too, the previous
@@ -44,6 +44,11 @@ Corrections of the audit of 2026-12-22. No API or file format change.
 - **B4, networks created together start from grids of their own**: the initial grid of network n was the
   one of network 0 shifted by n values. **The initial grids of networks 1, 2... change** (CPU and GPU);
   network 0, so every configuration with one network, keeps its bits, and so do the MLP weights.
+- **B6, weights that are not finite are refused**: a `.cynnl` file with a NaN or an infinity in its
+  weights, its encoding parameters or its optimizer state loaded without an error. It is now refused
+  (`InvalidFormat`, with the name of the section). Saving such a network is refused as well
+  (`InvalidArgument`), so a training that diverged no longer replaces the last good file. The format does
+  not change; a valid file loads as before. Without FP32 weights, FP16 weights beyond 65 504 are refused.
 
 ## Changes in 0.4.1
 

@@ -8,7 +8,8 @@ La 0.4.0 prépare CyNNL pour un moteur qui compile ses sources et possède le GP
 
 ## Depuis la 0.4.1 (pas encore publié)
 
-Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de fichier.
+Corrections de l’audit du 2026-12-22. L’API ne fait que s’étendre et les fichiers `.cynnl` valides se
+chargent comme avant.
 
 - **B1, une sauvegarde qui échoue n’efface plus le fichier précédent** : `saveNetworkToFile` /
   `CpuNetwork::save` supprimait la cible quand le renommage échouait, puis réessayait ; si le second
@@ -50,6 +51,12 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
 - **B4, des réseaux créés ensemble partent chacun de leur propre grille** : la grille initiale du réseau n
   était celle du réseau 0 décalée de n valeurs. **Les grilles initiales des réseaux 1, 2… changent** (CPU
   et GPU) ; le réseau 0, donc toute configuration à un seul réseau, garde ses bits, comme les poids du MLP.
+- **B6, les poids non finis sont refusés** : un fichier `.cynnl` avec un NaN ou un infini dans ses poids,
+  ses paramètres d’encodage ou son état d’optimiseur se chargeait sans erreur. Il est maintenant refusé
+  (`InvalidFormat`, avec le nom de la section). Enregistrer un tel réseau est refusé aussi
+  (`InvalidArgument`) : un entraînement qui a divergé ne remplace plus le dernier bon fichier. Le format ne
+  change pas ; un fichier valide se charge comme avant. Sans poids FP32, les poids FP16 au-delà de 65 504
+  sont refusés.
 
 ## Changements de la 0.4.1
 

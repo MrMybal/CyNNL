@@ -27,6 +27,9 @@ namespace cynnl {
 //    the sections present, invalid configurations (see validateNetworkConfig), parameter
 //    sections whose size does not match the topology, and a missing EPRM section when the
 //    encoding has trainable parameters.
+//  * NaN and infinities are refused too, with the name of the section, in the weights (FP32, EMA,
+//    encoding; FP16 when the file has no FP32 weights) and in the optimizer state. Saving refuses
+//    them as well (InvalidArgument): a diverged network never replaces the last good file.
 //
 // For in-memory use (network hand-off between threads, GPU readback, undo stacks) prefer
 // serializeNetwork() / deserializeNetwork(): they never touch the filesystem.

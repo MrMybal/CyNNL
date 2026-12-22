@@ -218,8 +218,51 @@ Status checkSaveFlags(const CpuNetwork& network, SaveFlags flags) {
     return Status::success();
 }
 
+// A half whose exponent bits are all set is an infinity or a NaN.
+bool allFiniteHalves(std::span<const uint16_t> halves) noexcept {
+    return std::none_of(halves.begin(), halves.end(), [](uint16_t h) { return (h & 0x7C00u) == 0x7C00u; });
+}
+
+std::string nonFiniteMessage(const char* tag) {
+    return "Non-finite value (NaN or infinity) in section " + std::string(tag, 4);
+}
+
+bool allFinite(const Vector<OptimizerState>& states) noexcept {
+    return std::all_of(states.begin(), states.end(), [](const OptimizerState& st) {
+        return cynnl::allFinite(st.m) && cynnl::allFinite(st.v);
+    });
+}
+
+// What deserializeNetwork() would refuse must not be saved: it could replace the last good file.
+// Same rule on both sides: the FP16 weights only count when there are no FP32 ones.
+Status checkFiniteWeights(const CpuNetwork& network, SaveFlags flags) {
+    const bool ema = hasFlag(flags, SaveFlags::EmaWeights) && network.config().ema.enabled;
+    const bool encoding = hasFlag(flags, SaveFlags::EncodingParams);
+    const bool fp32 = hasFlag(flags, SaveFlags::Fp32Weights);
+    const char* tag = nullptr;
+    if (fp32 && !cynnl::allFinite(network.mlpMasterParams())) {
+        tag = "W32M";
+    } else if (!fp32 && !allFiniteHalves(network.mlpFp16Params())) {
+        tag = "W16I";
+    } else if (ema && !cynnl::allFinite(network.mlpEmaParams())) {
+        tag = "WEMA";
+    } else if (encoding && !cynnl::allFinite(network.encMasterParams())) {
+        tag = "EPRM";
+    } else if (encoding && ema && !cynnl::allFinite(network.encEmaParams())) {
+        tag = "EEMA";
+    } else if (hasFlag(flags, SaveFlags::OptimizerState) &&
+               !(allFinite(network.mlpOptimStates()) && allFinite(network.encOptimStates()))) {
+        tag = "OPTM";
+    }
+    return tag == nullptr ? Status::success()
+                          : Status::error(StatusCode::InvalidArgument, nonFiniteMessage(tag) + ": not saved");
+}
+
 Result<std::vector<uint8_t>> serializeNetworkImpl(const CpuNetwork& network, SaveFlags flags) {
     if (auto st = checkSaveFlags(network, flags); !st.ok()) {
+        return st;
+    }
+    if (auto st = checkFiniteWeights(network, flags); !st.ok()) {
         return st;
     }
     const auto& cfg = network.config();
@@ -712,6 +755,9 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
             !readOptimVec(encOptim, {encPerNet, (adam && hasEnc) ? encPerNet : 0u}) || !r.atEnd()) {
             return formatError("Malformed OPTM section");
         }
+        if (!allFinite(mlpOptim) || !allFinite(encOptim)) {
+            return formatError(nonFiniteMessage("OPTM"));
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -729,6 +775,9 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
     } else {
         std::vector<uint16_t> tmp(static_cast<size_t>(mlpCount));
         std::memcpy(tmp.data(), sectionData[W16I].data(), sectionData[W16I].size());
+        if (!allFiniteHalves(tmp)) {
+            return formatError(nonFiniteMessage("W16I"));
+        }
         halfToFloatBuffer(tmp, master);
     }
     net.mlpEmaParams() = master;
@@ -741,6 +790,17 @@ Result<CpuNetwork> deserializeNetworkImpl(std::span<const uint8_t> bytes) {
         net.encEmaParams() = net.encMasterParams();
         if (present[EEMA]) {
             std::memcpy(net.encEmaParams().data(), sectionData[EEMA].data(), sectionData[EEMA].size());
+        }
+    }
+
+    // A NaN would load and run without an error: ReLU even hides it behind a zero.
+    const struct { size_t tag; const Vector<float>& values; } restored[] = {
+        {W32M, net.mlpMasterParams()}, {WEMA, net.mlpEmaParams()},
+        {EPRM, net.encMasterParams()}, {EEMA, net.encEmaParams()},
+    };
+    for (const auto& r : restored) {
+        if (present[r.tag] && !cynnl::allFinite(r.values)) {
+            return formatError(nonFiniteMessage(kKnownTags[r.tag]));
         }
     }
 

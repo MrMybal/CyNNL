@@ -504,3 +504,75 @@ TEST_CASE("Concurrent saves to one file do not disturb each other") {
     CHECK(loadNetworkFromFile(path).ok());
     CHECK(scratch.entryCount() == 1u);
 }
+
+TEST_CASE("Weights that are not finite are refused, with the name of their section") {
+    const auto valid = makeValidImage();
+    const auto refused = [](const std::vector<uint8_t>& image, const char* tag) {
+        CAPTURE(tag);
+        const auto res = deserializeNetwork(image);
+        CHECK_FALSE(res.ok());
+        CHECK(res.status().code == StatusCode::InvalidFormat);
+        CHECK(res.status().message.find(tag) != std::string::npos);
+    };
+    const uint32_t nan32 = 0x7FC00000u, inf32 = 0xFF800000u;
+    for (const char* tag : {"W32M", "WEMA", "EPRM", "EEMA"}) {
+        const auto section = findSection(valid, tag);
+        REQUIRE(section);
+        for (const uint32_t bad : {nan32, inf32}) {
+            for (const uint64_t at : {uint64_t{0}, section->byteSize - 4u}) {
+                auto b = valid;
+                std::memcpy(b.data() + section->offset + at, &bad, 4);
+                refreshCrcs(b);
+                refused(b, tag);
+            }
+        }
+    }
+    { // moments: count, step, loss scale, good steps, two sizes, then m
+        const auto section = findSection(valid, "OPTM");
+        REQUIRE(section);
+        for (const uint64_t at : {uint64_t{4 + 8 + 4 + 4 + 8 + 8}, section->byteSize - 4u}) {
+            auto b = valid;
+            std::memcpy(b.data() + section->offset + at, &inf32, 4);
+            refreshCrcs(b);
+            refused(b, "OPTM");
+        }
+    }
+
+    // FP16 weights only count when the file has no FP32 ones; a save is refused like a load.
+    auto res = deserializeNetwork(valid);
+    REQUIRE(res.ok());
+    auto& net = res.value();
+    const SaveFlags halfOnly = SaveFlags::Fp16Weights | SaveFlags::EncodingParams;
+    net.mlpMasterParams()[3] = 1e6f; // infinite as FP16
+    net.syncDerivedWeights();
+    auto both = serializeNetwork(net, SaveFlags::Fp32Weights | halfOnly);
+    REQUIRE(both.ok());
+    auto reloaded = deserializeNetwork(both.value());
+    REQUIRE(reloaded.ok());
+    CHECK(reloaded.value().mlpMasterParams()[3] == 1e6f);
+    const auto half = serializeNetwork(net, halfOnly);
+    CHECK_FALSE(half.ok());
+    CHECK(half.status().message.find("W16I") != std::string::npos);
+    {
+        net.mlpMasterParams()[3] = 0.5f;
+        net.syncDerivedWeights();
+        auto image = serializeNetwork(net, halfOnly);
+        REQUIRE(image.ok());
+        const auto section = findSection(image.value(), "W16I");
+        REQUIRE(section);
+        const uint16_t inf16 = 0x7C00u;
+        std::memcpy(image.value().data() + section->offset + 2u, &inf16, 2);
+        refreshCrcs(image.value());
+        refused(image.value(), "W16I");
+    }
+
+    // A network that diverged does not replace the last good file.
+    const ScratchDir scratch("cynnl_diverged_save_test");
+    const auto path = scratch.path / "net.cynnl";
+    REQUIRE(net.save(path, SaveFlags::Default).ok());
+    net.mlpMasterParams()[0] = std::numeric_limits<float>::quiet_NaN();
+    const Status st = net.save(path, SaveFlags::Default);
+    CHECK_FALSE(st.ok());
+    CHECK(st.message.find("W32M") != std::string::npos);
+    CHECK(loadNetworkFromFile(path).ok());
+}
