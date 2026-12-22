@@ -78,6 +78,10 @@ chargent comme avant.
   `featuresPerLevel = 1` et au nombre de valeurs impair fait commencer la suivante au milieu d’un mot de
   32 bits, ce que les lectures FP16 ignoraient : sorties fausses de l’inférence fusionnée, sur tous les
   chemins. Ces grilles sont maintenant lues valeur par valeur ; la disposition des paramètres ne change pas.
+- **Fichiers en commun** (nouveau, `cynnl/core/file_io.hpp`) : la sauvegarde sûre de B1 est publique,
+  `writeFileAtomically()`, avec `readWholeFile()` et les contrôles d’une table de sections qui ne peuvent pas
+  déborder, `rangeWithin()`, `fileSection()`, `copySection()`. Les fichiers `.cynnl` et le cache de
+  pipelines de `HeadlessHost` s’en servent.
 
 ## Changements de la 0.4.1
 

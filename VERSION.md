@@ -68,6 +68,9 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
   `featuresPerLevel = 1` and an odd number of values makes the next one start in the middle of a 32-bit
   word, which the FP16 reads ignored: wrong outputs of the fused inference, on every path. They now read
   such grids value by value; the layout of the parameters does not change.
+- **Shared files** (new, `cynnl/core/file_io.hpp`): the safe save of B1 is public, `writeFileAtomically()`,
+  with `readWholeFile()` and the checks of a section table that cannot wrap around, `rangeWithin()`,
+  `fileSection()`, `copySection()`. `.cynnl` files and the pipeline cache of `HeadlessHost` use them.
 
 ## Changes in 0.4.1
 

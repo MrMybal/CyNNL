@@ -3,6 +3,7 @@
 
 #include "cynnl/vk/headless_host.hpp"
 
+#include "cynnl/core/file_io.hpp"
 #include "cynnl/vk/buffer.hpp"
 
 #include <algorithm>
@@ -11,9 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cynnl::vk {
@@ -103,14 +104,9 @@ VkPipelineCache openPipelineCache(VkDevice device, const std::filesystem::path& 
     const auto create =
         reinterpret_cast<PFN_vkCreatePipelineCache>(vkGetDeviceProcAddr(device, "vkCreatePipelineCache"));
     if (create == nullptr) return VK_NULL_HANDLE;
-    std::vector<char> data;
-    if (std::ifstream in(file, std::ios::binary | std::ios::ate); in) {
-        const std::streamoff bytes = in.tellg();
-        if (bytes > 0) {
-            data.resize(static_cast<size_t>(bytes));
-            in.seekg(0);
-            if (!in.read(data.data(), bytes)) data.clear();
-        }
+    std::vector<uint8_t> data;
+    if (auto read = readWholeFile(file); read.ok()) {
+        data = std::move(read.value());
     }
     VkPipelineCacheCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -132,21 +128,10 @@ void saveAndDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const s
         reinterpret_cast<PFN_vkDestroyPipelineCache>(vkGetDeviceProcAddr(device, "vkDestroyPipelineCache"));
     size_t bytes = 0;
     if (read != nullptr && read(device, cache, &bytes, nullptr) == VK_SUCCESS && bytes > 0) {
-        std::vector<char> data(bytes);
+        std::vector<uint8_t> data(bytes);
         if (read(device, cache, &bytes, data.data()) == VK_SUCCESS) {
-            // Written beside the file, then renamed: a torn file never replaces a good one.
-            std::filesystem::path tmp = file;
-            tmp += ".tmp";
-            bool ok = false;
-            {
-                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-                ok = static_cast<bool>(out.write(data.data(), static_cast<std::streamsize>(bytes)));
-                out.close();
-                ok = ok && !out.fail();
-            }
-            std::error_code ec;
-            if (ok) std::filesystem::rename(tmp, file, ec);
-            if (!ok || ec) std::filesystem::remove(tmp, ec);
+            data.resize(bytes);
+            (void)writeFileAtomically(file, data); // a cache: the next run does without it
         }
     }
     if (destroy != nullptr) destroy(device, cache, nullptr);

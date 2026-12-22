@@ -206,6 +206,7 @@ add_library(cynnl_core STATIC
     src/core/optimizer.cpp
     src/core/network.cpp
     src/core/serializer.cpp
+    src/core/file_io.cpp
     src/core/grad_check.cpp
     src/core/thread_pool.cpp
 )
@@ -253,6 +254,7 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_convergence_2d_3d.cpp
         tests/cpu/test_qat_ema.cpp
         tests/cpu/test_serializer.cpp
+        tests/cpu/test_file_io.cpp
         tests/cpu/test_types.cpp
         tests/cpu/test_config_validation.cpp
         tests/cpu/test_fuzz_serializer.cpp
