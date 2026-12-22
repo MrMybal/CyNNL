@@ -15,7 +15,7 @@ Dossier d'inclusion : `include/`. Un fichier est produit par CMake et doit l'êt
 `include/cynnl/version.hpp` à partir de `include/cynnl/version.hpp.in` (`@PROJECT_VERSION_MAJOR@` = 0,
 `@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 1, `@PROJECT_VERSION@` = `0.4.1`).
 
-Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 74 cas, sans GPU) et `tests/vulkan/*.cpp`
+Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 76 cas, sans GPU) et `tests/vulkan/*.cpp`
 (`cynnl-tests-vulkan`, 60 cas, se saute sans périphérique Vulkan ; lié à `cynnl_vk_headless`).
 Mesures : `bench/` (facultatif). Deux fichiers de test sont faits pour être remplacés par un hôte
 qui compte lui-même sa mémoire ou compile lui-même ses shaders (0.4.1) :
@@ -30,8 +30,15 @@ Les constructions TSan (`CYNNL_SANITIZE=thread`) écartent `test_alloc_count.cpp
 
 ## 1. Fichiers compilés avec des options à eux
 
-Aucun. Pas de noyau SIMD, pas de source C dans CyNNL lui-même, rien d'exclu selon la plateforme. Le
-seul fichier C est tiers : `third_party/volk/volk.c` (compilé sans les avertissements de CyNNL).
+Aucun. `src/core/mlp.cpp` emploie les instructions SSE2 (x64) ou NEON (ARM64) que tout processeur de
+la plateforme possède, sans option à lui ; pas de source C dans CyNNL lui-même, rien d'exclu selon la
+plateforme. Le seul fichier C est tiers : `third_party/volk/volk.c` (compilé sans les avertissements
+de CyNNL).
+
+Chaque fichier de `src/core/` doit être compilé avec `-ffp-contract=off` (Clang, GCC ; Cyngine le
+fait) et sans fast-math : les bits de la référence CPU, vérifiés par
+`tests/cpu/test_reference_bits.cpp`, en dépendent. `src/core/portable_math.hpp` est privé à
+`src/core/`.
 
 ## 2. Définitions
 

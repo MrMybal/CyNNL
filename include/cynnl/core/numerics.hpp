@@ -51,7 +51,7 @@ namespace cynnl {
 //     t     = x * 2^(k-1)                   (exact: multiplication by a power of two; 2^-1 = 0.5)
 //     r     = |t| < 2^24 ? t - floor(t) : 0 (exact; r in [0, 1); |t| >= 2^24 is an integer)
 //     sin_k = sin(2*pi * r),  cos_k = cos(2*pi * r)   with 2*pi * r evaluated in float as
-//             kFrequencyTwoPi * r and sin/cos in float.
+//             kFrequencyTwoPi * r and sin/cos in float (CPU: the same bits on every platform).
 // Derivative: d sin_k / dx = pi * 2^k * cos_k,  d cos_k / dx = -pi * 2^k * sin_k.
 // Output layout per sample: [x_0..x_{D-1} if includeIdentity], then for each dimension d,
 // for each k: (sin_k, cos_k).

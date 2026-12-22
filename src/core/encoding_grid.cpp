@@ -3,6 +3,8 @@
 
 #include "cynnl/core/encoding.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -215,7 +217,7 @@ public:
         uint64_t offset = 0;
         for (uint32_t l = 0; l < cfg_.numLevels; ++l) {
             const double resD = static_cast<double>(cfg_.baseResolution) *
-                                std::pow(static_cast<double>(cfg_.perLevelScale), static_cast<double>(l));
+                                detail::portablePow(static_cast<double>(cfg_.perLevelScale), l);
             const uint32_t res = std::max(2u, static_cast<uint32_t>(std::floor(resD)));
             const uint32_t verts = (res + 1u) * (res + 1u);
             levels_[l] = GridLevelInfo{
@@ -426,7 +428,7 @@ public:
 
         for (uint32_t l = 0; l < cfg_.numLevels; ++l) {
             const double resD = static_cast<double>(cfg_.baseResolution) *
-                                std::pow(static_cast<double>(cfg_.perLevelScale), static_cast<double>(l));
+                                detail::portablePow(static_cast<double>(cfg_.perLevelScale), l);
             const uint32_t res = std::max(2u, static_cast<uint32_t>(std::floor(resD)));
             const uint64_t gridSide = static_cast<uint64_t>(res) + 1ull;
             const uint64_t denseVerts = gridSide * gridSide * gridSide;

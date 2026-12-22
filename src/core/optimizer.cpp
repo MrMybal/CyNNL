@@ -3,6 +3,8 @@
 
 #include "cynnl/core/optimizer.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -81,9 +83,8 @@ void applyOptimizerStep(std::span<float> params,
         const float b2 = cfg.beta2;
         const float eps = cfg.epsilon;
 
-        const double t = static_cast<double>(state.step);
-        const float biasCorr1 = static_cast<float>(1.0 - std::pow(static_cast<double>(b1), t));
-        const float biasCorr2 = static_cast<float>(1.0 - std::pow(static_cast<double>(b2), t));
+        const float biasCorr1 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(b1), state.step));
+        const float biasCorr2 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(b2), state.step));
         const float invBc1 = 1.0f / std::max(biasCorr1, 1e-12f);
         const float invBc2 = 1.0f / std::max(biasCorr2, 1e-12f);
 

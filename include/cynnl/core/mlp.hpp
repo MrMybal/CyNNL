@@ -60,6 +60,9 @@ struct MlpForwardCache {
 // CpuMlp: Multi-network tiny MLP supporting FP32, FP16-emu, INT8-DP4a-emu & QAT
 // ---------------------------------------------------------------------------
 // Thread safety: all const member functions are reentrant (no internal mutable state).
+// Bits (0.4.2): the sums of a layer run over 8 fixed lanes reduced in a fixed order (matVec in
+// mlp.cpp) and exp / sin / cos do not come from the C runtime, so a given network, input and thread
+// count give the same bits with every compiler, system and processor.
 class CpuMlp {
 public:
     // Upper bound of inputDim, hiddenWidth and outputDim (per-sample buffers live on the stack).

@@ -24,6 +24,16 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
   exécution. Ils le sont maintenant dans l’ordre des échantillons, avec les bits d’un seul fil, à
   peu près à la même vitesse. Les résultats ne changent que pour ces grilles, qui ne donnaient
   jamais deux fois le même ; tout le reste garde ses bits.
+- **O1, inférence CPU 2 à 8 fois plus rapide, nouveaux bits de référence** : les sommes
+  matrice-vecteur passent par 8 voies fixes (SSE2 sur x64, NEON sur ARM64 : sans option ni
+  détection) toujours réduites dans le même ordre. Un fil, 4 couches cachées ReLU (MSVC, Ryzen 9
+  7900X) : 2,3 fois plus rapide avec 32 neurones, 3,7 avec 64, 7,8 avec 128. **Les derniers bits des résultats CPU, inférence
+  et entraînement, changent une fois** : sur la référence enregistrée (48 valeurs), 9 valeurs bougent
+  de 1 ulp (1,1e-7 en relatif). Les résultats GPU ne changent pas.
+- **Les résultats CPU sont les mêmes sous Windows et Linux** : `exp`, `sin`, `cos` et `pow` ne
+  viennent plus de la bibliothèque C, dont les derniers bits diffèrent, et CyNNL est compilé avec
+  `-ffp-contract=off`. Des sommes de contrôle des activations, des encodages, de l’entraînement et de
+  l’inférence sont maintenant testées. Les résolutions de grille ne changent pas.
 
 ## Changements de la 0.4.1
 

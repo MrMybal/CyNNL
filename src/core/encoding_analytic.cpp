@@ -3,6 +3,8 @@
 
 #include "cynnl/core/encoding.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -108,8 +110,8 @@ public:
                     float halfScale = 0.5f; // 2^(k-1), exact
                     for (uint32_t k = 0; k < L; ++k) {
                         const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
-                        out[o++] = std::sin(phase);
-                        out[o++] = std::cos(phase);
+                        detail::portableSinCos(phase, out[o], out[o + 1u]);
+                        o += 2u;
                         halfScale *= 2.0f;
                     }
                 }
@@ -151,7 +153,9 @@ public:
                         const float phase = kFrequencyTwoPi * frequencyReduceTurns(x * halfScale);
                         const float dSin = dOut[o++];
                         const float dCos = dOut[o++];
-                        acc += freq * (dSin * std::cos(phase) - dCos * std::sin(phase));
+                        float sinP = 0.0f, cosP = 0.0f;
+                        detail::portableSinCos(phase, sinP, cosP);
+                        acc += freq * (dSin * cosP - dCos * sinP);
                         freq *= 2.0f;
                         halfScale *= 2.0f;
                     }

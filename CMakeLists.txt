@@ -154,6 +154,11 @@ endfunction()
 
 function(cynnl_configure_target target_name)
     cynnl_apply_cyngine_strict(${target_name})
+    # The bits of the CPU reference: no a * b + c contracted into an FMA. GCC does it by default on
+    # ARM64 (and on x64 with -mfma); MSVC only with /fp:contract or /fp:fast.
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND NOT CYNNL_CYNGINE_STRICT)
+        target_compile_options(${target_name} PRIVATE $<IF:$<BOOL:${MSVC}>,/clang:-ffp-contract=off,-ffp-contract=off>)
+    endif()
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus)
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
@@ -259,6 +264,7 @@ if(CYNNL_BUILD_TESTS)
         tests/cpu/test_parallel_grads.cpp
         tests/cpu/test_checked_api.cpp
         tests/cpu/test_parity_tolerance.cpp
+        tests/cpu/test_reference_bits.cpp
         tests/cpu/test_executor.cpp
         tests/cpu/test_host_allocator.cpp
     )

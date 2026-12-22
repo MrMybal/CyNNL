@@ -22,6 +22,14 @@ Corrections of the audit of 2026-12-22. No API or file format change.
   summed with atomic adds, in an order that changed with every run. They are now summed in sample
   order, with the bits of a single thread, at about the same speed. Results change only for those
   grids, which never gave the same result twice; everything else keeps its bits.
+- **O1, CPU inference 2 to 8 times faster, new reference bits**: the matrix-vector sums run over 8
+  fixed lanes (SSE2 on x64, NEON on ARM64: no option, no detection) always reduced in the same order.
+  One thread, 4 hidden ReLU layers (MSVC, Ryzen 9 7900X): 2.3 times faster with 32 neurons, 3.7 with
+  64, 7.8 with 128. **The last bits of CPU inference and training results change once**: on the recorded reference (48 values), 9 values
+  move by 1 ulp (relative 1.1e-7). GPU results do not change.
+- **CPU results are the same on Windows and Linux**: `exp`, `sin`, `cos` and `pow` no longer come
+  from the C runtime, whose last bits differ, and CyNNL is compiled with `-ffp-contract=off`. Checksums
+  of activations, encodings, training and inference are now tested. Grid resolutions do not change.
 
 ## Changes in 0.4.1
 

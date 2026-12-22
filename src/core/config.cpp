@@ -3,6 +3,8 @@
 
 #include "cynnl/core/config.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -154,7 +156,7 @@ bool isValidActivation(Activation a) noexcept {
 // Returns the unclamped double so callers can range-check before any integer conversion.
 double gridLevelResolution(const EncodingConfig& cfg, uint32_t level) noexcept {
     const double resD = static_cast<double>(cfg.baseResolution) *
-                        std::pow(static_cast<double>(cfg.perLevelScale), static_cast<double>(level));
+                        detail::portablePow(static_cast<double>(cfg.perLevelScale), level);
     return std::max(2.0, std::floor(resD));
 }
 

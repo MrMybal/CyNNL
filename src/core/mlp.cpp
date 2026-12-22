@@ -5,21 +5,120 @@
 #include "cynnl/core/numerics.hpp"
 #include "cynnl/core/qat.hpp"
 
+#include "portable_math.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define CYNNL_LANE4_SSE2 1
+#elif (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define CYNNL_LANE4_NEON 1
+#endif
+
 namespace cynnl {
 
 namespace {
 
+// Four float lanes. Only instructions every x64 / ARM64 processor has: no compiler option of its
+// own, no run-time detection, and never a fused multiply-add, so every variant gives the same bits.
+#if defined(CYNNL_LANE4_SSE2)
+struct Lane4 {
+    __m128 v = _mm_setzero_ps();
+    static Lane4 load(const float* p) noexcept { return {_mm_loadu_ps(p)}; }
+    void store(float* p) const noexcept { _mm_storeu_ps(p, v); }
+    void addProduct(Lane4 a, Lane4 b) noexcept { v = _mm_add_ps(v, _mm_mul_ps(a.v, b.v)); }
+};
+#elif defined(CYNNL_LANE4_NEON)
+struct Lane4 {
+    float32x4_t v = vdupq_n_f32(0.0f);
+    static Lane4 load(const float* p) noexcept { return {vld1q_f32(p)}; }
+    void store(float* p) const noexcept { vst1q_f32(p, v); }
+    void addProduct(Lane4 a, Lane4 b) noexcept { v = vaddq_f32(v, vmulq_f32(a.v, b.v)); }
+};
+#else
+struct Lane4 {
+    float v[4] = {};
+    static Lane4 load(const float* p) noexcept { return {{p[0], p[1], p[2], p[3]}}; }
+    void store(float* p) const noexcept { std::memcpy(p, v, sizeof(v)); }
+    void addProduct(Lane4 a, Lane4 b) noexcept {
+        for (int k = 0; k < 4; ++k) {
+            v[k] += a.v[k] * b.v[k];
+        }
+    }
+};
+#endif
+
+// End of a row: the last cols % 8 products, then the lanes in their fixed order.
+inline float finishRow(Lane4 lo, Lane4 hi, const float* row, const float* x, uint32_t i, uint32_t cols) noexcept {
+    float lane[8];
+    lo.store(lane);
+    hi.store(lane + 4);
+    for (uint32_t k = 0; i < cols; ++i, ++k) {
+        lane[k] += row[i] * x[i];
+    }
+    return ((lane[0] + lane[4]) + (lane[2] + lane[6])) + ((lane[1] + lane[5]) + (lane[3] + lane[7]));
+}
+
+// y[o] = bias[o] + sum_i w[o * cols + i] * x[i] (bias == nullptr: no bias). y must not alias x.
+//
+// Order of the sum, part of the CPU reference (the same bits on every machine):
+//     lane[i % 8] += w[i] * x[i]   for i = 0 .. cols - 1, from 0
+//     sum = ((lane0 + lane4) + (lane2 + lane6)) + ((lane1 + lane5) + (lane3 + lane7))
+//     y   = bias + sum
+void matVec(const float* w, const float* bias, const float* x, float* y, uint32_t rows, uint32_t cols) noexcept {
+    const uint32_t cols8 = cols & ~7u;
+    uint32_t o = 0;
+    // Four rows at once: enough independent sums to fill the adders.
+    for (; o + 4u <= rows; o += 4u) {
+        const float* w0 = w + static_cast<size_t>(o) * cols;
+        const float* w1 = w0 + cols;
+        const float* w2 = w1 + cols;
+        const float* w3 = w2 + cols;
+        Lane4 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+        for (uint32_t i = 0; i < cols8; i += 8u) {
+            const Lane4 xLo = Lane4::load(x + i);
+            const Lane4 xHi = Lane4::load(x + i + 4u);
+            lo0.addProduct(Lane4::load(w0 + i), xLo);
+            hi0.addProduct(Lane4::load(w0 + i + 4u), xHi);
+            lo1.addProduct(Lane4::load(w1 + i), xLo);
+            hi1.addProduct(Lane4::load(w1 + i + 4u), xHi);
+            lo2.addProduct(Lane4::load(w2 + i), xLo);
+            hi2.addProduct(Lane4::load(w2 + i + 4u), xHi);
+            lo3.addProduct(Lane4::load(w3 + i), xLo);
+            hi3.addProduct(Lane4::load(w3 + i + 4u), xHi);
+        }
+        y[o] = finishRow(lo0, hi0, w0, x, cols8, cols);
+        y[o + 1u] = finishRow(lo1, hi1, w1, x, cols8, cols);
+        y[o + 2u] = finishRow(lo2, hi2, w2, x, cols8, cols);
+        y[o + 3u] = finishRow(lo3, hi3, w3, x, cols8, cols);
+    }
+    for (; o < rows; ++o) {
+        const float* row = w + static_cast<size_t>(o) * cols;
+        Lane4 lo, hi;
+        for (uint32_t i = 0; i < cols8; i += 8u) {
+            lo.addProduct(Lane4::load(row + i), Lane4::load(x + i));
+            hi.addProduct(Lane4::load(row + i + 4u), Lane4::load(x + i + 4u));
+        }
+        y[o] = finishRow(lo, hi, row, x, cols8, cols);
+    }
+    if (bias != nullptr) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            y[r] = bias[r] + y[r];
+        }
+    }
+}
+
 inline float sigmoidf(float x) noexcept {
     if (x >= 0.0f) {
-        const float z = std::exp(-x);
+        const float z = detail::portableExp(-x);
         return 1.0f / (1.0f + z);
     }
-    const float z = std::exp(x);
+    const float z = detail::portableExp(x);
     return z / (1.0f + z);
 }
 
@@ -65,12 +164,12 @@ float activateForward(Activation act, float x,
     case Activation::Softplus: {
         const float bx = softplusBeta * x;
         if (bx > 20.0f) return x;
-        if (bx < -20.0f) return std::exp(bx) / softplusBeta;
-        return std::log1p(std::exp(bx)) / softplusBeta;
+        if (bx < -20.0f) return detail::portableExp(bx) / softplusBeta;
+        return detail::portableLog1pExp(bx) / softplusBeta;
     }
     case Activation::SafeExp: {
         const float clamped = std::clamp(x, -10.0f, safeExpMaxLog);
-        return std::exp(clamped);
+        return detail::portableExp(clamped);
     }
     }
     return x;
@@ -103,10 +202,36 @@ float activateBackward(Activation act, float preAct, float dOut,
         if (preAct <= -10.0f || preAct >= safeExpMaxLog) {
             return 0.0f;
         }
-        return dOut * std::exp(preAct);
+        return dOut * detail::portableExp(preAct);
     }
     return dOut;
 }
+
+namespace {
+
+// post[i] = activateForward(pre[i]): the activations without a branch per value vectorize.
+// pre and post may be the same row.
+void activateRow(const MlpConfig& cfg, Activation act, const float* pre, float* post, uint32_t n) noexcept {
+    switch (act) {
+    case Activation::None:
+        if (post != pre) {
+            std::memcpy(post, pre, n * sizeof(float));
+        }
+        return;
+    case Activation::ReLU:
+        for (uint32_t i = 0; i < n; ++i) {
+            post[i] = pre[i] > 0.0f ? pre[i] : 0.0f;
+        }
+        return;
+    default:
+        for (uint32_t i = 0; i < n; ++i) {
+            post[i] = activateForward(act, pre[i], cfg.leakyReluAlpha, cfg.softplusBeta, cfg.safeExpMaxLog);
+        }
+        return;
+    }
+}
+
+} // namespace
 
 // ===========================================================================
 // CpuMlp
@@ -401,13 +526,9 @@ void CpuMlp::forwardNetwork(std::span<const float> inputs,
                     // netParams are already FP16-rounded (roundToFp16 is idempotent)
                     const float* wBase = netParams + lay.weightOffset;
                     const float* bBase = cfg_.useBias ? (netParams + lay.biasOffset) : nullptr;
+                    matVec(wBase, bBase, curIn, curOut, lay.outDim, lay.inDim);
                     for (uint32_t o = 0; o < lay.outDim; ++o) {
-                        const float* wRow = wBase + static_cast<size_t>(o) * lay.inDim;
-                        float acc = bBase ? bBase[o] : 0.0f;
-                        for (uint32_t i = 0; i < lay.inDim; ++i) {
-                            acc += wRow[i] * curIn[i];
-                        }
-                        const float pre = roundToFp16(acc);
+                        const float pre = roundToFp16(curOut[o]);
                         const float post = activateForward(lay.activation, pre,
                                                            cfg_.leakyReluAlpha, cfg_.softplusBeta, cfg_.safeExpMaxLog);
                         curOut[o] = isLast ? post : roundToFp16(post);
@@ -415,15 +536,8 @@ void CpuMlp::forwardNetwork(std::span<const float> inputs,
                 } else {
                     const float* wBase = netParams + lay.weightOffset;
                     const float* bBase = cfg_.useBias ? (netParams + lay.biasOffset) : nullptr;
-                    for (uint32_t o = 0; o < lay.outDim; ++o) {
-                        const float* wRow = wBase + static_cast<size_t>(o) * lay.inDim;
-                        float acc = bBase ? bBase[o] : 0.0f;
-                        for (uint32_t i = 0; i < lay.inDim; ++i) {
-                            acc += wRow[i] * curIn[i];
-                        }
-                        curOut[o] = activateForward(lay.activation, acc,
-                                                    cfg_.leakyReluAlpha, cfg_.softplusBeta, cfg_.safeExpMaxLog);
-                    }
+                    matVec(wBase, bBase, curIn, curOut, lay.outDim, lay.inDim);
+                    activateRow(cfg_, lay.activation, curOut, curOut, lay.outDim);
                 }
 
                 curIn = curOut;
@@ -483,16 +597,8 @@ void CpuMlp::forwardTrain(std::span<const float> inputs,
                 float* pre = cache.preActs[l].data() + static_cast<size_t>(s) * lay.outDim;
                 float* post = cache.postActs[l].data() + static_cast<size_t>(s) * lay.outDim;
 
-                for (uint32_t o = 0; o < lay.outDim; ++o) {
-                    const float* wRow = wBase + static_cast<size_t>(o) * lay.inDim;
-                    float acc = bBase ? bBase[o] : 0.0f;
-                    for (uint32_t i = 0; i < lay.inDim; ++i) {
-                        acc += wRow[i] * layerIn[i];
-                    }
-                    pre[o] = acc;
-                    post[o] = activateForward(lay.activation, acc,
-                                              cfg_.leakyReluAlpha, cfg_.softplusBeta, cfg_.safeExpMaxLog);
-                }
+                matVec(wBase, bBase, layerIn, pre, lay.outDim, lay.inDim);
+                activateRow(cfg_, lay.activation, pre, post, lay.outDim);
                 curIn = post;
             }
 

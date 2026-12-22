@@ -263,10 +263,11 @@ TEST_CASE("Frequency encoding: exact argument reduction (N4)") {
     for (float x : xs) {
         enc.forward(std::span<const float>(&x, 1), {}, out, 1);
         for (uint32_t k = 0; k < L; ++k) {
-            // Exactly the documented formula
-            const float r = frequencyPhaseTurns(x, k);
-            CHECK(out[2 * k] == std::sin(kFrequencyTwoPi * r));
-            CHECK(out[2 * k + 1] == std::cos(kFrequencyTwoPi * r));
+            // Exactly the documented formula, sin and cos rounded to the nearest float (the float
+            // functions of the C runtimes differ in the last bit)
+            const double phaseF = static_cast<double>(kFrequencyTwoPi * frequencyPhaseTurns(x, k));
+            CHECK(out[2 * k] == static_cast<float>(std::sin(phaseF)));
+            CHECK(out[2 * k + 1] == static_cast<float>(std::cos(phaseF)));
             CHECK(std::isfinite(out[2 * k]));
 
             if (std::fabs(x) < 4.0f) {
