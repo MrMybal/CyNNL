@@ -253,9 +253,30 @@ public:
 
     void forward(std::span<const float> inputs, std::span<const float> params,
                  std::span<float> outputs, uint32_t sampleCount) const override {
+        if (cfg_.periodic) {
+            forwardAs<true>(inputs, params, outputs, sampleCount);
+        } else {
+            forwardAs<false>(inputs, params, outputs, sampleCount);
+        }
+    }
+
+    void backward(std::span<const float> inputs, std::span<const float> params,
+                  std::span<const float> dOutputs, std::span<float> dParams,
+                  std::span<float> dInputs, uint32_t sampleCount) const override {
+        if (cfg_.periodic) {
+            backwardAs<true>(inputs, params, dOutputs, dParams, dInputs, sampleCount);
+        } else {
+            backwardAs<false>(inputs, params, dOutputs, dParams, dInputs, sampleCount);
+        }
+    }
+
+private:
+    // Compiled once per case: a plain grid does not pay for the wrap (10 % of the encoding).
+    template <bool periodic>
+    void forwardAs(std::span<const float> inputs, std::span<const float> params,
+                   std::span<float> outputs, uint32_t sampleCount) const {
         const uint32_t L = cfg_.numLevels;
         const uint32_t F = cfg_.featuresPerLevel;
-        const bool periodic = cfg_.periodic;
 
         parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
             for (uint32_t s = begin; s < end; ++s) {
@@ -299,12 +320,12 @@ public:
         });
     }
 
-    void backward(std::span<const float> inputs, std::span<const float> params,
-                  std::span<const float> dOutputs, std::span<float> dParams,
-                  std::span<float> dInputs, uint32_t sampleCount) const override {
+    template <bool periodic>
+    void backwardAs(std::span<const float> inputs, std::span<const float> params,
+                    std::span<const float> dOutputs, std::span<float> dParams,
+                    std::span<float> dInputs, uint32_t sampleCount) const {
         const uint32_t L = cfg_.numLevels;
         const uint32_t F = cfg_.featuresPerLevel;
-        const bool periodic = cfg_.periodic;
         const bool needParams = !dParams.empty();
         const bool needInputs = !dInputs.empty();
         if (!needParams && !needInputs) {
@@ -422,7 +443,6 @@ public:
         });
     }
 
-private:
     EncodingConfig cfg_;
     uint32_t outDim_ = 0;
     uint64_t paramCount_ = 0;
