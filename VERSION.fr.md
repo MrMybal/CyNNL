@@ -34,6 +34,15 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
   viennent plus de la bibliothèque C, dont les derniers bits diffèrent, et CyNNL est compilé avec
   `-ffp-contract=off`. Des sommes de contrôle des activations, des encodages, de l’entraînement et de
   l’inférence sont maintenant testées. Les résolutions de grille ne changent pas.
+- **O2, l’entraînement CPU ralentit beaucoup moins avec la taille de la grille** : l’optimiseur, l’EMA,
+  le contrôle des gradients finis et les remises à zéro passent par tous les fils, et Adam par 4 voies.
+  Chaque paramètre est mis à jour seul : mêmes bits, quel que soit le nombre de fils. Adam sur
+  4 millions de paramètres : 10,8 → 1,7 ms (un fil : 4,8 ms) ; un pas de 4 096 échantillons sur une
+  grille de 12,3 millions de paramètres : 83 → 34 ms (24 fils, B2 et O1 compris).
+- **Les moments trop petits pour un flottant normal sont mis à zéro** (Adam et SGD, CPU) : ceux des
+  cases de grille que plus aucun échantillon ne touche restaient pour toujours sur un tel nombre, ce
+  qui rendait le pas jusqu’à 2,6 fois plus lent. Les paramètres ne bougent pas ; seuls les moments
+  enregistrés peuvent différer, de moins de 1,2e-38.
 
 ## Changements de la 0.4.1
 

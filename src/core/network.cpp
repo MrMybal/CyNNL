@@ -4,6 +4,8 @@
 #include "cynnl/core/network.hpp"
 #include "cynnl/core/serializer.hpp"
 
+#include "parallel_ranges.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -421,7 +423,8 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
     mlp_.backwardNetwork(scratchEncoded_, mlpMaster_, scratchCache_, scratchDPred_,
                          scratchDMlp_, dEncoded, networkId, cfg_.qat);
     if (encPerNet > 0) {
-        scratchDEnc_.assign(static_cast<size_t>(encPerNet), 0.0f);
+        scratchDEnc_.resize(static_cast<size_t>(encPerNet));
+        detail::fillZero(scratchDEnc_);
         encoding_->backwardWithScratch(inputs, encSlice, scratchDEncoded_, scratchDEnc_, {}, n,
                                        scratchEncWork_);
     }

@@ -30,14 +30,14 @@ TSan builds (`CYNNL_SANITIZE=thread`) leave out both `test_alloc_count.cpp` and
 
 ## 1. Files compiled with options of their own
 
-None. `src/core/mlp.cpp` uses the SSE2 (x64) or NEON (ARM64) instructions every processor of the
+None. `src/core/lane4.hpp` uses the SSE2 (x64) or NEON (ARM64) instructions every processor of the
 platform has, without an option of its own; no C source in CyNNL itself, nothing excluded per
 platform. The only C file is third-party: `third_party/volk/volk.c` (compiled without CyNNL's
 warning flags).
 
 Every file of `src/core/` must be compiled with `-ffp-contract=off` (Clang, GCC; Cyngine does) and
 without fast-math: the bits of the CPU reference, checked by `tests/cpu/test_reference_bits.cpp`,
-depend on it. `src/core/portable_math.hpp` is private to `src/core/`.
+depend on it. `portable_math.hpp`, `lane4.hpp` and `parallel_ranges.hpp` are private to `src/core/`.
 
 ## 2. Definitions
 

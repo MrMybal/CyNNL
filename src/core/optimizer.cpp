@@ -3,12 +3,127 @@
 
 #include "cynnl/core/optimizer.hpp"
 
+#include "lane4.hpp"
+#include "parallel_ranges.hpp"
 #include "portable_math.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
+#include <limits>
 
 namespace cynnl {
+
+namespace {
+
+using detail::Lane4;
+
+// Moments below the smallest normal float become zero. Without this, the moments of a parameter
+// that receives no more gradient (grid cells no sample touches) end on a subnormal number that
+// 0.9 * m rounds back to itself: they would stay there for good, and processors handle such
+// numbers many times slower than the others. The parameters do not see the difference.
+float flushTiny(float x) noexcept {
+    return std::fabs(x) < std::numeric_limits<float>::min() ? 0.0f : x;
+}
+
+// Weight decay of an update: none, on every parameter (mask == nullptr) or where mask != 0.
+struct Decay {
+    bool enabled = false;
+    const uint8_t* mask = nullptr;
+    [[nodiscard]] bool at(size_t i) const noexcept { return enabled && (mask == nullptr || mask[i] != 0u); }
+};
+
+void sgdRange(float* __restrict p, const float* __restrict g, float* __restrict m, size_t begin, size_t end,
+              float invLossScale, float wd, float mu, float learningRate, Decay decay) noexcept {
+    for (size_t i = begin; i < end; ++i) {
+        float grad = g[i] * invLossScale;
+        if (decay.at(i)) {
+            grad += wd * p[i];
+        }
+        const float velocity = flushTiny(mu * m[i] + grad);
+        m[i] = velocity;
+        p[i] -= learningRate * velocity;
+    }
+}
+
+struct AdamConstants {
+    float invLossScale, beta1, beta2, epsilon, invBc1, invBc2, learningRate, decayFactor;
+};
+
+// Four parameters of an Adam step; factor: decayFactor, or 1 where the weights do not decay.
+struct AdamStep4 {
+    explicit AdamStep4(const AdamConstants& c) noexcept
+        : invLossScale(Lane4::all(c.invLossScale)), beta1(Lane4::all(c.beta1)), beta2(Lane4::all(c.beta2)),
+          oneMinusBeta1(Lane4::all(1.0f - c.beta1)), oneMinusBeta2(Lane4::all(1.0f - c.beta2)),
+          epsilon(Lane4::all(c.epsilon)), invBc1(Lane4::all(c.invBc1)), invBc2(Lane4::all(c.invBc2)),
+          learningRate(Lane4::all(c.learningRate)) {}
+
+    void operator()(float* p, const float* g, float* m, float* v, Lane4 factor) const noexcept {
+        const Lane4 grad = Lane4::load(g) * invLossScale;
+        Lane4 mNew = beta1 * Lane4::load(m) + oneMinusBeta1 * grad;
+        Lane4 vNew = beta2 * Lane4::load(v) + oneMinusBeta2 * (grad * grad);
+        // Tiny moments become zero, except a tiny v next to a live m: the update divides by it.
+        const Lane4 live = normalBits(mNew);
+        mNew = mNew & live;
+        vNew = vNew & (live | normalBits(vNew));
+        mNew.store(m);
+        vNew.store(v);
+        const Lane4 update = learningRate * ((mNew * invBc1) / (sqrt(vNew * invBc2) + epsilon));
+        (Lane4::load(p) * factor - update).store(p);
+    }
+
+    Lane4 invLossScale, beta1, beta2, oneMinusBeta1, oneMinusBeta2, epsilon, invBc1, invBc2, learningRate;
+};
+
+void adamRange(float* __restrict p, const float* __restrict g, float* __restrict m, float* __restrict v,
+               size_t begin, size_t end, const AdamConstants& c, Decay decay) noexcept {
+    const AdamStep4 step(c);
+    const auto factorAt = [&](size_t i, size_t count) {
+        float f[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        for (size_t k = 0; k < count; ++k) {
+            f[k] = decay.at(i + k) ? c.decayFactor : 1.0f;
+        }
+        return Lane4::load(f);
+    };
+    const Lane4 sameFactor = Lane4::all(decay.enabled ? c.decayFactor : 1.0f);
+    const bool perParameter = decay.enabled && decay.mask != nullptr;
+
+    size_t i = begin;
+    for (; i + 4u <= end; i += 4u) {
+        step(p + i, g + i, m + i, v + i, perParameter ? factorAt(i, 4u) : sameFactor);
+    }
+    if (const size_t rest = end - i; rest != 0u) {
+        float p4[4] = {}, g4[4] = {}, m4[4] = {}, v4[4] = {};
+        std::copy_n(p + i, rest, p4);
+        std::copy_n(g + i, rest, g4);
+        std::copy_n(m + i, rest, m4);
+        std::copy_n(v + i, rest, v4);
+        step(p4, g4, m4, v4, factorAt(i, rest));
+        std::copy_n(p4, rest, p + i);
+        std::copy_n(m4, rest, m + i);
+        std::copy_n(v4, rest, v + i);
+    }
+}
+
+void emaRange(float* __restrict ema, const float* __restrict master, size_t begin, size_t end,
+              float beta, float oneMinusBeta) noexcept {
+    for (size_t i = begin; i < end; ++i) {
+        ema[i] = beta * ema[i] + oneMinusBeta * master[i];
+    }
+}
+
+// Without a branch per value: a NaN or an infinity has every exponent bit set.
+bool blockFinite(const float* values, size_t count) noexcept {
+    uint32_t bad = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t magnitude = std::bit_cast<uint32_t>(values[i]) & 0x7FFFFFFFu;
+        bad |= 0x7F7FFFFFu - magnitude; // the top bit is set when magnitude > the largest float
+    }
+    return (bad >> 31u) == 0u;
+}
+
+} // namespace
 
 void OptimizerState::init(size_t paramCount, const OptimizerConfig& cfg) {
     step = 0;
@@ -23,12 +138,16 @@ void OptimizerState::init(size_t paramCount, const OptimizerConfig& cfg) {
 }
 
 bool allFinite(std::span<const float> values) noexcept {
-    for (const float v : values) {
-        if (!std::isfinite(v)) {
-            return false;
+    std::atomic<bool> finite{true};
+    detail::forEachRange(values.size(), [&](size_t begin, size_t end) {
+        constexpr size_t kBlock = 1024u;
+        for (size_t b = begin; b < end && finite.load(std::memory_order_relaxed); b += kBlock) {
+            if (!blockFinite(values.data() + b, std::min(kBlock, end - b))) {
+                finite.store(false, std::memory_order_relaxed);
+            }
         }
-    }
-    return true;
+    });
+    return finite.load(std::memory_order_relaxed);
 }
 
 void lossScaleOnOverflow(OptimizerState& state, const OptimizerConfig& cfg) noexcept {
@@ -63,48 +182,31 @@ void applyOptimizerStep(std::span<float> params,
     const float invLossScale = 1.0f / std::max(lossScale, 1e-12f);
 
     ++state.step;
-    const bool hasMask = (weightDecayMask.size() == n);
     const float wd = cfg.weightDecay;
+    const Decay decay{wd > 0.0f, weightDecayMask.size() == n ? weightDecayMask.data() : nullptr};
+    float* const p = params.data();
+    const float* const g = grads.data();
+    float* const m = state.m.data();
 
     if (cfg.type == OptimizerType::SGD) {
-        const float mu = cfg.momentum;
-        for (size_t i = 0; i < n; ++i) {
-            float g = grads[i] * invLossScale;
-            if (wd > 0.0f && (!hasMask || weightDecayMask[i] != 0u)) {
-                g += wd * params[i];
-            }
-            const float vel = mu * state.m[i] + g;
-            state.m[i] = vel;
-            params[i] -= learningRate * vel;
-        }
+        detail::forEachRange(n, [&](size_t begin, size_t end) {
+            sgdRange(p, g, m, begin, end, invLossScale, wd, cfg.momentum, learningRate, decay);
+        });
     } else {
         // Adam (with decoupled weight decay on weights matching weightDecayMask)
-        const float b1 = cfg.beta1;
-        const float b2 = cfg.beta2;
-        const float eps = cfg.epsilon;
-
-        const float biasCorr1 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(b1), state.step));
-        const float biasCorr2 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(b2), state.step));
-        const float invBc1 = 1.0f / std::max(biasCorr1, 1e-12f);
-        const float invBc2 = 1.0f / std::max(biasCorr2, 1e-12f);
-
-        for (size_t i = 0; i < n; ++i) {
-            const float g = grads[i] * invLossScale;
-            const float mNew = b1 * state.m[i] + (1.0f - b1) * g;
-            const float vNew = b2 * state.v[i] + (1.0f - b2) * (g * g);
-            state.m[i] = mNew;
-            state.v[i] = vNew;
-
-            const float mHat = mNew * invBc1;
-            const float vHat = vNew * invBc2;
-
-            float p = params[i];
-            if (wd > 0.0f && (!hasMask || weightDecayMask[i] != 0u)) {
-                p *= (1.0f - learningRate * wd);
-            }
-            p -= learningRate * (mHat / (std::sqrt(vHat) + eps));
-            params[i] = p;
-        }
+        const float biasCorr1 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(cfg.beta1), state.step));
+        const float biasCorr2 = static_cast<float>(1.0 - detail::portablePow(static_cast<double>(cfg.beta2), state.step));
+        AdamConstants c;
+        c.invLossScale = invLossScale;
+        c.beta1 = cfg.beta1;
+        c.beta2 = cfg.beta2;
+        c.epsilon = cfg.epsilon;
+        c.invBc1 = 1.0f / std::max(biasCorr1, 1e-12f);
+        c.invBc2 = 1.0f / std::max(biasCorr2, 1e-12f);
+        c.learningRate = learningRate;
+        c.decayFactor = 1.0f - learningRate * wd;
+        float* const v = state.v.data();
+        detail::forEachRange(n, [&](size_t begin, size_t end) { adamRange(p, g, m, v, begin, end, c, decay); });
     }
 }
 
@@ -143,9 +245,11 @@ void updateEma(std::span<float> emaParams,
     const float oneMinusBeta = 1.0f - beta;
 
     const size_t n = std::min(emaParams.size(), masterParams.size());
-    for (size_t i = 0; i < n; ++i) {
-        emaParams[i] = beta * emaParams[i] + oneMinusBeta * masterParams[i];
-    }
+    float* const ema = emaParams.data();
+    const float* const master = masterParams.data();
+    detail::forEachRange(n, [&](size_t begin, size_t end) {
+        emaRange(ema, master, begin, end, beta, oneMinusBeta);
+    });
 }
 
 } // namespace cynnl

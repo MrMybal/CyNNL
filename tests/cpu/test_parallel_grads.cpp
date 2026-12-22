@@ -6,11 +6,13 @@
 #include "cynnl/core/encoding.hpp"
 #include "cynnl/core/mlp.hpp"
 #include "cynnl/core/network.hpp"
+#include "cynnl/core/optimizer.hpp"
 #include "cynnl/core/thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace cynnl;
@@ -155,6 +157,78 @@ TEST_CASE("CPU training of a large hash grid gives the same bits in every run") 
     const auto first = train();
     for (int run = 0; run < 3; ++run) {
         CHECK(sameBits(train(), first));
+    }
+}
+
+TEST_CASE("Optimizer, EMA and finite check give the same bits on any number of threads") {
+    constexpr size_t n = 150001; // several ranges, the last one shorter
+    const auto start = randomVec(n, 1, -1.0f, 1.0f);
+    std::vector<uint8_t> mask(n);
+    for (size_t i = 0; i < n; ++i) mask[i] = static_cast<uint8_t>(i % 3u != 0u);
+
+    for (const OptimizerType type : {OptimizerType::Adam, OptimizerType::SGD}) {
+        for (const float weightDecay : {0.0f, 0.01f}) {
+            for (const bool masked : {false, true}) {
+                CAPTURE(static_cast<int>(type));
+                CAPTURE(weightDecay);
+                CAPTURE(masked);
+                OptimizerConfig cfg;
+                cfg.type = type;
+                cfg.weightDecay = weightDecay;
+                EmaConfig ema;
+                ema.enabled = true;
+                const auto run = [&](uint32_t threads) {
+                    ThreadCountGuard guard(threads);
+                    std::vector<float> params = start, avg = start;
+                    OptimizerState state;
+                    state.init(n, cfg);
+                    for (uint32_t step = 0; step < 3u; ++step) {
+                        const auto grads = randomVec(n, 50 + step, -10.0f, 10.0f);
+                        CHECK(stepOptimizer(params, grads, state, cfg, 0.01f,
+                                            masked ? std::span<const uint8_t>(mask) : std::span<const uint8_t>{}));
+                        updateEma(avg, params, ema, state.step);
+                    }
+                    params.insert(params.end(), avg.begin(), avg.end());
+                    params.insert(params.end(), state.m.begin(), state.m.end());
+                    params.insert(params.end(), state.v.begin(), state.v.end());
+                    return params;
+                };
+                CHECK(sameBits(run(16), run(1)));
+            }
+        }
+    }
+
+    ThreadCountGuard guard(16);
+    std::vector<float> values = start;
+    CHECK(allFinite(values));
+    for (const size_t at : {size_t{0}, size_t{70000}, n - 1}) {
+        for (const float bad : {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+            values[at] = bad;
+            CHECK_FALSE(allFinite(values));
+            values[at] = start[at];
+        }
+    }
+    CHECK(allFinite({}));
+}
+
+TEST_CASE("Moments too small for a normal float become zero, the parameters do not move") {
+    // Untouched grid cells: the first moment decays into subnormal numbers, which processors
+    // handle many times slower than the others.
+    for (const OptimizerType type : {OptimizerType::Adam, OptimizerType::SGD}) {
+        CAPTURE(static_cast<int>(type));
+        OptimizerConfig cfg;
+        cfg.type = type;
+        cfg.weightDecay = 0.0f; // with SGD it feeds the velocity
+        std::vector<float> params(64, 0.25f);
+        const std::vector<float> grads(64, 0.0f);
+        OptimizerState state;
+        state.init(params.size(), cfg);
+        for (auto& m : state.m) m = 1.2e-38f;
+        for (auto& v : state.v) v = 1e-6f;
+        applyOptimizerStep(params, grads, state, cfg, 0.01f, 1.0f);
+        CHECK(std::all_of(state.m.begin(), state.m.end(), [](float m) { return m == 0.0f; }));
+        CHECK(std::all_of(state.v.begin(), state.v.end(), [](float v) { return v > 0.9e-6f; }));
+        CHECK(std::all_of(params.begin(), params.end(), [](float p) { return p == 0.25f; }));
     }
 }
 

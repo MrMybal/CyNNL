@@ -5,6 +5,7 @@
 #include "cynnl/core/numerics.hpp"
 #include "cynnl/core/qat.hpp"
 
+#include "lane4.hpp"
 #include "portable_math.hpp"
 
 #include <algorithm>
@@ -12,46 +13,11 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#define CYNNL_LANE4_SSE2 1
-#elif (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
-#include <arm_neon.h>
-#define CYNNL_LANE4_NEON 1
-#endif
-
 namespace cynnl {
 
 namespace {
 
-// Four float lanes. Only instructions every x64 / ARM64 processor has: no compiler option of its
-// own, no run-time detection, and never a fused multiply-add, so every variant gives the same bits.
-#if defined(CYNNL_LANE4_SSE2)
-struct Lane4 {
-    __m128 v = _mm_setzero_ps();
-    static Lane4 load(const float* p) noexcept { return {_mm_loadu_ps(p)}; }
-    void store(float* p) const noexcept { _mm_storeu_ps(p, v); }
-    void addProduct(Lane4 a, Lane4 b) noexcept { v = _mm_add_ps(v, _mm_mul_ps(a.v, b.v)); }
-};
-#elif defined(CYNNL_LANE4_NEON)
-struct Lane4 {
-    float32x4_t v = vdupq_n_f32(0.0f);
-    static Lane4 load(const float* p) noexcept { return {vld1q_f32(p)}; }
-    void store(float* p) const noexcept { vst1q_f32(p, v); }
-    void addProduct(Lane4 a, Lane4 b) noexcept { v = vaddq_f32(v, vmulq_f32(a.v, b.v)); }
-};
-#else
-struct Lane4 {
-    float v[4] = {};
-    static Lane4 load(const float* p) noexcept { return {{p[0], p[1], p[2], p[3]}}; }
-    void store(float* p) const noexcept { std::memcpy(p, v, sizeof(v)); }
-    void addProduct(Lane4 a, Lane4 b) noexcept {
-        for (int k = 0; k < 4; ++k) {
-            v[k] += a.v[k] * b.v[k];
-        }
-    }
-};
-#endif
+using detail::Lane4;
 
 // End of a row: the last cols % 8 products, then the lanes in their fixed order.
 inline float finishRow(Lane4 lo, Lane4 hi, const float* row, const float* x, uint32_t i, uint32_t cols) noexcept {

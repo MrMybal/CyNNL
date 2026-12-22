@@ -31,6 +31,9 @@ struct OptimizerState {
 // (all parameters if the mask is empty or of a different size).
 // Returns false if gradients contained NaN/Inf: the step is skipped (no parameter, moment or
 // step-count change) and, with dynamicLossScale, the loss scale backs off.
+// Large arrays are split over the threads of parallelFor (executor.hpp); each parameter is updated on
+// its own, so the bits do not depend on the thread count. Moments below the smallest normal float
+// are stored as zero.
 // Equivalent to: allFinite ? (applyOptimizerStep + lossScaleOnGoodStep) : lossScaleOnOverflow.
 bool stepOptimizer(std::span<float> params,
                    std::span<const float> grads,

@@ -30,6 +30,14 @@ Corrections of the audit of 2026-12-22. No API or file format change.
 - **CPU results are the same on Windows and Linux**: `exp`, `sin`, `cos` and `pow` no longer come
   from the C runtime, whose last bits differ, and CyNNL is compiled with `-ffp-contract=off`. Checksums
   of activations, encodings, training and inference are now tested. Grid resolutions do not change.
+- **O2, CPU training no longer slows down with the size of the grid as much**: the optimizer, the EMA,
+  the check for finite gradients and the zero fills run on every thread, and Adam over 4 lanes. A
+  parameter is updated on its own: same bits, whatever the thread count. Adam on 4 million parameters:
+  10.8 → 1.7 ms (1 thread: 4.8 ms); a step of 4 096 samples on a grid of 12.3 million parameters:
+  83 → 34 ms (24 threads, B2 and O1 included).
+- **Moments too small for a normal float are set to zero** (Adam and SGD, CPU): the moments of grid
+  cells no sample touches any more used to stay on such a number for good, which made the step up to
+  2.6 times slower. The parameters do not move; only the saved moments can differ, by less than 1.2e-38.
 
 ## Changes in 0.4.1
 

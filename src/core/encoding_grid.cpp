@@ -54,8 +54,13 @@ public:
         }
         perWorker_ = total;
         if (perWorker_ > 0u) {
-            buffers_.assign(static_cast<size_t>(perWorker_ * workers_), 0.0f);
+            buffers_.reset(new float[static_cast<size_t>(perWorker_ * workers_)]);
         }
+    }
+
+    // Called by each chunk before it adds anything: clears its private buffer.
+    void beginWorker(uint32_t worker) noexcept {
+        std::fill_n(buffers_.get() + static_cast<size_t>(worker * perWorker_), static_cast<size_t>(perWorker_), 0.0f);
     }
 
     // Destination of level l's gradients for a worker; nullptr: left to addLargeLevels().
@@ -66,7 +71,7 @@ public:
         if (workers_ > 1u) {
             return bufOffset_[l] == kNoGradBuffer
                 ? nullptr
-                : buffers_.data() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
+                : buffers_.get() + static_cast<size_t>(worker * perWorker_ + bufOffset_[l]);
         }
         return dParams_.data() + levels_[l].paramOffset;
     }
@@ -82,7 +87,7 @@ public:
             }
             const uint32_t count = levels_[l].entryCount * F_;
             float* dst = dParams_.data() + levels_[l].paramOffset;
-            const float* src = buffers_.data() + bufOffset_[l];
+            const float* src = buffers_.get() + bufOffset_[l];
             parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
                 for (uint32_t i = begin; i < end; ++i) {
                     float acc = dst[i];
@@ -203,7 +208,7 @@ private:
     std::vector<uint64_t> bufOffset_;
     std::vector<uint32_t> largeLevels_;
     uint64_t perWorker_ = 0;
-    std::vector<float> buffers_;
+    std::unique_ptr<float[]> buffers_; // perWorker_ floats per worker, cleared by beginWorker()
 };
 
 // ===========================================================================
@@ -306,6 +311,7 @@ public:
         GridGradAccumulator acc(levels_, F, workers, dParams);
 
         const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
+            acc.beginWorker(worker);
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
@@ -541,6 +547,7 @@ public:
         GridGradAccumulator acc(levels_, F, workers, dParams);
 
         const uint32_t used = parallelForWorkers(sampleCount, workers, [&](uint32_t begin, uint32_t end, uint32_t worker) {
+            acc.beginWorker(worker);
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 3u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
