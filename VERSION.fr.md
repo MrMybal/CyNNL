@@ -43,6 +43,10 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
   cases de grille que plus aucun échantillon ne touche restaient pour toujours sur un tel nombre, ce
   qui rendait le pas jusqu’à 2,6 fois plus lent. Les paramètres ne bougent pas ; seuls les moments
   enregistrés peuvent différer, de moins de 1,2e-38.
+- **B3, la décroissance des poids ne touche plus les grilles sur CPU** : `OptimizerConfig::weightDecay` ne
+  s’applique qu’aux poids du MLP, comme toujours sur GPU. Avec Adam et les valeurs par défaut (1e-6 × 1e-2),
+  elle n’avait aucun effet ; avec 1e-2, une valeur de grille qu’aucun échantillon ne touche perdait 10 %
+  en 1 000 pas.
 
 ## Changements de la 0.4.1
 

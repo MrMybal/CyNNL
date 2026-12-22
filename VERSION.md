@@ -38,6 +38,9 @@ Corrections of the audit of 2026-12-22. No API or file format change.
 - **Moments too small for a normal float are set to zero** (Adam and SGD, CPU): the moments of grid
   cells no sample touches any more used to stay on such a number for good, which made the step up to
   2.6 times slower. The parameters do not move; only the saved moments can differ, by less than 1.2e-38.
+- **B3, weight decay no longer touches the grids on the CPU**: `OptimizerConfig::weightDecay` applies to
+  the MLP weights only, as it always did on the GPU. With Adam and the default values (1e-6 × 1e-2) it had
+  no effect; with 1e-2, a grid value no sample touches lost 10 % in 1 000 steps.
 
 ## Changes in 0.4.1
 

@@ -130,7 +130,7 @@ struct OptimizerConfig {
     float beta2 = 0.99f;
     float epsilon = 1e-15f;
     float momentum = 0.9f;
-    float weightDecay = 1e-6f;
+    float weightDecay = 1e-6f; // MLP weights only: never the biases nor the encoding parameters (grids)
     float lossScale = 128.0f;
     bool dynamicLossScale = false;
 };

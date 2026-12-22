@@ -441,7 +441,10 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
         applyOptimizerStep(mlpParams, scratchDMlp_, mlpState, cfg_.optimizer,
                            cfg_.optimizer.learningRate, lossScale, mlp_.weightDecayMask());
         if (encPerNet > 0) {
-            applyOptimizerStep(encSlice, scratchDEnc_, encState, cfg_.optimizer,
+            // Grids never decay (as on the GPU): decay would erase the cells no sample touches.
+            OptimizerConfig encOptimizer = cfg_.optimizer;
+            encOptimizer.weightDecay = 0.0f;
+            applyOptimizerStep(encSlice, scratchDEnc_, encState, encOptimizer,
                                cfg_.optimizer.encodingLearningRate, lossScale);
         }
         lossScaleOnGoodStep(mlpState, cfg_.optimizer);

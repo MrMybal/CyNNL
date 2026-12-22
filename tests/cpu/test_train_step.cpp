@@ -5,6 +5,7 @@
 
 #include "cynnl/core/network.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -197,4 +198,28 @@ TEST_CASE("Non-finite gradients skip the whole step and back off the shared loss
     CHECK(net.mlpOptimStates()[0].step == mlpStep + 1);
     CHECK(net.encOptimStates()[0].step == encStep + 1);
     CHECK(net.encOptimStates()[0].goodStepsSinceOverflow == net.mlpOptimStates()[0].goodStepsSinceOverflow);
+}
+
+TEST_CASE("Weight decay never touches the grids, only the MLP weights") {
+    for (const OptimizerType type : {OptimizerType::Adam, OptimizerType::SGD}) {
+        CAPTURE(static_cast<int>(type));
+        NetworkConfig cfg = trainConfig(1, false);
+        cfg.optimizer.type = type;
+        cfg.optimizer.weightDecay = 1e-2f;
+        auto res = CpuNetwork::create(cfg);
+        REQUIRE(res.ok());
+        auto& net = res.value();
+        for (auto& p : net.encMasterParams()) p = 0.5f;
+        const auto mlp = net.mlpMasterParams();
+
+        const uint32_t n = 64;
+        const Batch b = makeBatch(n, 5);
+        const std::vector<float> zero(static_cast<size_t>(n) * 3, 0.0f);
+        for (int step = 0; step < 50; ++step) {
+            REQUIRE(net.trainStepFromOutputGrad(b.in, zero, n, 0, 1.0f).ok());
+        }
+        CHECK(std::all_of(net.encMasterParams().begin(), net.encMasterParams().end(),
+                          [](float p) { return p == 0.5f; }));
+        CHECK_FALSE(sameBits(mlp, net.mlpMasterParams()));
+    }
 }
