@@ -207,9 +207,11 @@ TEST_CASE("v0.2 fixture (written by the 0.2 serializer) still loads bit-exactly"
     const auto fixture = readAll(dir / "v02_fixture.cynnl");
     REQUIRE(fixture.size() > sizeof(CynnlFileHeader));
     const auto inputs = readPodFile<float>(dir / "v02_fixture_inputs.bin");
-    const auto expected = readPodFile<float>(dir / "v02_fixture_outputs.bin");
+    const auto expected = readPodFile<float>(dir / "v02_fixture_outputs_v042.bin");
+    const auto expected02 = readPodFile<float>(dir / "v02_fixture_outputs.bin");
     REQUIRE(inputs.size() == 16u * 7u);
     REQUIRE(expected.size() == 16u * 3u);
+    REQUIRE(expected02.size() == expected.size());
 
     auto loadedRes = deserializeNetwork(fixture);
     INFO(loadedRes.status().message);
@@ -220,6 +222,10 @@ TEST_CASE("v0.2 fixture (written by the 0.2 serializer) still loads bit-exactly"
     std::vector<float> out(16 * 3);
     net.infer(inputs, out, 16, true, CpuPrecisionMode::Fp32, 1);
     CHECK(out == expected);
+    // 0.4.2 changed the order of the matrix-vector sums: 0.2's own outputs are 1 ulp away at most.
+    for (size_t i = 0; i < out.size(); ++i) {
+        CHECK(std::fabs(out[i] - expected02[i]) <= 1.2e-7f * std::fabs(expected02[i]));
+    }
 
     // The current writer reproduces the 0.2 image byte for byte.
     auto again = serializeNetwork(net, SaveFlags::FullWithOptim);
