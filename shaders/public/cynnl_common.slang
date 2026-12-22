@@ -22,6 +22,16 @@ public float cynnlSanitizeInput(float x) {
     return isfinite(x) ? x : 0.0;
 }
 
+// Inputs of the encodings that multiply them, bounded so that no product overflows
+// (cynnl::triangleWaveInput: 2^24, from which every float is an integer; cynnl::sphericalHarmonicsInput:
+// 2^40, only without normalization).
+public float cynnlTriangleWaveInput(float x) {
+    return clamp(cynnlSanitizeInput(x), -16777216.0, 16777216.0);
+}
+public float3 cynnlSphericalHarmonicsInput(float3 v) {
+    return clamp(v, -1099511627776.0, 1099511627776.0);
+}
+
 // Frequency encoding, exact argument reduction (cynnl::frequencyReduceTurns): for octave k,
 // t = x * 2^(k-1), r = |t| < 2^24 ? t - floor(t) : 0, phase = CYNNL_FREQ_TWO_PI * r.
 public static const float CYNNL_FREQ_TWO_PI = 6.28318530717958647692;

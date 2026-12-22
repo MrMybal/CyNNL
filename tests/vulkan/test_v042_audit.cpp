@@ -11,11 +11,47 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <vector>
 
 using namespace cynnl;
 using namespace cynnl::vk;
 using namespace cynnl::vk::test;
+
+namespace {
+
+// The floating-point inference paths of the test device.
+std::vector<ExecutionBackend> inferBackends(const VkTestHarness& h) {
+    std::vector<ExecutionBackend> out = {ExecutionBackend::GpuFp16};
+    if (h.ctx().capabilities().canUseCoopMat16x16x16) out.push_back(ExecutionBackend::GpuCoopMat);
+    if (h.ctx().capabilities().supportsCoopVec) out.push_back(ExecutionBackend::GpuCoopVec);
+    return out;
+}
+
+// Outputs of `cpu` for `inputs` on one GPU path (master weights of network networkId).
+std::vector<float> gpuInfer(VkTestHarness& h, const CpuNetwork& cpu, const std::vector<float>& inputs,
+                            ExecutionBackend backend, bool fused, uint32_t networkId = 0) {
+    const uint32_t n = static_cast<uint32_t>(inputs.size() / cpu.inputDim());
+    VkNetworkCreateInfo info{cpu.config(), n, backend, ExecutionBackend::Auto, false};
+    info.enableFusedInference = fused;
+    auto res = VkNetwork::create(h.ctx(), info);
+    REQUIRE(res.ok());
+    auto& net = res.value();
+    REQUIRE(net.activeInferBackend() == backend);
+    REQUIRE(net.uploadFromCpu(h.queue(), h.commandPool(), cpu).ok());
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    std::vector<float> out(static_cast<size_t>(n) * cpu.outputDim());
+    auto outBuf = h.makeEmptyHostStorageBuffer(out.size() * sizeof(float));
+    Status recorded;
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        recorded = net.recordInfer(cmd, inBuf.slice(), outBuf.slice(), n, false, networkId);
+    }).ok());
+    REQUIRE(recorded.ok());
+    REQUIRE(outBuf.downloadHost(out.data(), out.size() * sizeof(float)).ok());
+    return out;
+}
+
+} // namespace
 
 TEST_CASE("B5: a huge finite gradient skips the GPU step, like on the CPU") {
     auto& h = VkTestHarness::shared();
@@ -72,4 +108,68 @@ TEST_CASE("B5: a huge finite gradient skips the GPU step, like on the CPU") {
     const CpuNetwork next = step(normalBuf, normal);
     CHECK(next.mlpOptimStates()[0].step == 2u);
     CHECK(next.mlpMasterParams() != first.mlpMasterParams());
+}
+
+TEST_CASE("B7: huge finite inputs give the CPU's finite encodings on every GPU path") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    const float huge[] = {1e7f, 3e13f, 1e20f, 3e38f, -3e38f};
+    std::vector<float> inputs;
+    for (const float x : huge) inputs.insert(inputs.end(), {x, -0.5f * x, 0.25f * x});
+    constexpr uint32_t N = 5;
+
+    // The encodings themselves
+    for (const auto& enc : {EncodingConfig::makeTriangleWave(3, 32, false), EncodingConfig::makeFrequency(3, 8, false),
+                            EncodingConfig::makeOneBlob(3, 16), EncodingConfig::makeSphericalHarmonics(4, false),
+                            EncodingConfig::makeSphericalHarmonics(4, true)}) {
+        CAPTURE(static_cast<int>(enc.type));
+        NetworkConfig cfg;
+        cfg.encoding = enc;
+        cfg.mlp.hiddenWidth = 16;
+        cfg.mlp.hiddenLayers = 1;
+        cfg.mlp.outputDim = 1;
+        auto cpuRes = CpuNetwork::create(cfg);
+        REQUIRE(cpuRes.ok());
+        const auto& cpu = cpuRes.value();
+        std::vector<float> expected(static_cast<size_t>(N) * cpu.encodedDim());
+        cpu.encoding().forward(inputs, {}, expected, N);
+
+        VkNetworkCreateInfo info{cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::Auto, false};
+        auto vkRes = VkNetwork::create(h.ctx(), info);
+        REQUIRE(vkRes.ok());
+        auto inBuf = h.makeHostStorageBuffer(inputs);
+        auto outBuf = h.makeEmptyHostStorageBuffer(expected.size() * sizeof(float));
+        REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+            vkRes.value().recordEncode(cmd, inBuf.slice(), outBuf.slice(), N, false, 0);
+        }).ok());
+        std::vector<float> encoded(expected.size());
+        REQUIRE(outBuf.downloadHost(encoded.data(), encoded.size() * sizeof(float)).ok());
+        size_t wrong = 0;
+        for (size_t i = 0; i < encoded.size(); ++i) {
+            const float tolerance = 1e-4f * std::max(1.0f, std::fabs(expected[i]));
+            wrong += std::isfinite(encoded[i]) && std::fabs(encoded[i] - expected[i]) <= tolerance ? 0u : 1u;
+        }
+        CHECK(wrong == 0u);
+    }
+
+    // Whole networks: the fused kernels have an encoder of their own
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeTriangleWave(3, 8, false);
+    cfg.mlp.hiddenWidth = 32;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 3;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    std::vector<float> expected(N * 3);
+    cpuRes.value().infer(inputs, expected, N, false);
+    for (const ExecutionBackend backend : inferBackends(h)) {
+        for (const bool fused : {true, false}) {
+            CAPTURE(std::string(executionBackendName(backend)));
+            CAPTURE(fused);
+            const auto out = gpuInfer(h, cpuRes.value(), inputs, backend, fused);
+            for (size_t i = 0; i < out.size(); ++i) {
+                CHECK(out[i] == doctest::Approx(expected[i]).epsilon(5e-2));
+            }
+        }
+    }
 }

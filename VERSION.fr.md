@@ -65,6 +65,11 @@ chargent comme avant.
   (`InvalidArgument`) : un entraînement qui a divergé ne remplace plus le dernier bon fichier. Le format ne
   change pas ; un fichier valide se charge comme avant. Sans poids FP32, les poids FP16 au-delà de 65 504
   sont refusés.
+- **B7, les entrées énormes ne donnent plus de NaN** : l’onde triangulaire multiplie son entrée par 2^k,
+  ce qui débordait (3e38 : 7 sorties sur 8 en NaN) ; son entrée est maintenant bornée à ±2^24, au-delà de
+  quoi tout flottant est un entier, de phase nulle : aucun résultat fini ne change. Les harmoniques
+  sphériques sans normalisation avaient le même défaut dès 3e13 environ ; leur entrée, censée être un
+  vecteur unitaire, est bornée à ±2^40. CPU et shaders.
 
 ## Changements de la 0.4.1
 

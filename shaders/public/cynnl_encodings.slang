@@ -94,7 +94,7 @@ public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEnc
             }
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = cynnlSanitizeInput(inVec[inBase + d]);
+            float x = cynnlTriangleWaveInput(inVec[inBase + d]);
             float scale = 1.0;
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                 float p = x * scale;
@@ -133,6 +133,9 @@ public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEnc
             x *= invLen;
             y *= invLen;
             z *= invLen;
+        } else {
+            float3 v = cynnlSphericalHarmonicsInput(float3(x, y, z));
+            x = v.x; y = v.y; z = v.z;
         }
         uint L = sl.numLevelsOrFreqs;
         outVec[outBase + 0u] = 0.28209479177387814;
@@ -570,7 +573,7 @@ public void cynnlEncodeSliceFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, 
             for (uint d = 0u; d < sl.inputDim; ++d) outVec[o++] = cynnlSanitizeInput(inVec[inBase + d]);
         }
         for (uint d = 0u; d < sl.inputDim; ++d) {
-            float x = cynnlSanitizeInput(inVec[inBase + d]);
+            float x = cynnlTriangleWaveInput(inVec[inBase + d]);
             float scale = 1.0;
             for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                 float p = x * scale;
@@ -607,6 +610,9 @@ public void cynnlEncodeSliceFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, 
             float len = sqrt(x * x + y * y + z * z);
             float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
             x *= invLen; y *= invLen; z *= invLen;
+        } else {
+            float3 v = cynnlSphericalHarmonicsInput(float3(x, y, z));
+            x = v.x; y = v.y; z = v.z;
         }
         uint L = sl.numLevelsOrFreqs;
         outVec[outBase + 0u] = 0.28209479177387814;

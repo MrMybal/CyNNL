@@ -202,7 +202,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = sanitizeInput(in[d]);
+                    const float x = triangleWaveInput(in[d]);
                     float scale = 1.0f;
                     for (uint32_t k = 0; k < L; ++k) {
                         const float p = x * scale;
@@ -241,7 +241,7 @@ public:
                     }
                 }
                 for (uint32_t d = 0; d < inD; ++d) {
-                    const float x = sanitizeInput(in[d]);
+                    const float x = triangleWaveInput(in[d]);
                     float scale = 1.0f;
                     float acc = dIn[d];
                     for (uint32_t k = 0; k < L; ++k) {
@@ -377,6 +377,10 @@ public:
                     x *= invLen;
                     y *= invLen;
                     z *= invLen;
+                } else {
+                    x = sphericalHarmonicsInput(x);
+                    y = sphericalHarmonicsInput(y);
+                    z = sphericalHarmonicsInput(z);
                 }
 
                 // L >= 1 (band 0)
@@ -440,6 +444,10 @@ public:
                     x *= invLen;
                     y *= invLen;
                     z *= invLen;
+                } else {
+                    x = sphericalHarmonicsInput(x);
+                    y = sphericalHarmonicsInput(y);
+                    z = sphericalHarmonicsInput(z);
                 }
 
                 // Band 1 derivatives

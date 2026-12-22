@@ -86,7 +86,7 @@ public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
                 }
             }
             for (uint d = 0u; d < sl.inputDim; ++d) {
-                float x = cynnlSanitizeInput(gInputs[inBase + d]);
+                float x = cynnlTriangleWaveInput(gInputs[inBase + d]);
                 float scale = 1.0;
                 for (uint k = 0u; k < sl.numLevelsOrFreqs; ++k) {
                     float p = x * scale;
@@ -123,6 +123,9 @@ public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
                 float len = sqrt(x * x + y * y + z * z);
                 float invLen = (len > 1e-8) ? (1.0 / len) : 0.0;
                 x *= invLen; y *= invLen; z *= invLen;
+            } else {
+                float3 v = cynnlSphericalHarmonicsInput(float3(x, y, z));
+                x = v.x; y = v.y; z = v.z;
             }
             uint L = sl.numLevelsOrFreqs;
             gEncodedOut[outBase + 0u] = 0.28209479177387814;

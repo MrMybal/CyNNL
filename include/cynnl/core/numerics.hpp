@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -67,6 +68,24 @@ inline constexpr float kFrequencyPi = 3.14159265358979323846f;
 // Returns r = frac(x * 2^(k-1)) in [0, 1) per the rule above (k <= 16 per validation).
 [[nodiscard]] inline float frequencyPhaseTurns(float x, uint32_t k) noexcept {
     return frequencyReduceTurns(std::ldexp(x, static_cast<int>(k) - 1));
+}
+
+// ---------------------------------------------------------------------------
+// Encodings that multiply their input: the input is bounded so that no product overflows
+// ---------------------------------------------------------------------------
+// Triangle wave: x * 2^k. From 2^24 on every float is an integer, whose phase is 0 in every octave:
+// the bound changes no finite result.
+inline constexpr float kTriangleWaveMaxInput = 16777216.0f; // 2^24
+
+// Spherical harmonics without normalization: cubes of the input. Meant for unit vectors.
+inline constexpr float kSphericalHarmonicsMaxInput = 1099511627776.0f; // 2^40
+
+[[nodiscard]] inline float triangleWaveInput(float x) noexcept {
+    return std::clamp(sanitizeInput(x), -kTriangleWaveMaxInput, kTriangleWaveMaxInput);
+}
+
+[[nodiscard]] inline float sphericalHarmonicsInput(float x) noexcept {
+    return std::clamp(sanitizeInput(x), -kSphericalHarmonicsMaxInput, kSphericalHarmonicsMaxInput);
 }
 
 } // namespace cynnl

@@ -56,6 +56,10 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
   (`InvalidFormat`, with the name of the section). Saving such a network is refused as well
   (`InvalidArgument`), so a training that diverged no longer replaces the last good file. The format does
   not change; a valid file loads as before. Without FP32 weights, FP16 weights beyond 65 504 are refused.
+- **B7, huge inputs no longer give NaN**: the triangle wave multiplies its input by 2^k, which overflowed
+  (3e38: 7 outputs of 8 were NaN); its input is now bounded to ±2^24, from which every float is an integer
+  whose phase is 0, so no finite result changes. Spherical harmonics without normalization had the same
+  defect from about 3e13; their input, meant to be a unit vector, is bounded to ±2^40. CPU and shaders.
 
 ## Changes in 0.4.1
 

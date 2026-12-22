@@ -91,6 +91,45 @@ TEST_CASE("Non-finite encoding inputs are sanitized to 0 for every encoding") {
     }
 }
 
+TEST_CASE("Huge finite encoding inputs give finite outputs and gradients") {
+    const std::vector<EncodingConfig> configs = {
+        EncodingConfig::makeFrequency(3, 16, false),
+        EncodingConfig::makeTriangleWave(3, 8, false),
+        EncodingConfig::makeTriangleWave(3, 32, true),
+        EncodingConfig::makeOneBlob(3, 16),
+        EncodingConfig::makeSphericalHarmonics(4, true),
+        EncodingConfig::makeSphericalHarmonics(4, false),
+        EncodingConfig::makeGrid2D(4, 2, 4, 1.5f),
+        EncodingConfig::makeHashGrid3D(5, 2, 4, 1.7f, 8),
+    };
+    for (const auto& cfg : configs) {
+        auto encRes = createEncoding(cfg);
+        REQUIRE(encRes.ok());
+        const auto& enc = *encRes.value();
+        std::vector<float> params(static_cast<size_t>(enc.paramCount()), 0.25f);
+        INFO("encoding type " << static_cast<int>(cfg.type));
+        for (const float huge : {1e7f, 3e13f, 1e20f, 3e38f, -3e38f}) {
+            CAPTURE(huge);
+            const std::vector<float> in = {huge, -0.5f * huge, 0.25f * huge};
+            std::vector<float> out(enc.outputDim()), dOut(enc.outputDim(), 1e-3f), dIn(3, 0.0f);
+            enc.forward({in.data(), enc.inputDim()}, params, out, 1);
+            CHECK(allFinite(out));
+            enc.backward({in.data(), enc.inputDim()}, params, dOut, {}, {dIn.data(), enc.inputDim()}, 1);
+            CHECK(allFinite(dIn));
+        }
+    }
+
+    // Triangle wave: the phase of every float from 2^24 on is 0, as it is just below.
+    auto wave = createEncoding(EncodingConfig::makeTriangleWave(1, 4, false));
+    REQUIRE(wave.ok());
+    for (const float x : {16777216.0f, 16777218.0f, 1e12f, -1e12f, 3e38f}) {
+        const std::vector<float> in = {x};
+        std::vector<float> out(4);
+        wave.value()->forward(in, {}, out, 1);
+        CHECK(out == std::vector<float>(4, -1.0f));
+    }
+}
+
 TEST_CASE("quantizeToInt8: NaN -> 0, round half away from zero, clamp to +/-127") {
     CHECK(quantizeToInt8(kNaN) == 0);
     CHECK(quantizeToInt8(-kNaN) == 0);
