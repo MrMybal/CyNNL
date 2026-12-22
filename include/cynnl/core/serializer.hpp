@@ -68,8 +68,11 @@ static_assert(sizeof(CynnlSectionEntry) == 32, "CynnlSectionEntry must be 32 byt
 // any allocation (allocation size is bounded by the input size).
 [[nodiscard]] Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes);
 
-// Atomic save: writes "<path>.tmp", closes and checks the stream, then renames it over
-// `path` (an existing file is replaced). On failure the target is left untouched.
+// Atomic save: writes a temporary file of its own beside `path` ("<path>.<unique>.tmp"), closes
+// and checks the stream, then renames it over `path` (an existing file is replaced). `path` is
+// never deleted: on failure the previous file is left untouched and the temporary file is removed.
+// Concurrent saves to one path are safe (the last rename wins). On Windows a file held by another
+// program is tried again for about half a second before the call returns IoError.
 [[nodiscard]] Status saveNetworkToFile(const CpuNetwork& network,
                                        const std::filesystem::path& path,
                                        SaveFlags flags = SaveFlags::Default);

@@ -6,6 +6,19 @@ Cet état des sources utilise la version **0.4.1** déclarée par CMake et expos
 
 La 0.4.0 prépare CyNNL pour un moteur qui compile ses sources et possède le GPU : Cyngine et son moteur de rendu Cyveyl 2.3.0 (fiche de passation « Bibliothèques neuronales »). La plupart des changements sont additifs ; ce qui peut casser une construction 0.3 est listé dans [Ruptures](#ruptures) et dans le [guide de migration](docs/migration-0.4.fr.md). Les notes des versions précédentes sont dans l’historique git.
 
+## Depuis la 0.4.1 (pas encore publié)
+
+Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de fichier.
+
+- **B1, une sauvegarde qui échoue n’efface plus le fichier précédent** : `saveNetworkToFile` /
+  `CpuNetwork::save` supprimait la cible quand le renommage échouait, puis réessayait ; si le second
+  essai échouait aussi, le modèle précédent était perdu. La cible n’est plus que remplacée, en une
+  seule étape. Le fichier temporaire a un nom propre à chaque sauvegarde (`<chemin>.<unique>.tmp`, et
+  non plus `<chemin>.tmp`) : des sauvegardes simultanées vers un même chemin ne se gênent plus. Sous
+  Windows, un fichier tenu par un autre programme est réessayé pendant une demi-seconde environ
+  avant de rendre `IoError`. Sous Windows, une cible en lecture seule est maintenant laissée telle
+  quelle (`IoError`) ; elle était effacée puis réécrite.
+
 ## Changements de la 0.4.1
 
 Demandés par Cyngine (fiche du 2026-12-13 et partie A de l’addenda pour CyNNL 0.4). Additifs : rien

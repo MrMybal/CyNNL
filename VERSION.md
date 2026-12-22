@@ -6,6 +6,18 @@ This source snapshot uses **0.4.1**, as declared by CMake and exposed by the gen
 
 0.4.0 prepares CyNNL for an engine that compiles its sources and owns the GPU: Cyngine and its renderer Cyveyl 2.3.0 (handoff sheet "Neural libraries"). Most changes are additive; what can break a 0.3 build is listed under [Breaking changes](#breaking-changes) and in the [migration guide](docs/migration-0.4.md). Notes of earlier versions are in the git history.
 
+## Since 0.4.1 (not released yet)
+
+Corrections of the audit of 2026-12-22. No API or file format change.
+
+- **B1, a failed save no longer deletes the previous file**: `saveNetworkToFile` / `CpuNetwork::save`
+  deleted the target when the rename failed, then tried again; when that failed too, the previous
+  model was lost. The target is now only ever replaced in one step. The temporary file has a name of
+  its own for every save (`<path>.<unique>.tmp`, it was `<path>.tmp`), so concurrent saves to one
+  path no longer disturb each other. On Windows a file held by another program is tried again for
+  about half a second before `IoError` is returned. A read-only target on Windows is now left alone
+  (`IoError`); it used to be deleted and written again.
+
 ## Changes in 0.4.1
 
 Asked by Cyngine (handoff of 2026-12-13 and part A of the addenda for CyNNL 0.4). Additive: nothing

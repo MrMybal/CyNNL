@@ -8,11 +8,16 @@
 
 #include "cynnl_file_patch.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 using namespace cynnl;
@@ -40,6 +45,25 @@ std::vector<T> readPodFile(const std::filesystem::path& p) {
     std::memcpy(out.data(), raw.data(), out.size() * sizeof(T));
     return out;
 }
+
+// Fresh directory under the system's temporary directory, removed with its content.
+struct ScratchDir {
+    std::filesystem::path path;
+    explicit ScratchDir(const char* name) : path(std::filesystem::temp_directory_path() / name) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path);
+    }
+    ~ScratchDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    [[nodiscard]] size_t entryCount() const {
+        size_t n = 0;
+        for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(path)) ++n;
+        return n;
+    }
+};
 
 // Same topology as the checked-in 0.2 fixture (tests/cpu/data/v02_fixture.cynnl).
 NetworkConfig fixtureLikeConfig() {
@@ -376,15 +400,13 @@ TEST_CASE("save rejects flag combinations that cannot be reloaded; save is atomi
     CHECK_FALSE(serializeNetwork(net, static_cast<SaveFlags>(1u << 12) | SaveFlags::Default).ok());
     CHECK(serializeNetwork(net, SaveFlags::Fp32Weights | SaveFlags::EncodingParams).ok());
 
-    const auto dir = std::filesystem::temp_directory_path() / "cynnl_atomic_save_test";
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir);
+    const ScratchDir scratch("cynnl_atomic_save_test");
+    const auto& dir = scratch.path;
     const auto path = dir / "net.cynnl";
 
     REQUIRE(saveNetworkToFile(net, path).ok());
     REQUIRE(saveNetworkToFile(net, path, SaveFlags::FullWithOptim).ok()); // overwrite existing
-    CHECK_FALSE(std::filesystem::exists(dir / "net.cynnl.tmp"));
+    CHECK(scratch.entryCount() == 1u); // no temporary file left
     auto loaded = loadNetworkFromFile(path);
     REQUIRE(loaded.ok());
     CHECK(loaded.value().mlpOptimStates().size() == 2u);
@@ -400,5 +422,74 @@ TEST_CASE("save rejects flag combinations that cannot be reloaded; save is atomi
     CHECK(loadNetworkFromFile(path).ok());
 
     CHECK(loadNetworkFromFile(dir / "does_not_exist.cynnl").status().code == StatusCode::IoError);
-    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("A save that cannot replace its target never deletes it") {
+    auto netRes = CpuNetwork::create(fixtureLikeConfig());
+    REQUIRE(netRes.ok());
+    const auto& net = netRes.value();
+    const ScratchDir scratch("cynnl_failed_save_test");
+    const auto path = scratch.path / "net.cynnl";
+
+    SUBCASE("the target cannot be replaced: an (empty) directory") {
+        std::filesystem::create_directory(path);
+        CHECK(saveNetworkToFile(net, path).code == StatusCode::IoError);
+        CHECK(std::filesystem::is_directory(path));
+        CHECK(scratch.entryCount() == 1u); // no temporary file left
+    }
+    SUBCASE("another program holds <path>.tmp") {
+        // On Windows a std::ifstream shares its file for reading and writing, not for renaming:
+        // what an antivirus or a backup does.
+        REQUIRE(saveNetworkToFile(net, path).ok());
+        const auto tmpPath = scratch.path / "net.cynnl.tmp";
+        std::ofstream(tmpPath, std::ios::binary).put('x');
+        std::ifstream holder(tmpPath, std::ios::binary);
+        REQUIRE(holder.is_open());
+        CHECK(saveNetworkToFile(net, path).ok());
+        CHECK(loadNetworkFromFile(path).ok());
+    }
+#ifdef _WIN32
+    SUBCASE("another program holds the target (Windows)") {
+        REQUIRE(saveNetworkToFile(net, path).ok());
+        const auto before = readAll(path);
+        std::ifstream holder(path, std::ios::binary);
+        REQUIRE(holder.is_open());
+        CHECK(saveNetworkToFile(net, path, SaveFlags::FullWithOptim).code == StatusCode::IoError);
+        CHECK(readAll(path) == before);
+        CHECK(scratch.entryCount() == 1u);
+
+        // Held for a moment only: the save waits for it.
+        std::thread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            holder.close();
+        });
+        const Status st = saveNetworkToFile(net, path, SaveFlags::FullWithOptim);
+        release.join();
+        CHECK(st.ok());
+        CHECK(readAll(path).size() > before.size());
+        CHECK(scratch.entryCount() == 1u);
+    }
+#endif
+}
+
+TEST_CASE("Concurrent saves to one file do not disturb each other") {
+    auto netRes = CpuNetwork::create(fixtureLikeConfig());
+    REQUIRE(netRes.ok());
+    const auto& net = netRes.value();
+    const ScratchDir scratch("cynnl_concurrent_save_test");
+    const auto path = scratch.path / "net.cynnl";
+
+    std::atomic<uint32_t> failures{0u};
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 4u; ++t) {
+        threads.emplace_back([&] {
+            for (uint32_t i = 0; i < 8u; ++i) {
+                if (!saveNetworkToFile(net, path).ok()) ++failures;
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    CHECK(failures.load() == 0u);
+    CHECK(loadNetworkFromFile(path).ok());
+    CHECK(scratch.entryCount() == 1u);
 }

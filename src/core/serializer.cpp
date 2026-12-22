@@ -4,13 +4,18 @@
 #include "cynnl/core/serializer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <new>
+#include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 
 namespace cynnl {
 
@@ -768,6 +773,49 @@ Result<CpuNetwork> deserializeNetwork(std::span<const uint8_t> bytes) {
     }
 }
 
+namespace {
+
+// Temporary file of a save: removed unless the save completed (path cleared).
+struct TempFile {
+    std::filesystem::path path;
+    ~TempFile() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+};
+
+// "<target>.<random>-<n>.tmp", beside the target so that the final rename stays on one volume. The
+// random part separates processes, the counter separates the saves of this process.
+std::filesystem::path uniqueTempPath(const std::filesystem::path& target) {
+    static std::atomic<uint32_t> counter{0u};
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), ".%08x-%x.tmp", static_cast<unsigned>(std::random_device{}()),
+                  static_cast<unsigned>(counter.fetch_add(1u, std::memory_order_relaxed)));
+    std::filesystem::path tmp = target;
+    tmp += suffix;
+    return tmp;
+}
+
+// Moves `from` over `to` in one step: rename() on POSIX, MoveFileExW(MOVEFILE_REPLACE_EXISTING) on
+// Windows. `to` holds the old or the new content at any time; it is never deleted.
+std::error_code replaceFile(const std::filesystem::path& from, const std::filesystem::path& to) {
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+#ifdef _WIN32
+    // An antivirus, an indexer, a reader or another save may hold one of the two files for a
+    // moment, which Windows refuses to rename: try again for about half a second.
+    for (uint32_t delayMs = 1u; ec && delayMs <= 256u; delayMs *= 2u) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        std::filesystem::rename(from, to, ec);
+    }
+#endif
+    return ec;
+}
+
+} // namespace
+
 Status saveNetworkToFile(const CpuNetwork& network,
                          const std::filesystem::path& path,
                          SaveFlags flags) {
@@ -778,38 +826,28 @@ Status saveNetworkToFile(const CpuNetwork& network,
     const auto& buf = bytesRes.value();
 
     try {
-        // Atomic replace: write "<path>.tmp", close and verify, then rename over the target.
-        std::filesystem::path tmpPath = path;
-        tmpPath += ".tmp";
-        std::error_code ec;
+        // Atomic replace: write a temporary file, close and verify it, then rename it over the target.
+        TempFile tmp;
         {
+            const std::filesystem::path tmpPath = uniqueTempPath(path);
             std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
             if (!ofs) {
                 return Status::error(StatusCode::IoError, "Failed to open file for writing: " + pathText(tmpPath));
             }
+            tmp.path = tmpPath;
             ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
             ofs.flush();
             ofs.close();
             if (ofs.fail()) {
-                std::filesystem::remove(tmpPath, ec);
                 return Status::error(StatusCode::IoError, "Failed to write .cynnl payload: " + pathText(tmpPath));
             }
         }
 
-        std::filesystem::rename(tmpPath, path, ec);
-        if (ec) {
-            // Some platforms/filesystems refuse to rename over an existing file: remove it and retry.
-            std::error_code removeEc;
-            std::filesystem::remove(path, removeEc);
-            ec.clear();
-            std::filesystem::rename(tmpPath, path, ec);
-        }
-        if (ec) {
-            std::error_code removeEc;
-            std::filesystem::remove(tmpPath, removeEc);
+        if (const std::error_code ec = replaceFile(tmp.path, path); ec) {
             return Status::error(StatusCode::IoError,
                                  "Failed to move .cynnl file into place: " + pathText(path) + " (" + ec.message() + ")");
         }
+        tmp.path.clear();
     } catch (const std::bad_alloc&) {
         return Status::error(StatusCode::OutOfRange, "Out of memory while saving .cynnl file");
     } catch (const std::exception& e) {
