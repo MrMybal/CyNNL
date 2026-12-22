@@ -1,12 +1,12 @@
-# CyNNL 0.4.1
+# CyNNL 0.4.2
 
 [English](VERSION.md) · [README](README.fr.md) · [Guide de migration](docs/migration-0.4.fr.md) · [Manifeste de construction](docs/BuildManifest.fr.md)
 
-Cet état des sources utilise la version **0.4.1** déclarée par CMake et exposée par l’en-tête généré `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). Il n’établit aucun statut stable, alpha ou bêta ni aucune release binaire. CyDoc **0.2.0** est une dépendance documentaire distincte.
+Cet état des sources utilise la version **0.4.2** déclarée par CMake et exposée par l’en-tête généré `<cynnl/version.hpp>` (`CYNNL_VERSION`, `cynnl::kVersionString`). Il n’établit aucun statut stable, alpha ou bêta ni aucune release binaire. CyDoc **0.2.0** est une dépendance documentaire distincte.
 
 La 0.4.0 prépare CyNNL pour un moteur qui compile ses sources et possède le GPU : Cyngine et son moteur de rendu Cyveyl 2.3.0 (fiche de passation « Bibliothèques neuronales »). La plupart des changements sont additifs ; ce qui peut casser une construction 0.3 est listé dans [Ruptures](#ruptures) et dans le [guide de migration](docs/migration-0.4.fr.md). Les notes des versions précédentes sont dans l’historique git.
 
-## Depuis la 0.4.1 (pas encore publié)
+## Changements de la 0.4.2
 
 Corrections de l’audit du 2026-12-22. L’API ne fait que s’étendre et les fichiers `.cynnl` valides se
 chargent comme avant.

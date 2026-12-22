@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.4.1</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.4.2</strong></a></p>
       <p><sub>Distribution</sub><br>Source build</p>
     </td>
   </tr>
@@ -18,7 +18,7 @@
 
 CyNNL is a C++20, Slang and Vulkan library for developers integrating small neural networks into a renderer. It combines differentiable graphical encodings, fused single-pass tiny MLP inference and online training, and a multithreaded CPU reference backend. It has no Python or CUDA dependency and does not depend on a particular engine.
 
-> **0.4.1 · Source distribution**
+> **0.4.2 · Source distribution**
 >
 > Build from source and validate the selected backend on your target device. Read the [version notes and limitations](VERSION.md) and, when upgrading from 0.3, the [migration guide](docs/migration-0.4.md). Engines that compile CyNNL's sources themselves read the [build manifest](docs/BuildManifest.md). A stable/alpha/beta designation has not been established.
 
@@ -30,7 +30,7 @@ The [bilingual manual](Documentation/Documentation.html#/en/overview) covers CPU
 
 ## Features
 
-- **Eight encoding types:** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D, MultiResHashGrid3D and Composite, with forward and backward paths.
+- **Eight encoding types:** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D (optionally periodic, for tiling textures), MultiResHashGrid3D and Composite, with forward and backward paths.
 - **Tiny MLPs:** any multiple of 16 from 16 to 128 hidden neurons, 1–6 hidden layers, eight activations and multiple networks of the same topology.
 - **CPU reference:** FP32, emulated FP16 and emulated INT8 inference; training and numerical gradient checks.
 - **Vulkan backends:** fused single-pass Encoding + MLP inference (with packed `half2` FP16 `HashGrid3D`/`Grid2D` tables synced after Adam/EMA), FP16 compute, INT8 DP4a inference, cross-vendor `VK_KHR_cooperative_matrix` inference/training and NVIDIA `VK_NV_cooperative_vector` (`InferencingOptimal`) inference. Selection depends on hardware and network shape; inspect the active backend after creation.

@@ -1,22 +1,22 @@
 # Manifeste de construction de CyNNL
 
 Ce qu'un moteur qui compile lui-même les sources de CyNNL doit savoir (c'est le cas de Cyngine,
-qui ne lit pas le CMake de CyNNL). Tenu à jour à chaque version ; celui-ci décrit **CyNNL 0.4.1**.
+qui ne lit pas le CMake de CyNNL). Tenu à jour à chaque version ; celui-ci décrit **CyNNL 0.4.2**.
 
 ## Bibliothèques et sources
 
 | Bibliothèque | Sources | Dépend de |
 |---|---|---|
-| `cynnl_core` | `src/core/*.cpp` (12 fichiers) | la bibliothèque standard C++20 seule |
+| `cynnl_core` | `src/core/*.cpp` (13 fichiers ; `file_io.cpp` est nouveau en 0.4.2) | la bibliothèque standard C++20 seule |
 | `cynnl_vk` | `src/vk/context.cpp`, `shader_source.cpp`, `buffer.cpp`, `profiler.cpp`, `compute_kernel.cpp`, `submit.cpp`, `staging.cpp`, `allocator.cpp`, `network_vk.cpp`, `inline_eval.cpp`, `gather_kernel.cpp` | `cynnl_core`, en-têtes Vulkan et volk |
 | `cynnl_vk_headless` (outils et tests seulement) | `src/vk/headless_host.cpp` | `cynnl_vk` ; crée son propre `VkInstance` / `VkDevice` : à garder hors de la bibliothèque que le moteur livre |
 
 Dossier d'inclusion : `include/`. Un fichier est produit par CMake et doit l'être par le moteur :
 `include/cynnl/version.hpp` à partir de `include/cynnl/version.hpp.in` (`@PROJECT_VERSION_MAJOR@` = 0,
-`@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 1, `@PROJECT_VERSION@` = `0.4.1`).
+`@PROJECT_VERSION_MINOR@` = 4, `@PROJECT_VERSION_PATCH@` = 2, `@PROJECT_VERSION@` = `0.4.2`).
 
-Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 76 cas, sans GPU) et `tests/vulkan/*.cpp`
-(`cynnl-tests-vulkan`, 60 cas, se saute sans périphérique Vulkan ; lié à `cynnl_vk_headless`).
+Tests : `tests/cpu/*.cpp` (`cynnl-tests-cpu`, 88 cas, sans GPU) et `tests/vulkan/*.cpp`
+(`cynnl-tests-vulkan`, 66 cas, se saute sans périphérique Vulkan ; lié à `cynnl_vk_headless`).
 Mesures : `bench/` (facultatif). Deux fichiers de test sont faits pour être remplacés par un hôte
 qui compte lui-même sa mémoire ou compile lui-même ses shaders (0.4.1) :
 

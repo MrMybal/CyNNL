@@ -8,7 +8,7 @@
     <td width="400" align="center" valign="middle"><strong>CyNNL</strong><br>Cy NeuralNetworkLibrary</td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.4.1</strong></a></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.4.2</strong></a></p>
       <p><sub>Distribution</sub><br>Compilation des sources</p>
     </td>
   </tr>
@@ -18,7 +18,7 @@
 
 CyNNL est une bibliothèque C++20, Slang et Vulkan destinée aux développeurs qui intègrent de petits réseaux neuronaux dans un moteur de rendu. Elle associe encodages graphiques différentiables, inférence fusionnée en une passe et entraînement online de petits MLP, ainsi qu’un backend CPU de référence multithread. Elle ne dépend ni de Python, ni de CUDA, ni d’un moteur particulier.
 
-> **0.4.1 · Distribution des sources**
+> **0.4.2 · Distribution des sources**
 >
 > Compilez les sources et validez le backend choisi sur votre matériel. Consultez les [notes de version et limites](VERSION.fr.md) et, pour passer de la 0.3, le [guide de migration](docs/migration-0.4.fr.md). Les moteurs qui compilent eux-mêmes les sources de CyNNL lisent le [manifeste de construction](docs/BuildManifest.fr.md). Aucun statut stable, alpha ou bêta n’a été établi.
 
@@ -30,7 +30,7 @@ Le [manuel bilingue](Documentation/Documentation.html#/fr/overview) couvre les e
 
 ## Fonctionnalités
 
-- **Huit encodages :** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D, MultiResHashGrid3D et Composite, avec propagation avant et arrière.
+- **Huit encodages :** Identity, Frequency, TriangleWave, OneBlob, SphericalHarmonics, MultiResGrid2D (périodique au besoin, pour les textures répétées), MultiResHashGrid3D et Composite, avec propagation avant et arrière.
 - **Petits MLP :** tout multiple de 16 entre 16 et 128 neurones cachés, 1 à 6 couches cachées, huit activations et plusieurs réseaux de même topologie.
 - **Référence CPU :** inférence FP32, FP16 émulé et INT8 émulé ; entraînement et vérifications numériques des gradients.
 - **Backends Vulkan :** inférence fusionnée en une passe Encodage + MLP (avec tables `half2` FP16 `HashGrid3D`/`Grid2D` synchronisées après Adam/EMA), calcul FP16, inférence INT8 DP4a, inférence/entraînement `VK_KHR_cooperative_matrix` cross-vendor et inférence NVIDIA `VK_NV_cooperative_vector` (`InferencingOptimal`). Le choix dépend du matériel et de la forme du réseau ; vérifiez le backend actif après création.

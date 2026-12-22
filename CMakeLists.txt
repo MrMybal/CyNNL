@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.23)
 
 project(CyNNL
-    VERSION 0.4.1
+    VERSION 0.4.2
     DESCRIPTION "Cy NeuralNetworkLibrary - Cross-vendor real-time neural rendering library (C++20 + Slang + Vulkan 1.3)"
     LANGUAGES C CXX
 )
