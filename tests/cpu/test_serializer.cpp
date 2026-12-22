@@ -16,6 +16,8 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <random>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -46,13 +48,15 @@ std::vector<T> readPodFile(const std::filesystem::path& p) {
     return out;
 }
 
-// Fresh directory under the system's temporary directory, removed with its content.
+// New directory under the system's temporary directory, removed with its content. Its name is its own:
+// several test programs may run at the same time.
 struct ScratchDir {
     std::filesystem::path path;
-    explicit ScratchDir(const char* name) : path(std::filesystem::temp_directory_path() / name) {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-        std::filesystem::create_directories(path);
+    explicit ScratchDir(const std::string& name) {
+        std::random_device random;
+        do {
+            path = std::filesystem::temp_directory_path() / (name + "_" + std::to_string(random()));
+        } while (!std::filesystem::create_directory(path));
     }
     ~ScratchDir() {
         std::error_code ec;
@@ -165,7 +169,8 @@ TEST_CASE("Binary .cynnl serialization round-trip (FullWithOptim + CRC32 verific
     CHECK(outOrig == outLoaded);
 
     // 2. File save/load round-trip
-    const auto tmpPath = std::filesystem::temp_directory_path() / "cynnl_unit_test_roundtrip.cynnl";
+    const ScratchDir scratch("cynnl_roundtrip_test");
+    const auto tmpPath = scratch.path / "net.cynnl";
     REQUIRE(orig.save(tmpPath, SaveFlags::Default).ok());
     auto fileLoadedRes = CpuNetwork::load(tmpPath);
     std::error_code ec;
