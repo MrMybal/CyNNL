@@ -41,6 +41,9 @@ Corrections of the audit of 2026-12-22. No API or file format change.
 - **B3, weight decay no longer touches the grids on the CPU**: `OptimizerConfig::weightDecay` applies to
   the MLP weights only, as it always did on the GPU. With Adam and the default values (1e-6 × 1e-2) it had
   no effect; with 1e-2, a grid value no sample touches lost 10 % in 1 000 steps.
+- **B4, networks created together start from grids of their own**: the initial grid of network n was the
+  one of network 0 shifted by n values. **The initial grids of networks 1, 2... change** (CPU and GPU);
+  network 0, so every configuration with one network, keeps its bits, and so do the MLP weights.
 
 ## Changes in 0.4.1
 

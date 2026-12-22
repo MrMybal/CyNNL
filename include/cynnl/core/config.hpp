@@ -158,6 +158,8 @@ struct NetworkConfig {
     EmaConfig ema;
     QatConfig qat;
     uint32_t networkCount = 1; // Multi-network support (network_id / mlp_id)
+    // Initial weights and grids, independent from one network to the next; network 0 is the one a
+    // configuration with networkCount = 1 gives.
     uint64_t seed = 42;
 };
 

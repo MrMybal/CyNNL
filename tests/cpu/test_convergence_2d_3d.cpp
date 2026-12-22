@@ -5,7 +5,9 @@
 
 #include "cynnl/core/network.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 using namespace cynnl;
@@ -132,6 +134,46 @@ TEST_CASE("Convergence 3D HDR (NRC-like): HashGrid3D + SH + OneBlob + SafeExp + 
     INFO("3D HDR NRC initialLoss=" << initialLoss << " finalLoss=" << finalLoss);
     CHECK(finalLoss < initialLoss * 0.05f);
     CHECK(finalLoss < 0.08f);
+}
+
+TEST_CASE("Networks created together start from grids of their own") {
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeComposite(5, {
+        {0, EncodingConfig::makeHashGrid3D(4, 2, 8, 1.6f, 10)},
+        {3, EncodingConfig::makeGrid2D(2, 2, 16, 2.0f)}}, true);
+    cfg.networkCount = 4;
+    cfg.seed = 77;
+    auto res = CpuNetwork::create(cfg);
+    REQUIRE(res.ok());
+    const auto& net = res.value();
+    const auto& all = net.encMasterParams();
+    const size_t per = static_cast<size_t>(net.encParamsPerNetwork());
+    REQUIRE(all.size() == per * 4u);
+
+    // No grid is another one, shifted by a few values or not (equal values by chance: 1 in 10^7).
+    constexpr size_t kShift = 8u;
+    for (size_t a = 0; a < 4u; ++a) {
+        for (size_t b = 0; b < 4u; ++b) {
+            if (a == b) continue;
+            for (size_t shift = 0; shift <= kShift; ++shift) {
+                size_t equal = 0;
+                for (size_t i = 0; i + shift < per; ++i) {
+                    equal += all[a * per + i] == all[b * per + i + shift] ? 1u : 0u;
+                }
+                CAPTURE(a);
+                CAPTURE(b);
+                CAPTURE(shift);
+                CHECK(equal < per / 100u);
+            }
+        }
+    }
+
+    // The first network does not depend on how many are created with it.
+    cfg.networkCount = 1;
+    auto single = CpuNetwork::create(cfg);
+    REQUIRE(single.ok());
+    CHECK(std::equal(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(per),
+                     single.value().encMasterParams().begin()));
 }
 
 TEST_CASE("Multi-network isolation: independent networks trained in shared CpuNetwork") {

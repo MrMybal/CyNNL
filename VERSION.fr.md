@@ -47,6 +47,9 @@ Corrections de l’audit du 2026-12-22. Aucun changement d’API ni de format de
   s’applique qu’aux poids du MLP, comme toujours sur GPU. Avec Adam et les valeurs par défaut (1e-6 × 1e-2),
   elle n’avait aucun effet ; avec 1e-2, une valeur de grille qu’aucun échantillon ne touche perdait 10 %
   en 1 000 pas.
+- **B4, des réseaux créés ensemble partent chacun de leur propre grille** : la grille initiale du réseau n
+  était celle du réseau 0 décalée de n valeurs. **Les grilles initiales des réseaux 1, 2… changent** (CPU
+  et GPU) ; le réseau 0, donc toute configuration à un seul réseau, garde ses bits, comme les poids du MLP.
 
 ## Changements de la 0.4.1
 

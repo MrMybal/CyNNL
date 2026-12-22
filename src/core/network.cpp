@@ -16,6 +16,20 @@
 
 namespace cynnl {
 
+namespace {
+
+// Seed of the grids of network n. Rng walks through its states by a fixed step, so two seeds a few
+// steps apart give the same sequence, shifted: (seed, n) goes through its hash first. Network 0
+// keeps the seed of a network created alone.
+uint64_t gridSeed(uint64_t seed, uint32_t n) noexcept {
+    if (n == 0u) {
+        return seed + 0x9E3779B97F4A7C15ull;
+    }
+    return Rng(Rng(seed).nextU64() ^ n).nextU64();
+}
+
+} // namespace
+
 Result<CpuNetwork> CpuNetwork::create(const NetworkConfig& cfg) {
     if (auto st = validateNetworkConfig(cfg); !st.ok()) {
         return st;
@@ -49,7 +63,7 @@ Result<CpuNetwork> CpuNetwork::create(const NetworkConfig& cfg) {
         for (uint32_t n = 0; n < cfg.networkCount; ++n) {
             auto slice = std::span<float>(net.encMaster_)
                              .subspan(static_cast<size_t>(n * encPerNet), static_cast<size_t>(encPerNet));
-            net.encoding_->initParams(slice, cfg.seed + 0x9E3779B97F4A7C15ull * (n + 1u));
+            net.encoding_->initParams(slice, gridSeed(cfg.seed, n));
         }
         net.encEma_ = net.encMaster_;
     }
