@@ -246,6 +246,11 @@ Limites vérifiées (la première qui échoue devient `reason`) :
 fonctionnalité ; `GpuCoopMat` (coopératif au niveau du subgroup, pas par thread), `CpuRef` et
 `Auto` n'ont pas d'évaluateur inline.
 
+Les évaluateurs CoopVec, comme les chemins `GpuCoopVec` et `GpuCoopMat`, calculent la dernière couche en
+demi-précision : une sortie supérieure à 65 504 y devient infinie, alors qu'elle est juste avec les
+évaluateurs FP16 et DP4a. Mettre les cibles d'entraînement à une échelle qui garde les sorties en dessous
+(exposition, logarithme), ou s'en tenir à ces derniers.
+
 ## 3. Module d'optimiseur public (N1)
 
 `shaders/public/cynnl_optim.slang` (ré-exporté par `cynnl`) reproduit l'arithmétique par

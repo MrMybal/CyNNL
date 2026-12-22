@@ -238,6 +238,10 @@ Limits checked (the first failing one is the `reason`):
 the feature; `GpuCoopMat` (subgroup-cooperative, not per thread), `CpuRef` and `Auto` have no
 inline evaluator.
 
+The CoopVec evaluators, like the `GpuCoopVec` and `GpuCoopMat` backends, compute the last layer in half
+precision: an output beyond 65 504 comes out infinite there, and correct with the FP16 and DP4a ones.
+Scale the training targets so that outputs stay below (exposure, logarithm), or keep to the latter.
+
 ## 3. Public optimizer module (N1)
 
 `shaders/public/cynnl_optim.slang` (re-exported by `cynnl`) reproduces the per-parameter

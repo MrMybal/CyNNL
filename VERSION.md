@@ -60,6 +60,10 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
   (3e38: 7 outputs of 8 were NaN); its input is now bounded to ±2^24, from which every float is an integer
   whose phase is 0, so no finite result changes. Spherical harmonics without normalization had the same
   defect from about 3e13; their input, meant to be a unit vector, is bounded to ±2^40. CPU and shaders.
+- **B8, documented**: the cooperative paths (`GpuCoopMat`, `GpuCoopVec`, the CoopVec inline evaluators)
+  compute the last layer in half precision: an output beyond 65 504 is infinite there and correct
+  elsewhere. Which path runs depends on the device: keep the training targets below, or force another path.
+  `cynnl/vk/network.hpp` and `docs/inline-eval.md` say so, and a test keeps the statement true.
 
 ## Changes in 0.4.1
 

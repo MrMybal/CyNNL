@@ -70,6 +70,10 @@ chargent comme avant.
   quoi tout flottant est un entier, de phase nulle : aucun résultat fini ne change. Les harmoniques
   sphériques sans normalisation avaient le même défaut dès 3e13 environ ; leur entrée, censée être un
   vecteur unitaire, est bornée à ±2^40. CPU et shaders.
+- **B8, documenté** : les chemins coopératifs (`GpuCoopMat`, `GpuCoopVec`, les évaluateurs inline CoopVec)
+  calculent la dernière couche en demi-précision : une sortie supérieure à 65 504 y est infinie, et juste
+  ailleurs. Le chemin utilisé dépend du GPU : garder les cibles d’entraînement en dessous, ou imposer un
+  autre chemin. `cynnl/vk/network.hpp` et `docs/inline-eval.fr.md` le disent, et un test le vérifie.
 
 ## Changements de la 0.4.1
 

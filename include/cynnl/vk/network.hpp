@@ -29,6 +29,13 @@
 //   (0, exp(safeExpMaxLog)]; None: unbounded). Sample counts are counts of samples, not of pixels:
 //   an image of W x H pixels is W * H samples in row-major pixel order when the host fills it that way.
 //
+//   Range. GpuCoopMat and GpuCoopVec compute the last layer in half precision too: an output beyond
+//   65 504, before or after its activation, comes out infinite there, while the other paths (CPU,
+//   GpuFp16, GpuDp4a) return it. As the path depends on the device, scale the training targets
+//   (exposure, logarithm) so that outputs stay below, or force the other paths
+//   (ExternalVkContext::disableCooperativeVector / disableCooperativeMatrix, or inferBackend).
+//   Weights are read in half precision on every GPU path but GpuDp4a: keep them below it as well.
+//
 //   Resolution. The network has no notion of image resolution: one sample per call slot. The
 //   accuracy of the GPU paths against the CPU reference is parityTolerance(backend)
 //   (cynnl/core/parity.hpp), the same for every path the device selects.

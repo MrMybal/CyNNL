@@ -7,6 +7,9 @@
 //   import cynnl_inline_eval_coopvec;
 // Its cynnlEvalInline overloads have the signature of cynnl_inline_eval's and take precedence over
 // it (non-generic), so the same host code builds the FP16 and the CoopVec variant.
+//
+// Range: the last layer is in half precision here. An output beyond 65 504, before or after its
+// activation, comes out infinite; the FP16 and DP4a evaluators of cynnl_inline_eval return it.
 
 module cynnl_inline_eval_coopvec;
 

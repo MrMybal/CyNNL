@@ -173,3 +173,43 @@ TEST_CASE("B7: huge finite inputs give the CPU's finite encodings on every GPU p
         }
     }
 }
+
+TEST_CASE("B8: outputs beyond 65 504 need a path without cooperative hardware (documented limit)") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeIdentity(2);
+    cfg.mlp.hiddenWidth = 16;
+    cfg.mlp.hiddenLayers = 1;
+    cfg.mlp.outputDim = 2;
+    cfg.mlp.hiddenActivation = Activation::ReLU;
+    cfg.mlp.outputActivation = Activation::None;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpu = cpuRes.value();
+    // y0 = 100 x, y1 = 10 x: every weight and every hidden value fits in half precision
+    auto& w = cpu.mlpMasterParams();
+    std::fill(w.begin(), w.end(), 0.0f);
+    const auto& layers = cpu.mlp().layers();
+    w[layers.front().weightOffset] = 1.0f;
+    w[layers.back().weightOffset] = 100.0f;
+    w[layers.back().weightOffset + layers.back().inDim] = 10.0f;
+    cpu.syncDerivedWeights();
+
+    auto backends = inferBackends(h);
+    if (h.ctx().capabilities().supportsDp4a) backends.push_back(ExecutionBackend::GpuDp4a);
+    for (const ExecutionBackend backend : backends) {
+        for (const bool fused : {true, false}) {
+            CAPTURE(std::string(executionBackendName(backend)));
+            CAPTURE(fused);
+            const auto out = gpuInfer(h, cpu, {1000.0f, 0.0f}, backend, fused);
+            CHECK(out[1] == doctest::Approx(1e4f).epsilon(1e-2));
+            const bool cooperative = backend == ExecutionBackend::GpuCoopMat || backend == ExecutionBackend::GpuCoopVec;
+            if (cooperative) {
+                CHECK(std::isinf(out[0]));
+            } else {
+                CHECK(out[0] == doctest::Approx(1e5f).epsilon(1e-2));
+            }
+        }
+    }
+}
