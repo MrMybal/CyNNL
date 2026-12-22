@@ -443,11 +443,12 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
                                        scratchEncWork_);
     }
 
-    // 2. One shared loss scale: every gradient must be finite before anything is updated
+    // 2. One shared loss scale: every gradient must be usable before anything is updated
     OptimizerState& mlpState = mlpOptim_[networkId];
     OptimizerState& encState = encOptim_[networkId];
-    const bool finite = allFinite(scratchDMlp_) && (encPerNet == 0u || allFinite(scratchDEnc_));
-    if (!finite) {
+    const bool usable = gradientsUsable(scratchDMlp_, lossScale) &&
+                        (encPerNet == 0u || gradientsUsable(scratchDEnc_, lossScale));
+    if (!usable) {
         lossScaleOnOverflow(mlpState, cfg_.optimizer);
     } else {
         auto mlpParams = std::span<float>(mlpMaster_)
@@ -480,7 +481,7 @@ bool CpuNetwork::trainBackwardAndUpdate(std::span<const float> inputs, uint32_t 
     }
     encState.currentLossScale = mlpState.currentLossScale;
     encState.goodStepsSinceOverflow = mlpState.goodStepsSinceOverflow;
-    return finite;
+    return usable;
 }
 
 float CpuNetwork::trainStep(std::span<const float> inputs,
@@ -580,7 +581,7 @@ Status CpuNetwork::checkTrainArgs(std::span<const float> inputs, uint32_t n, uin
 Result<float> CpuNetwork::finishCheckedStep(std::span<const float> inputs, uint32_t n, uint32_t networkId,
                                             float lossScale, float loss) {
     if (!trainBackwardAndUpdate(inputs, n, networkId, lossScale)) {
-        std::string msg = "Non-finite gradients: update skipped";
+        std::string msg = "Non-finite or huge gradients: update skipped";
         if (cfg_.optimizer.dynamicLossScale) {
             msg += ", loss scale reduced to " + std::to_string(mlpOptim_[networkId].currentLossScale);
         }

@@ -9,15 +9,17 @@
 //   import cynnl_optim;     // or: import cynnl; import cynnl_optim;
 //
 // Per step (the caller's kernel, one thread per parameter):
-//   1. step = optimizer step count AFTER this step (t >= 1). A step whose gradients contain a
-//      NaN/Inf must be skipped as a whole (no parameter, moment or step change), as stepOptimizer
-//      does on the CPU and the VkNetwork train state (CYNNL_TRAIN_STATE_ACTIVE) does on the GPU.
+//   1. step = optimizer step count AFTER this step (t >= 1). A step with a gradient that
+//      cynnlOptimGradientUsable() refuses (NaN, Inf, huge) must be skipped as a whole (no
+//      parameter, moment or step change), as stepOptimizer does on the CPU and the VkNetwork train
+//      state (CYNNL_TRAIN_STATE_ACTIVE) does on the GPU.
 //   2. CynnlOptimStepScalars k = cynnlOptimStepScalars(params, step, cynnlInvLossScale(lossScale));
 //   3. cynnlOptimUpdateParam(...) per parameter, or the building blocks cynnlAdamStep /
 //      cynnlSgdStep / cynnlEmaUpdate.
 //
 // Rules (identical to the CPU):
-//   - gradients are divided by the loss scale: g = grad * (1 / max(lossScale, 1e-12));
+//   - gradients are divided by the loss scale, then clamped: g = grad * (1 / max(lossScale, 1e-12)),
+//     in [-CYNNL_OPTIM_MAX_GRADIENT, CYNNL_OPTIM_MAX_GRADIENT];
 //   - Adam: m = b1 m + (1 - b1) g, v = b2 v + (1 - b2) g^2, mHat = m / bc1, vHat = v / bc2 with
 //     bc = max(1 - beta^t, 1e-12); p *= 1 - lr wd (DECOUPLED weight decay, only where the mask is set,
 //     only when wd > 0); p -= lr mHat / (sqrt(vHat) + eps) (epsilon OUTSIDE the square root);
@@ -39,6 +41,9 @@ import cynnl_common;
 public static const uint CYNNL_OPTIM_SGD  = 0u; // cynnl::OptimizerType::SGD
 public static const uint CYNNL_OPTIM_ADAM = 1u; // cynnl::OptimizerType::Adam
 
+// Largest gradient of a step, once divided by the loss scale (cynnl::kMaxGradient): Adam squares it.
+public static const float CYNNL_OPTIM_MAX_GRADIENT = 1e18;
+
 // Hyper-parameters (cynnl::OptimizerConfig + cynnl::EmaConfig). 32 bytes, scalars only.
 public struct CynnlOptimParams {
     public float learningRate;
@@ -58,6 +63,13 @@ public struct CynnlOptimStepScalars {
     public float invBc2;
     public float emaBeta;
 };
+
+// The gradient can be applied (cynnl::gradientsUsable): finite, and within CYNNL_OPTIM_MAX_GRADIENT once
+// divided by the loss scale. gradBits: asuint(grad); integers, so no compiler can drop the NaN case.
+public bool cynnlOptimGradientUsable(uint gradBits, float lossScale) {
+    float limit = min(CYNNL_OPTIM_MAX_GRADIENT * max(lossScale, 1e-12), 3.402823466e38);
+    return (gradBits & 0x7FFFFFFFu) <= asuint(limit);
+}
 
 public float cynnlInvLossScale(float lossScale) {
     return 1.0 / max(lossScale, 1e-12);
@@ -97,7 +109,7 @@ public void cynnlAdamStep(
     CynnlOptimParams p,
     CynnlOptimStepScalars k)
 {
-    float g = grad * k.invLossScale;
+    float g = clamp(grad * k.invLossScale, -CYNNL_OPTIM_MAX_GRADIENT, CYNNL_OPTIM_MAX_GRADIENT);
     float mNew = p.beta1 * m + (1.0 - p.beta1) * g;
     float vNew = p.beta2 * v + (1.0 - p.beta2) * (g * g);
     m = mNew;
@@ -122,7 +134,7 @@ public void cynnlSgdStep(
     CynnlOptimParams p,
     CynnlOptimStepScalars k)
 {
-    float g = grad * k.invLossScale;
+    float g = clamp(grad * k.invLossScale, -CYNNL_OPTIM_MAX_GRADIENT, CYNNL_OPTIM_MAX_GRADIENT);
     float w = param;
     if (cynnlOptimAppliesWeightDecay(p, decayMask)) {
         g += p.weightDecay * w;

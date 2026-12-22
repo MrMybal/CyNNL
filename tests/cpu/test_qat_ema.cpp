@@ -165,6 +165,61 @@ TEST_CASE("Optimizer SGD+momentum & dynamic loss scaling NaN guard") {
     CHECK(params[2] == doctest::Approx(2.8f).epsilon(1e-5));
 }
 
+TEST_CASE("A huge finite gradient never freezes parameters") {
+    for (const OptimizerType type : {OptimizerType::Adam, OptimizerType::SGD}) {
+        CAPTURE(static_cast<int>(type));
+        OptimizerConfig cfg;
+        cfg.type = type;
+        cfg.dynamicLossScale = true;
+        std::vector<float> params(37, 1.0f);
+        std::vector<float> grads(params.size(), 1.0f);
+        OptimizerState st;
+        st.init(params.size(), cfg);
+        CHECK(stepOptimizer(params, grads, st, cfg, 1e-3f));
+
+        // Its square does not fit in a float: the step is refused like one with an infinite gradient.
+        for (const float huge : {1e25f, -3e38f}) {
+            const auto before = params;
+            const float scale = st.currentLossScale;
+            grads[5] = huge;
+            CHECK_FALSE(stepOptimizer(params, grads, st, cfg, 1e-3f));
+            CHECK(params == before);
+            CHECK(st.step == 1u);
+            CHECK(st.currentLossScale == scale * 0.5f);
+        }
+
+        // A caller that applies it all the same gets finite moments and parameters.
+        for (const float lossScale : {1.0f, 1e-10f}) {
+            applyOptimizerStep(params, grads, st, cfg, 1e-3f, lossScale);
+            for (const auto* values : {&st.m, &st.v}) {
+                CHECK(std::all_of(values->begin(), values->end(), [](float x) { return std::isfinite(x); }));
+            }
+            CHECK(std::all_of(params.begin(), params.end(), [](float x) { return std::isfinite(x); }));
+        }
+    }
+
+    // A whole network: one absurd target does not stop the training.
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeFrequency(2, 3, true);
+    cfg.mlp.hiddenWidth = 16;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 1;
+    cfg.loss = LossType::L2;
+    auto res = CpuNetwork::create(cfg);
+    REQUIRE(res.ok());
+    auto& net = res.value();
+    const std::vector<float> in = {0.1f, 0.7f, 0.4f, 0.2f};
+    const std::vector<float> normal = {0.5f, -0.5f};
+    const std::vector<float> absurd = {1e25f, -0.5f};
+    (void)net.trainStep(in, normal, 2);
+    const auto before = net.mlpMasterParams();
+    (void)net.trainStep(in, absurd, 2);
+    CHECK(net.mlpMasterParams() == before);
+    CHECK(net.mlpOptimStates()[0].step == 1u);
+    CHECK(std::all_of(net.mlpOptimStates()[0].v.begin(), net.mlpOptimStates()[0].v.end(),
+                      [](float x) { return std::isfinite(x); }));
+}
+
 TEST_CASE("Public QAT fake quantization == INT8 DP4a weight quantization, QAT forward ~ Int8 inference") {
     MlpConfig cfg;
     cfg.hiddenWidth = 32;

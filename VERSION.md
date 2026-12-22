@@ -44,6 +44,13 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
 - **B4, networks created together start from grids of their own**: the initial grid of network n was the
   one of network 0 shifted by n values. **The initial grids of networks 1, 2... change** (CPU and GPU);
   network 0, so every configuration with one network, keeps its bits, and so do the MLP weights.
+- **B5, a huge gradient no longer freezes weights**: a finite gradient beyond 1.8e19 made Adam's second
+  moment infinite, and the weight never moved again. A step with a gradient beyond `kMaxGradient` (1e18
+  once divided by the loss scale) is now refused as a whole, exactly like one with a NaN or an infinity:
+  `false` / `StatusCode::OutOfRange`, loss scale reduced when it is dynamic, `skippedSteps` on the GPU.
+  Same rule on the CPU and the GPU. `applyOptimizerStep` and the Slang functions `cynnlAdamStep` /
+  `cynnlSgdStep`, which check nothing, clamp the gradient to that limit. Added: `kMaxGradient`,
+  `gradientsUsable()`; in Slang, `CYNNL_OPTIM_MAX_GRADIENT`, `cynnlOptimGradientUsable()`.
 - **B6, weights that are not finite are refused**: a `.cynnl` file with a NaN or an infinity in its
   weights, its encoding parameters or its optimizer state loaded without an error. It is now refused
   (`InvalidFormat`, with the name of the section). Saving such a network is refused as well

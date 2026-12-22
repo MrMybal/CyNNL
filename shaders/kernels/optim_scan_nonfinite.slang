@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //
 // GPU optimizer step decision, mirroring cynnl::stepOptimizer on the CPU:
-//   1. mainScanNonFinite : counts non-finite gradients (MLP + encoding) into the train state.
+//   1. mainScanNonFinite : counts the unusable gradients (non-finite or huge, MLP + encoding) into the
+//                          train state.
 //   2. mainBeginStep     : 1 thread. The step is ACTIVE iff sampleCount > 0 and every gradient is
 //                          finite. Active -> ++step; dynamic loss scale x2 after 200 good steps.
 //                          Overflow -> step skipped; dynamic loss scale halves (min 1).
@@ -14,6 +15,7 @@
 module optim_scan_nonfinite;
 
 import cynnl;
+import cynnl_optim;
 
 // Train state word indices (CYNNL_TRAIN_STATE_*) come from cynnl_common.slang.
 
@@ -41,7 +43,9 @@ public void mainScanNonFinite(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
         return;
     }
     uint bits = gScanGradsU32[scanPc.netParamOffset + i];
-    if ((bits & 0x7F800000u) == 0x7F800000u) { // Inf or NaN: rare, so a plain atomic is enough
+    // The loss scale only changes in mainBeginStep, after this scan.
+    if (!cynnlOptimGradientUsable(bits, asfloat(gScanState[CYNNL_TRAIN_STATE_LOSS_SCALE]))) {
+        // Inf, NaN or huge: rare, so a plain atomic is enough
         InterlockedAdd(gScanState[CYNNL_TRAIN_STATE_NON_FINITE], 1u);
     }
 }

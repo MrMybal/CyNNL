@@ -51,6 +51,14 @@ chargent comme avant.
 - **B4, des réseaux créés ensemble partent chacun de leur propre grille** : la grille initiale du réseau n
   était celle du réseau 0 décalée de n valeurs. **Les grilles initiales des réseaux 1, 2… changent** (CPU
   et GPU) ; le réseau 0, donc toute configuration à un seul réseau, garde ses bits, comme les poids du MLP.
+- **B5, un gradient énorme ne fige plus de poids** : un gradient fini mais supérieur à 1,8e19 rendait
+  infini le second moment d’Adam, et le poids ne bougeait plus jamais. Un pas dont un gradient dépasse
+  `kMaxGradient` (1e18 une fois divisé par l’échelle de perte) est maintenant refusé en entier, exactement
+  comme avec un NaN ou un infini : `false` / `StatusCode::OutOfRange`, échelle de perte réduite si elle est
+  dynamique, `skippedSteps` sur GPU. Même règle sur CPU et sur GPU. `applyOptimizerStep` et les fonctions
+  Slang `cynnlAdamStep` / `cynnlSgdStep`, qui ne contrôlent rien, bornent le gradient à cette limite.
+  Ajouts : `kMaxGradient`, `gradientsUsable()` ; en Slang, `CYNNL_OPTIM_MAX_GRADIENT`,
+  `cynnlOptimGradientUsable()`.
 - **B6, les poids non finis sont refusés** : un fichier `.cynnl` avec un NaN ou un infini dans ses poids,
   ses paramètres d’encodage ou son état d’optimiseur se chargeait sans erreur. Il est maintenant refusé
   (`InvalidFormat`, avec le nom de la section). Enregistrer un tel réseau est refusé aussi

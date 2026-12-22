@@ -202,8 +202,8 @@ public:
         uint64_t mlpStep = 0;         // optimizer steps applied (MLP)
         uint64_t encodingStep = 0;    // optimizer steps applied (encoding)
         uint32_t lastSampleCount = 0; // samples of the last step (after clamping)
-        uint32_t skippedSteps = 0;    // steps skipped because of non-finite gradients
-        bool lastStepApplied = false; // false: no samples or non-finite gradients
+        uint32_t skippedSteps = 0;    // steps skipped because of non-finite or huge gradients
+        bool lastStepApplied = false; // false: no samples, non-finite or huge gradients
     };
 
     // Synchronisation contract (v0.3): every record* call starts with an execution + memory barrier

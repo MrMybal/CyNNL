@@ -188,6 +188,7 @@ add_executable(cynnl-tests-vulkan
     test_v04_record.cpp
     test_v04_images.cpp
     test_v041_pipelines.cpp
+    test_v042_audit.cpp
     ${_vk_test_spv}
 )
 

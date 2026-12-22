@@ -29,12 +29,12 @@ struct OptimizerState {
 // master weights, with loss unscaling (grads are divided by state.currentLossScale) and
 // optional dynamic loss scaling. Weight decay only applies where weightDecayMask != 0
 // (all parameters if the mask is empty or of a different size).
-// Returns false if gradients contained NaN/Inf: the step is skipped (no parameter, moment or
-// step-count change) and, with dynamicLossScale, the loss scale backs off.
+// Returns false if gradients contained NaN/Inf or a value beyond kMaxGradient: the step is skipped
+// (no parameter, moment or step-count change) and, with dynamicLossScale, the loss scale backs off.
 // Large arrays are split over the threads of parallelFor (executor.hpp); each parameter is updated on
 // its own, so the bits do not depend on the thread count. Moments below the smallest normal float
 // are stored as zero.
-// Equivalent to: allFinite ? (applyOptimizerStep + lossScaleOnGoodStep) : lossScaleOnOverflow.
+// Equivalent to: gradientsUsable ? (applyOptimizerStep + lossScaleOnGoodStep) : lossScaleOnOverflow.
 bool stepOptimizer(std::span<float> params,
                    std::span<const float> grads,
                    OptimizerState& state,
@@ -42,14 +42,22 @@ bool stepOptimizer(std::span<float> params,
                    float learningRate,
                    std::span<const uint8_t> weightDecayMask = {});
 
+// Largest gradient of a step, once divided by the loss scale: Adam squares it, and a square that is
+// no longer finite would freeze the parameter for good (its second moment stays infinite).
+inline constexpr float kMaxGradient = 1e18f;
+
 // Building blocks used when several parameter groups share one loss scale (encoding + MLP):
 // check every group first, then update all of them or none.
 
 // True when every value is finite.
 [[nodiscard]] bool allFinite(std::span<const float> values) noexcept;
 
-// Applies one update with grads divided by lossScale. Increments state.step. No finite check,
-// no loss-scale adaptation. No-op (step unchanged) when params is empty.
+// True when every gradient can be applied: finite, and within kMaxGradient once divided by lossScale.
+[[nodiscard]] bool gradientsUsable(std::span<const float> grads, float lossScale) noexcept;
+
+// Applies one update with grads divided by lossScale, then clamped to +/-kMaxGradient. Increments
+// state.step. No check (see gradientsUsable), no loss-scale adaptation. No-op (step unchanged) when
+// params is empty.
 void applyOptimizerStep(std::span<float> params,
                         std::span<const float> grads,
                         OptimizerState& state,

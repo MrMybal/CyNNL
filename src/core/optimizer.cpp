@@ -37,7 +37,7 @@ struct Decay {
 void sgdRange(float* __restrict p, const float* __restrict g, float* __restrict m, size_t begin, size_t end,
               float invLossScale, float wd, float mu, float learningRate, Decay decay) noexcept {
     for (size_t i = begin; i < end; ++i) {
-        float grad = g[i] * invLossScale;
+        float grad = std::clamp(g[i] * invLossScale, -kMaxGradient, kMaxGradient);
         if (decay.at(i)) {
             grad += wd * p[i];
         }
@@ -60,7 +60,7 @@ struct AdamStep4 {
           learningRate(Lane4::all(c.learningRate)) {}
 
     void operator()(float* p, const float* g, float* m, float* v, Lane4 factor) const noexcept {
-        const Lane4 grad = Lane4::load(g) * invLossScale;
+        const Lane4 grad = clampAbs(Lane4::load(g) * invLossScale, maxGradient);
         Lane4 mNew = beta1 * Lane4::load(m) + oneMinusBeta1 * grad;
         Lane4 vNew = beta2 * Lane4::load(v) + oneMinusBeta2 * (grad * grad);
         // Tiny moments become zero, except a tiny v next to a live m: the update divides by it.
@@ -74,6 +74,7 @@ struct AdamStep4 {
     }
 
     Lane4 invLossScale, beta1, beta2, oneMinusBeta1, oneMinusBeta2, epsilon, invBc1, invBc2, learningRate;
+    Lane4 maxGradient = Lane4::all(kMaxGradient);
 };
 
 void adamRange(float* __restrict p, const float* __restrict g, float* __restrict m, float* __restrict v,
@@ -113,14 +114,29 @@ void emaRange(float* __restrict ema, const float* __restrict master, size_t begi
     }
 }
 
-// Without a branch per value: a NaN or an infinity has every exponent bit set.
-bool blockFinite(const float* values, size_t count) noexcept {
+// True when every |value| <= limit (finite, >= 0); a NaN is above every limit. Without a branch per
+// value: the bits of positive floats are in the order of the numbers.
+bool blockWithin(const float* values, size_t count, uint32_t limitBits) noexcept {
     uint32_t bad = 0;
     for (size_t i = 0; i < count; ++i) {
         const uint32_t magnitude = std::bit_cast<uint32_t>(values[i]) & 0x7FFFFFFFu;
-        bad |= 0x7F7FFFFFu - magnitude; // the top bit is set when magnitude > the largest float
+        bad |= limitBits - magnitude; // the top bit is set when magnitude > limitBits
     }
     return (bad >> 31u) == 0u;
+}
+
+bool allWithin(std::span<const float> values, float limit) noexcept {
+    const uint32_t limitBits = std::bit_cast<uint32_t>(limit);
+    std::atomic<bool> within{true};
+    detail::forEachRange(values.size(), [&](size_t begin, size_t end) {
+        constexpr size_t kBlock = 1024u;
+        for (size_t b = begin; b < end && within.load(std::memory_order_relaxed); b += kBlock) {
+            if (!blockWithin(values.data() + b, std::min(kBlock, end - b), limitBits)) {
+                within.store(false, std::memory_order_relaxed);
+            }
+        }
+    });
+    return within.load(std::memory_order_relaxed);
 }
 
 } // namespace
@@ -138,16 +154,12 @@ void OptimizerState::init(size_t paramCount, const OptimizerConfig& cfg) {
 }
 
 bool allFinite(std::span<const float> values) noexcept {
-    std::atomic<bool> finite{true};
-    detail::forEachRange(values.size(), [&](size_t begin, size_t end) {
-        constexpr size_t kBlock = 1024u;
-        for (size_t b = begin; b < end && finite.load(std::memory_order_relaxed); b += kBlock) {
-            if (!blockFinite(values.data() + b, std::min(kBlock, end - b))) {
-                finite.store(false, std::memory_order_relaxed);
-            }
-        }
-    });
-    return finite.load(std::memory_order_relaxed);
+    return allWithin(values, std::numeric_limits<float>::max());
+}
+
+bool gradientsUsable(std::span<const float> grads, float lossScale) noexcept {
+    const float limit = kMaxGradient * std::max(lossScale, 1e-12f);
+    return allWithin(grads, std::min(limit, std::numeric_limits<float>::max()));
 }
 
 void lossScaleOnOverflow(OptimizerState& state, const OptimizerConfig& cfg) noexcept {
@@ -219,7 +231,7 @@ bool stepOptimizer(std::span<float> params,
     if (params.empty()) {
         return true;
     }
-    if (!allFinite(grads.first(params.size()))) {
+    if (!gradientsUsable(grads.first(params.size()), state.currentLossScale)) {
         lossScaleOnOverflow(state, cfg);
         return false;
     }
