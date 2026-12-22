@@ -192,3 +192,15 @@ jobs:
 
       - name: Run add_subdirectory consumer
         run: ctest --test-dir build/consumer-subdir --output-on-failure
+
+      - name: Consumer via cynnl_import(), twice in one build
+        run: >
+          cmake -S tests/package_consumer -B build/consumer-import -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCYNNL_CONSUMER_USE_IMPORT=ON -DCYNNL_CONSUMER_VULKAN=${{ matrix.vulkan }}
+          "-DFETCHCONTENT_BASE_DIR=${{ env.FC_DIR }}"
+
+      - name: Build cynnl_import consumer
+        run: cmake --build build/consumer-import --parallel
+
+      - name: Run cynnl_import consumer
+        run: ctest --test-dir build/consumer-import --output-on-failure

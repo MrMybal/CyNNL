@@ -85,6 +85,10 @@ chargent comme avant.
 - **Chargeur SPIR-V en commun** : `SpirvLibrary(programs)` sert la table de programmes de n’importe quelle
   librairie, plus seulement celle de CyNNL. Un fichier `.spv` présent mais illisible est maintenant une
   erreur de `loadDirectory()`, et non plus un fichier absent.
+- **Import CMake en commun** (nouveau, `cmake/ImportCyNNL.cmake`, aussi dans le paquet installé) :
+  `cynnl_import(FOR <librairie> VERSION <x.y.z> VULKAN <bool> DOCTEST <bool>)`. CyNNL n’est ajouté qu’une
+  fois, quel que soit le nombre de librairies qui le demandent dans une même compilation. Remplace la copie
+  que chaque librairie possède.
 - **Grille périodique** (nouveau, à activer) : `EncodingConfig::periodic`, pour Grid2D
   (`makeGrid2D(..., true)`), fait se répéter la grille sans couture, sur CPU, sur tous les chemins GPU et dans
   les évaluateurs inline. Par défaut rien ne change : mêmes résultats, mêmes fichiers. Un réseau à grille

@@ -74,6 +74,9 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
 - **Shared SPIR-V loader**: `SpirvLibrary(programs)` serves the program table of any library, no longer
   CyNNL's only. A `.spv` file that is there but cannot be read is now an error of `loadDirectory()`, no
   longer a missing file.
+- **Shared CMake import** (new, `cmake/ImportCyNNL.cmake`, also in the installed package):
+  `cynnl_import(FOR <library> VERSION <x.y.z> VULKAN <bool> DOCTEST <bool>)`. CyNNL is added once, whatever
+  the number of libraries that ask for it in one build. Replaces the copy each library has.
 - **Periodic grid** (new, opt-in): `EncodingConfig::periodic`, for Grid2D (`makeGrid2D(..., true)`), makes
   the grid repeat without a seam, on the CPU, on every GPU path and in the inline evaluators. The default
   changes nothing: same results, same files. A network with a periodic grid makes a file that 0.4.1 and

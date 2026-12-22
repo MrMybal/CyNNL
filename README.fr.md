@@ -74,6 +74,13 @@ target_link_libraries(my_app PRIVATE cynnl::vk)
 # Passer -I ${CYNNL_PUBLIC_SLANG_DIR} à slangc pour `import cynnl;` / `import cynnl_coopvec;`
 ```
 
+Une librairie bâtie sur CyNNL utilise `cynnl_import()`, qui n'ajoute CyNNL qu'une fois même si plusieurs librairies d'une même compilation le demandent :
+
+```cmake
+include(${CYNNL_DIR}/cmake/ImportCyNNL.cmake) # find_package(CyNNL) l'inclut déjà
+cynnl_import(FOR MaLibrairie VERSION 0.4.2 VULKAN ON)
+```
+
 Windows et Linux sont les cibles de CI. Les autres plateformes et constructeurs GPU doivent être validés sur le matériel réel. Consultez le [guide de compilation](Documentation/Documentation.html#/fr/quickstart/build).
 
 </details>

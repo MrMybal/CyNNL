@@ -52,6 +52,7 @@ foreach(_cynnl_target IN ITEMS cynnl::core cynnl::vk)
     endif()
 endforeach()
 unset(_cynnl_target)
+set_target_properties(cynnl::core PROPERTIES CYNNL_VERSION "@PROJECT_VERSION@")
 
 # Consumers compile shaders importing CyNNL's modules with the same pinned Slang release.
 if(NOT DEFINED CACHE{CYNNL_SLANG_VERSION})
@@ -61,6 +62,7 @@ endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
 include("${CMAKE_CURRENT_LIST_DIR}/SlangCompile.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/ImportCyNNL.cmake") # cynnl_import(): finds the targets above
 
 set(CyNNL_core_FOUND TRUE)
 if(TARGET cynnl::vk)

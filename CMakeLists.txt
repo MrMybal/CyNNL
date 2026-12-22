@@ -228,6 +228,7 @@ set_target_properties(cynnl_core PROPERTIES EXPORT_NAME core DEBUG_POSTFIX d)
 find_package(Threads REQUIRED)
 target_link_libraries(cynnl_core PUBLIC Threads::Threads)
 set_target_properties(cynnl_core PROPERTIES
+    CYNNL_VERSION "${PROJECT_VERSION}" # read by cynnl_import()
     CYNNL_PUBLIC_SLANG_DIR "${CYNNL_PUBLIC_SLANG_DIR}"
     CYNNL_PUBLIC_SLANG_DEPS "${CYNNL_PUBLIC_SLANG_DEPS}"
 )
@@ -303,7 +304,7 @@ endif()
 #   include/cynnl/third_party/          bundled Vulkan headers + volk.h (Vulkan builds)
 #   lib/                                cynnl_core, cynnl_vk, cynnl_volk (Debug: *d)
 #   lib/cmake/CyNNL/                    CyNNLConfig*.cmake, CyNNLTargets*.cmake,
-#                                       SlangCompile.cmake, EmbedSpv.cmake
+#                                       SlangCompile.cmake, EmbedSpv.cmake, ImportCyNNL.cmake
 #   share/cynnl/slang/                  public Slang modules (CYNNL_PUBLIC_SLANG_DIR)
 if(CYNNL_INSTALL)
     include(CMakePackageConfigHelpers)
@@ -379,6 +380,7 @@ if(CYNNL_INSTALL)
         "${PROJECT_BINARY_DIR}/CyNNLConfigVersion.cmake"
         cmake/SlangCompile.cmake
         cmake/EmbedSpv.cmake
+        cmake/ImportCyNNL.cmake
         DESTINATION "${CYNNL_INSTALL_CMAKEDIR}"
     )
 endif()
