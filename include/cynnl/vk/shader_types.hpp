@@ -25,6 +25,9 @@
 namespace cynnl::vk {
 
 // One encoding of a composite encoding (Slang CynnlEncodingSliceDesc).
+// EncodingSliceDesc::gridFlags (Slang CYNNL_GRID_FLAG_PERIODIC): EncodingConfig::periodic
+inline constexpr uint32_t kGridFlagPeriodic = 1u;
+
 struct EncodingSliceDesc {
     uint32_t type = 0;              // cynnl::EncodingType
     uint32_t inputOffset = 0;
@@ -35,7 +38,7 @@ struct EncodingSliceDesc {
     uint32_t levelOffset = 0;       // first GridLevelDesc of this slice
     uint32_t numLevelsOrFreqs = 0;  // numFrequencies | numBins | shDegree | numLevels
     uint32_t auxFlagOrFeatures = 0; // includeIdentity | normalizeInput | featuresPerLevel
-    uint32_t pad0 = 0;
+    uint32_t gridFlags = 0;         // Grid2D: kGridFlagPeriodic (v0.4.2; padding before)
     uint32_t pad1 = 0;
     uint32_t pad2 = 0;
 };

@@ -74,6 +74,10 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
 - **Shared SPIR-V loader**: `SpirvLibrary(programs)` serves the program table of any library, no longer
   CyNNL's only. A `.spv` file that is there but cannot be read is now an error of `loadDirectory()`, no
   longer a missing file.
+- **Periodic grid** (new, opt-in): `EncodingConfig::periodic`, for Grid2D (`makeGrid2D(..., true)`), makes
+  the grid repeat without a seam, on the CPU, on every GPU path and in the inline evaluators. The default
+  changes nothing: same results, same files. A network with a periodic grid makes a file that 0.4.1 and
+  older refuse. `EncodingSliceDesc::pad0` is now `gridFlags`, in C++ and in Slang (same layout).
 
 ## Changes in 0.4.1
 

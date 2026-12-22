@@ -88,4 +88,17 @@ inline constexpr float kSphericalHarmonicsMaxInput = 1099511627776.0f; // 2^40
     return std::clamp(sanitizeInput(x), -kSphericalHarmonicsMaxInput, kSphericalHarmonicsMaxInput);
 }
 
+// ---------------------------------------------------------------------------
+// Grid2D: position in [0, 1] and vertex after vertex i of N cells (EncodingConfig::periodic)
+// ---------------------------------------------------------------------------
+// x - floor(x) can round to 1 for a tiny negative x: it is then the last vertex, which is the first.
+[[nodiscard]] inline float gridCoordinate(float x, bool periodic) noexcept {
+    x = sanitizeInput(x);
+    return periodic ? x - std::floor(x) : std::clamp(x, 0.0f, 1.0f);
+}
+
+[[nodiscard]] constexpr uint32_t gridNextVertex(uint32_t i, uint32_t N, bool periodic) noexcept {
+    return periodic && i + 1u == N ? 0u : i + 1u;
+}
+
 } // namespace cynnl

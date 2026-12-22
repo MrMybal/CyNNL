@@ -94,7 +94,9 @@ private:
 
 void writeEncodingConfig(ByteWriter& w, const EncodingConfig& cfg) {
     w.writePod(static_cast<uint8_t>(cfg.type));
-    w.writePod(static_cast<uint8_t>(cfg.includeIdentity ? 1 : 0));
+    // Bit 0: includeIdentity. Bit 1: periodic (v0.4.2); older versions refuse the file rather than
+    // read a periodic grid as a plain one.
+    w.writePod(static_cast<uint8_t>((cfg.includeIdentity ? 1u : 0u) | (cfg.periodic ? 2u : 0u)));
     w.writePod(static_cast<uint8_t>(cfg.normalizeInput ? 1 : 0));
     w.writePod(static_cast<uint8_t>(cfg.alignOutputTo16 ? 1 : 0));
     w.writePod(cfg.inputDim);
@@ -123,11 +125,12 @@ bool readEncodingConfig(ByteReader& r, EncodingConfig& cfg, uint32_t depth = 0) 
     if (!r.readPod(typeU8) || !r.readPod(incId) || !r.readPod(normIn) || !r.readPod(align16)) {
         return false;
     }
-    if (typeU8 > static_cast<uint8_t>(EncodingType::Composite) || incId > 1u || normIn > 1u || align16 > 1u) {
+    if (typeU8 > static_cast<uint8_t>(EncodingType::Composite) || incId > 3u || normIn > 1u || align16 > 1u) {
         return false;
     }
     cfg.type = static_cast<EncodingType>(typeU8);
-    cfg.includeIdentity = (incId != 0u);
+    cfg.includeIdentity = (incId & 1u) != 0u;
+    cfg.periodic = (incId & 2u) != 0u;
     cfg.normalizeInput = (normIn != 0u);
     cfg.alignOutputTo16 = (align16 != 0u);
 

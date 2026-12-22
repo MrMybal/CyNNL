@@ -15,7 +15,7 @@ public struct CynnlEncodingSliceDesc {
     public uint levelOffset;       // First index into gGridLevels
     public uint numLevelsOrFreqs;  // numFrequencies | numBins | shDegree | numLevels
     public uint auxFlagOrFeatures; // includeIdentity | normalizeInput | featuresPerLevel
-    public uint pad0;
+    public uint gridFlags;         // Grid2D: CYNNL_GRID_FLAG_PERIODIC (v0.4.2; padding before)
     public uint pad1;
     public uint pad2;
 };
@@ -164,8 +164,8 @@ public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEnc
     }
 
     case CYNNL_ENC_GRID_2D: {
-        float u = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
-        float v = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
+        float u = cynnlGridCoord(inVec[inBase + 0u], sl.gridFlags);
+        float v = cynnlGridCoord(inVec[inBase + 1u], sl.gridFlags);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -178,6 +178,8 @@ public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEnc
             uint iy = min(uint(floor(py)), N - 1u);
             float fx = px - float(ix);
             float fy = py - float(iy);
+            uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+            uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
             float w00 = (1.0 - fx) * (1.0 - fy);
             float w10 = fx * (1.0 - fy);
@@ -186,9 +188,9 @@ public void cynnlEncodeSlice<TGridLevels : ICynnlArray<CynnlGridLevelDesc>, TEnc
 
             uint base = netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
             uint i00 = base + (iy * stride + ix) * F;
-            uint i10 = base + (iy * stride + (ix + 1u)) * F;
-            uint i01 = base + ((iy + 1u) * stride + ix) * F;
-            uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+            uint i10 = base + (iy * stride + ix1) * F;
+            uint i01 = base + (iy1 * stride + ix) * F;
+            uint i11 = base + (iy1 * stride + ix1) * F;
 
             for (uint f = 0u; f < F; ++f) {
                 outVec[outBase + l * F + f] =
@@ -262,8 +264,8 @@ public void cynnlEncodeSliceBackwardParams<TGridLevels : ICynnlArray<CynnlGridLe
     uint outBase = sl.outOffset;
 
     if (sl.type == CYNNL_ENC_GRID_2D) {
-        float u = clamp(cynnlSanitizeInput(inVec[inBase + 0u]), 0.0, 1.0);
-        float v = clamp(cynnlSanitizeInput(inVec[inBase + 1u]), 0.0, 1.0);
+        float u = cynnlGridCoord(inVec[inBase + 0u], sl.gridFlags);
+        float v = cynnlGridCoord(inVec[inBase + 1u], sl.gridFlags);
         uint L = sl.numLevelsOrFreqs;
         uint F = sl.auxFlagOrFeatures;
         for (uint l = 0u; l < L; ++l) {
@@ -276,6 +278,8 @@ public void cynnlEncodeSliceBackwardParams<TGridLevels : ICynnlArray<CynnlGridLe
             uint iy = min(uint(floor(py)), N - 1u);
             float fx = px - float(ix);
             float fy = py - float(iy);
+            uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+            uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
             float w00 = (1.0 - fx) * (1.0 - fy);
             float w10 = fx * (1.0 - fy);
@@ -284,9 +288,9 @@ public void cynnlEncodeSliceBackwardParams<TGridLevels : ICynnlArray<CynnlGridLe
 
             uint base = netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
             uint i00 = base + (iy * stride + ix) * F;
-            uint i10 = base + (iy * stride + (ix + 1u)) * F;
-            uint i01 = base + ((iy + 1u) * stride + ix) * F;
-            uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+            uint i10 = base + (iy * stride + ix1) * F;
+            uint i01 = base + (iy1 * stride + ix) * F;
+            uint i11 = base + (iy1 * stride + ix1) * F;
 
             for (uint f = 0u; f < F; ++f) {
                 float g = dOutVec[outBase + l * F + f];
@@ -373,8 +377,8 @@ public void cynnlEncodeGrid2DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>,
     float2 uvIn,
     inout float outVec[CYNNL_MAX_HIDDEN])
 {
-    float u = clamp(cynnlSanitizeInput(uvIn.x), 0.0, 1.0);
-    float v = clamp(cynnlSanitizeInput(uvIn.y), 0.0, 1.0);
+    float u = cynnlGridCoord(uvIn.x, sl.gridFlags);
+    float v = cynnlGridCoord(uvIn.y, sl.gridFlags);
     uint L = sl.numLevelsOrFreqs;
     uint F = sl.auxFlagOrFeatures;
     uint outBase = sl.outOffset;
@@ -389,6 +393,8 @@ public void cynnlEncodeGrid2DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>,
         uint iy = min(uint(floor(py)), N - 1u);
         float fx = px - float(ix);
         float fy = py - float(iy);
+        uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+        uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
         float w00 = (1.0 - fx) * (1.0 - fy);
         float w10 = fx * (1.0 - fy);
@@ -397,9 +403,9 @@ public void cynnlEncodeGrid2DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>,
 
         uint base = netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
         uint i00 = base + (iy * stride + ix) * F;
-        uint i10 = base + (iy * stride + (ix + 1u)) * F;
-        uint i01 = base + ((iy + 1u) * stride + ix) * F;
-        uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+        uint i10 = base + (iy * stride + ix1) * F;
+        uint i01 = base + (iy1 * stride + ix) * F;
+        uint i11 = base + (iy1 * stride + ix1) * F;
 
         // Pairs need an even index: a grid with F = 1 can end on an odd one.
         bool pairs = ((F | base) & 1u) == 0u;

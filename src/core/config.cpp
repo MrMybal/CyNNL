@@ -66,9 +66,10 @@ EncodingConfig EncodingConfig::makeSphericalHarmonics(uint32_t degree, bool norm
 }
 
 EncodingConfig EncodingConfig::makeGrid2D(uint32_t levels, uint32_t featuresPerLevel,
-                                          uint32_t baseRes, float perLevelScale) {
+                                          uint32_t baseRes, float perLevelScale, bool periodic) {
     EncodingConfig c;
     c.type = EncodingType::MultiResGrid2D;
+    c.periodic = periodic;
     c.inputDim = 2;
     c.numLevels = levels;
     c.featuresPerLevel = featuresPerLevel;
@@ -201,6 +202,9 @@ Status validateEncodingImpl(const EncodingConfig& cfg, uint32_t depth, EncodingF
     }
     if (cfg.inputDim > kMaxEncodingInputDim) {
         return invalid("Encoding inputDim must be <= " + std::to_string(kMaxEncodingInputDim));
+    }
+    if (cfg.periodic && cfg.type != EncodingType::MultiResGrid2D) {
+        return invalid("periodic is for MultiResGrid2D only");
     }
 
     const uint64_t inD = cfg.inputDim;
@@ -461,6 +465,7 @@ Status compareEncoding(const EncodingConfig& a, const EncodingConfig& b, const s
         if (a.featuresPerLevel != b.featuresPerLevel) return diff("encoding.featuresPerLevel");
         if (a.baseResolution != b.baseResolution) return diff("encoding.baseResolution");
         if (a.perLevelScale != b.perLevelScale) return diff("encoding.perLevelScale");
+        if (a.periodic != b.periodic) return diff("encoding.periodic");
         if (a.type == EncodingType::MultiResHashGrid3D && a.log2HashmapSize != b.log2HashmapSize) {
             return diff("encoding.log2HashmapSize");
         }

@@ -187,8 +187,8 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
-            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float u = cynnlGridCoord(gInputs[inBase + 0u], sl.gridFlags);
+            float v = cynnlGridCoord(gInputs[inBase + 1u], sl.gridFlags);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -201,6 +201,8 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 uint iy = min(uint(floor(py)), N - 1u);
                 float fx = px - float(ix);
                 float fy = py - float(iy);
+                uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+                uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
                 float w00 = (1.0 - fx) * (1.0 - fy);
                 float w10 = fx * (1.0 - fy);
@@ -209,9 +211,9 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
 
                 uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
                 uint i00 = base + (iy * stride + ix) * F;
-                uint i10 = base + (iy * stride + (ix + 1u)) * F;
-                uint i01 = base + ((iy + 1u) * stride + ix) * F;
-                uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+                uint i10 = base + (iy * stride + ix1) * F;
+                uint i01 = base + (iy1 * stride + ix) * F;
+                uint i11 = base + (iy1 * stride + ix1) * F;
 
                 // Pairs need an even index: a grid with F = 1 can end on an odd one.
                 bool pairs = ((F | base) & 1u) == 0u;

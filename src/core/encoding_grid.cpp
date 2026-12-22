@@ -255,14 +255,15 @@ public:
                  std::span<float> outputs, uint32_t sampleCount) const override {
         const uint32_t L = cfg_.numLevels;
         const uint32_t F = cfg_.featuresPerLevel;
+        const bool periodic = cfg_.periodic;
 
         parallelFor(sampleCount, [&](uint32_t begin, uint32_t end, uint32_t) {
             for (uint32_t s = begin; s < end; ++s) {
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 float* out = outputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
-                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const float u = gridCoordinate(in[0], periodic);
+                const float v = gridCoordinate(in[1], periodic);
 
                 for (uint32_t l = 0; l < L; ++l) {
                     const auto& lvl = levels_[l];
@@ -275,6 +276,8 @@ public:
                     const uint32_t iy = std::min(static_cast<uint32_t>(std::floor(py)), N - 1u);
                     const float fx = px - static_cast<float>(ix);
                     const float fy = py - static_cast<float>(iy);
+                    const uint32_t ix1 = gridNextVertex(ix, N, periodic);
+                    const uint32_t iy1 = gridNextVertex(iy, N, periodic);
 
                     const float w00 = (1.0f - fx) * (1.0f - fy);
                     const float w10 = fx * (1.0f - fy);
@@ -283,9 +286,9 @@ public:
 
                     const float* base = params.data() + lvl.paramOffset;
                     const float* p00 = base + (iy * stride + ix) * F;
-                    const float* p10 = base + (iy * stride + (ix + 1u)) * F;
-                    const float* p01 = base + ((iy + 1u) * stride + ix) * F;
-                    const float* p11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+                    const float* p10 = base + (iy * stride + ix1) * F;
+                    const float* p01 = base + (iy1 * stride + ix) * F;
+                    const float* p11 = base + (iy1 * stride + ix1) * F;
 
                     float* dst = out + l * F;
                     for (uint32_t f = 0; f < F; ++f) {
@@ -301,6 +304,7 @@ public:
                   std::span<float> dInputs, uint32_t sampleCount) const override {
         const uint32_t L = cfg_.numLevels;
         const uint32_t F = cfg_.featuresPerLevel;
+        const bool periodic = cfg_.periodic;
         const bool needParams = !dParams.empty();
         const bool needInputs = !dInputs.empty();
         if (!needParams && !needInputs) {
@@ -316,10 +320,10 @@ public:
                 const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
                 const float* dOut = dOutputs.data() + static_cast<size_t>(s) * outDim_;
 
-                const bool uInBounds = (in[0] >= 0.0f && in[0] <= 1.0f);
-                const bool vInBounds = (in[1] >= 0.0f && in[1] <= 1.0f);
-                const float u = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f);
-                const float v = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f);
+                const bool uInBounds = periodic ? std::isfinite(in[0]) : (in[0] >= 0.0f && in[0] <= 1.0f);
+                const bool vInBounds = periodic ? std::isfinite(in[1]) : (in[1] >= 0.0f && in[1] <= 1.0f);
+                const float u = gridCoordinate(in[0], periodic);
+                const float v = gridCoordinate(in[1], periodic);
 
                 float du = 0.0f;
                 float dv = 0.0f;
@@ -339,6 +343,8 @@ public:
                     const uint32_t iy = std::min(static_cast<uint32_t>(std::floor(py)), N - 1u);
                     const float fx = px - static_cast<float>(ix);
                     const float fy = py - static_cast<float>(iy);
+                    const uint32_t ix1 = gridNextVertex(ix, N, periodic);
+                    const uint32_t iy1 = gridNextVertex(iy, N, periodic);
 
                     const float w00 = (1.0f - fx) * (1.0f - fy);
                     const float w10 = fx * (1.0f - fy);
@@ -346,9 +352,9 @@ public:
                     const float w11 = fx * fy;
 
                     const uint32_t i00 = (iy * stride + ix) * F;
-                    const uint32_t i10 = (iy * stride + (ix + 1u)) * F;
-                    const uint32_t i01 = ((iy + 1u) * stride + ix) * F;
-                    const uint32_t i11 = ((iy + 1u) * stride + (ix + 1u)) * F;
+                    const uint32_t i10 = (iy * stride + ix1) * F;
+                    const uint32_t i01 = (iy1 * stride + ix) * F;
+                    const uint32_t i11 = (iy1 * stride + ix1) * F;
 
                     const float* g = dOut + l * F;
 
@@ -396,17 +402,19 @@ public:
                                                                   uint32_t* entries, float* weights) {
             const float* in = inputs.data() + static_cast<size_t>(s) * 2u;
             const uint32_t N = lvl.resolution;
-            const float px = std::clamp(sanitizeInput(in[0]), 0.0f, 1.0f) * static_cast<float>(N);
-            const float py = std::clamp(sanitizeInput(in[1]), 0.0f, 1.0f) * static_cast<float>(N);
+            const float px = gridCoordinate(in[0], periodic) * static_cast<float>(N);
+            const float py = gridCoordinate(in[1], periodic) * static_cast<float>(N);
             const uint32_t ix = std::min(static_cast<uint32_t>(std::floor(px)), N - 1u);
             const uint32_t iy = std::min(static_cast<uint32_t>(std::floor(py)), N - 1u);
             const float fx = px - static_cast<float>(ix);
             const float fy = py - static_cast<float>(iy);
-            const uint32_t i00 = iy * (N + 1u) + ix;
-            entries[0] = i00;
-            entries[1] = i00 + 1u;
-            entries[2] = i00 + N + 1u;
-            entries[3] = i00 + N + 2u;
+            const uint32_t row0 = iy * (N + 1u);
+            const uint32_t row1 = gridNextVertex(iy, N, periodic) * (N + 1u);
+            const uint32_t ix1 = gridNextVertex(ix, N, periodic);
+            entries[0] = row0 + ix;
+            entries[1] = row0 + ix1;
+            entries[2] = row1 + ix;
+            entries[3] = row1 + ix1;
             weights[0] = (1.0f - fx) * (1.0f - fy);
             weights[1] = fx * (1.0f - fy);
             weights[2] = (1.0f - fx) * fy;

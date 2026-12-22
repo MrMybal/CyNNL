@@ -259,6 +259,71 @@ TEST_CASE("B9: grids with one feature do not shift the FP16 reads of the grids a
     }
 }
 
+TEST_CASE("Periodic Grid2D: every GPU path matches the CPU across the edges, training included") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    NetworkConfig cfg;
+    cfg.encoding = EncodingConfig::makeComposite(4, {
+        {0, EncodingConfig::makeGrid2D(3, 2, 8, 2.0f, true)},
+        {2, EncodingConfig::makeGrid2D(2, 4, 4, 2.0f, false)}}, true);
+    cfg.mlp.hiddenWidth = 16;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 2;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpu = cpuRes.value();
+    Rng rng(12);
+    for (auto& p : cpu.encMasterParams()) p = rng.nextUniform(-1.0f, 1.0f);
+    constexpr uint32_t N = 64;
+    std::vector<float> inputs(N * 4), targets(N * 2), expected(N * 2);
+    for (uint32_t s = 0; s < N; ++s) {
+        const bool edge = s % 2u == 0u; // around the seam, or anywhere in [-3, 3]
+        for (uint32_t d = 0; d < 2u; ++d) {
+            inputs[s * 4u + d] = edge ? 1.0f + rng.nextUniform(-0.03f, 0.03f) : rng.nextUniform(-3.0f, 3.0f);
+            inputs[s * 4u + 2u + d] = rng.nextUniform(-0.2f, 1.2f);
+        }
+    }
+    for (auto& t : targets) t = rng.nextUniform(-0.5f, 0.5f);
+
+    cpu.infer(inputs, expected, N, false);
+    for (const ExecutionBackend backend : inferBackends(h)) {
+        for (const bool fused : {true, false}) {
+            const auto out = gpuInfer(h, cpu, inputs, backend, fused);
+            float maxDiff = 0.0f;
+            for (size_t i = 0; i < out.size(); ++i) maxDiff = std::max(maxDiff, std::fabs(out[i] - expected[i]));
+            CAPTURE(std::string(executionBackendName(backend)));
+            CAPTURE(fused);
+            CHECK(maxDiff < 2e-2f);
+        }
+    }
+
+    // One training step: the gradients of the edge vertices land on the same parameters
+    auto vkRes = VkNetwork::create(h.ctx(), {cfg, N, ExecutionBackend::GpuFp16, ExecutionBackend::GpuFp16});
+    REQUIRE(vkRes.ok());
+    auto& gpu = vkRes.value();
+    REQUIRE(gpu.uploadFromCpu(h.queue(), h.commandPool(), cpu).ok());
+    auto inBuf = h.makeHostStorageBuffer(inputs);
+    auto tgtBuf = h.makeHostStorageBuffer(targets);
+    REQUIRE(submitOneShot(h.ctx(), h.queue(), h.commandPool(), [&](VkCommandBuffer cmd) {
+        gpu.recordTrainStep(cmd, inBuf.slice(), tgtBuf.slice(), N);
+    }).ok());
+    const auto before = cpu.encMasterParams();
+    (void)cpu.trainStep(inputs, targets, N);
+    auto after = CpuNetwork::create(cfg);
+    REQUIRE(after.ok());
+    REQUIRE(gpu.downloadToCpu(h.queue(), h.commandPool(), after.value()).ok());
+    // Adam moves each touched parameter by about the learning rate: the same ones must have moved
+    size_t moved = 0, different = 0;
+    for (size_t i = 0; i < before.size(); ++i) {
+        const bool onCpu = cpu.encMasterParams()[i] != before[i];
+        const bool onGpu = after.value().encMasterParams()[i] != before[i];
+        moved += onCpu ? 1u : 0u;
+        different += onCpu != onGpu ? 1u : 0u;
+    }
+    CHECK(moved > 200u);
+    CHECK(different == 0u);
+}
+
 TEST_CASE("SpirvLibrary serves the programs of another library") {
     static constexpr SpirvProgramInfo kTable[] = {{"lib_a", "a.slang", "mainA", "spirv_1_5", "", ""},
                                                   {"lib_b", "b.slang", "mainB", "spirv_1_5", "", ""}};

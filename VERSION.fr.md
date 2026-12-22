@@ -85,6 +85,11 @@ chargent comme avant.
 - **Chargeur SPIR-V en commun** : `SpirvLibrary(programs)` sert la table de programmes de n’importe quelle
   librairie, plus seulement celle de CyNNL. Un fichier `.spv` présent mais illisible est maintenant une
   erreur de `loadDirectory()`, et non plus un fichier absent.
+- **Grille périodique** (nouveau, à activer) : `EncodingConfig::periodic`, pour Grid2D
+  (`makeGrid2D(..., true)`), fait se répéter la grille sans couture, sur CPU, sur tous les chemins GPU et dans
+  les évaluateurs inline. Par défaut rien ne change : mêmes résultats, mêmes fichiers. Un réseau à grille
+  périodique donne un fichier que la 0.4.1 et les versions précédentes refusent. `EncodingSliceDesc::pad0`
+  devient `gridFlags`, en C++ et en Slang (même disposition).
 
 ## Changements de la 0.4.1
 

@@ -154,8 +154,8 @@ public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
         }
 
         case CYNNL_ENC_GRID_2D: {
-            float u = clamp(cynnlSanitizeInput(gInputs[inBase + 0u]), 0.0, 1.0);
-            float v = clamp(cynnlSanitizeInput(gInputs[inBase + 1u]), 0.0, 1.0);
+            float u = cynnlGridCoord(gInputs[inBase + 0u], sl.gridFlags);
+            float v = cynnlGridCoord(gInputs[inBase + 1u], sl.gridFlags);
             uint L = sl.numLevelsOrFreqs;
             uint F = sl.auxFlagOrFeatures;
             for (uint l = 0u; l < L; ++l) {
@@ -168,6 +168,8 @@ public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
                 uint iy = min(uint(floor(py)), N - 1u);
                 float fx = px - float(ix);
                 float fy = py - float(iy);
+                uint ix1 = cynnlGridNext(ix, N, sl.gridFlags);
+                uint iy1 = cynnlGridNext(iy, N, sl.gridFlags);
 
                 float w00 = (1.0 - fx) * (1.0 - fy);
                 float w10 = fx * (1.0 - fy);
@@ -176,9 +178,9 @@ public void mainEncodeForward(uint3 cynnlGid : SV_GroupID, uint3 cynnlGtid : SV_
 
                 uint base = pc.netEncBaseOffset + sl.paramOffset + lvl.paramOffset;
                 uint i00 = base + (iy * stride + ix) * F;
-                uint i10 = base + (iy * stride + (ix + 1u)) * F;
-                uint i01 = base + ((iy + 1u) * stride + ix) * F;
-                uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
+                uint i10 = base + (iy * stride + ix1) * F;
+                uint i01 = base + (iy1 * stride + ix) * F;
+                uint i11 = base + (iy1 * stride + ix1) * F;
 
                 for (uint f = 0u; f < F; ++f) {
                     gEncodedOut[outBase + l * F + f] =

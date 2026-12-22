@@ -20,7 +20,7 @@ public void mainShaderTypes(uint3 tid : SV_DispatchThreadID) {
     CynnlEncodingSliceDesc s = gSlices[1];
     gOut[0] = s.type; gOut[1] = s.inputOffset; gOut[2] = s.inputDim; gOut[3] = s.outOffset;
     gOut[4] = s.outDim; gOut[5] = s.paramOffset; gOut[6] = s.levelOffset; gOut[7] = s.numLevelsOrFreqs;
-    gOut[8] = s.auxFlagOrFeatures; gOut[9] = s.pad0; gOut[10] = s.pad1; gOut[11] = s.pad2;
+    gOut[8] = s.auxFlagOrFeatures; gOut[9] = s.gridFlags; gOut[10] = s.pad1; gOut[11] = s.pad2;
 
     CynnlGridLevelDesc g = gLevels[1];
     gOut[12] = g.resolution; gOut[13] = g.entryCount; gOut[14] = g.paramOffset; gOut[15] = g.isDense;

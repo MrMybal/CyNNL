@@ -32,6 +32,17 @@ public float3 cynnlSphericalHarmonicsInput(float3 v) {
     return clamp(v, -1099511627776.0, 1099511627776.0);
 }
 
+// Grid2D (cynnl::gridCoordinate, cynnl::gridNextVertex): position in [0, 1], and the vertex after vertex
+// i of N cells. gridFlags: CynnlEncodingSliceDesc::gridFlags.
+public static const uint CYNNL_GRID_FLAG_PERIODIC = 1u;
+public float cynnlGridCoord(float x, uint gridFlags) {
+    x = cynnlSanitizeInput(x);
+    return (gridFlags & CYNNL_GRID_FLAG_PERIODIC) != 0u ? x - floor(x) : clamp(x, 0.0, 1.0);
+}
+public uint cynnlGridNext(uint i, uint N, uint gridFlags) {
+    return ((gridFlags & CYNNL_GRID_FLAG_PERIODIC) != 0u && i + 1u == N) ? 0u : i + 1u;
+}
+
 // Frequency encoding, exact argument reduction (cynnl::frequencyReduceTurns): for octave k,
 // t = x * 2^(k-1), r = |t| < 2^24 ? t - floor(t) : 0, phase = CYNNL_FREQ_TWO_PI * r.
 public static const float CYNNL_FREQ_TWO_PI = 6.28318530717958647692;

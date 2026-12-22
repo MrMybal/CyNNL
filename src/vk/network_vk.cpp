@@ -345,6 +345,7 @@ Status flattenEncoding(const EncodingConfig& cfg,
     case EncodingType::MultiResHashGrid3D:
         d.numLevelsOrFreqs = cfg.numLevels;
         d.auxFlagOrFeatures = cfg.featuresPerLevel;
+        d.gridFlags = cfg.periodic ? kGridFlagPeriodic : 0u;
         for (const auto& lvl : enc.gridLevels()) {
             outLevels.push_back(GpuGridLevelDesc{
                 .resolution = lvl.resolution,

@@ -74,6 +74,10 @@ struct EncodingConfig {
     uint32_t baseResolution = 16;
     float perLevelScale = 1.5f;
     uint32_t log2HashmapSize = 19; // HashGrid3D only: T = 2^log2HashmapSize
+    // Grid2D only (v0.4.2): the grid repeats, without a seam. The inputs are taken modulo 1 instead of
+    // being clamped to [0, 1], and the last row and column of each level are its first ones (they keep
+    // their place among the parameters, unused). For tiling textures.
+    bool periodic = false;
 
     // CompositeEncoding
     std::vector<EncodingSlice> slices;
@@ -93,7 +97,7 @@ struct EncodingConfig {
     static EncodingConfig makeOneBlob(uint32_t dim, uint32_t numBins = 16);
     static EncodingConfig makeSphericalHarmonics(uint32_t degree = 3, bool normalize = true);
     static EncodingConfig makeGrid2D(uint32_t levels, uint32_t featuresPerLevel,
-                                     uint32_t baseRes, float perLevelScale);
+                                     uint32_t baseRes, float perLevelScale, bool periodic = false);
     static EncodingConfig makeHashGrid3D(uint32_t levels, uint32_t featuresPerLevel,
                                          uint32_t baseRes, float perLevelScale,
                                          uint32_t log2HashmapSize);
