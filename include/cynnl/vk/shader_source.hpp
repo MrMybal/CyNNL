@@ -16,6 +16,12 @@
 // A program the source does not have falls back to the embedded one; built without embedded
 // SPIR-V (CYNNL_EMBED_SPIRV=OFF, CYNNL_EMBEDDED_SPIRV=0), a missing required program makes
 // VkNetwork::create fail, and a missing optional one (DP4a, CoopMat, CoopVec) disables that path.
+//
+// A library built on CyNNL uses the same types for its own programs (v0.4.2): it describes them in a
+// table of SpirvProgramInfo and builds its SpirvLibrary with it, instead of a copy of this file:
+//
+//     std::span<const cynnl::vk::SpirvProgramInfo> mylib::vk::spirvPrograms() noexcept;
+//     cynnl::vk::SpirvLibrary spirv(mylib::vk::spirvPrograms());
 
 #pragma once
 
@@ -30,7 +36,7 @@
 
 namespace cynnl::vk {
 
-// One compute program (one line of src/vk/programs.inc). Strings are static.
+// One compute program (for CyNNL, one line of src/vk/programs.inc). Strings are static.
 struct SpirvProgramInfo {
     const char* name;         // <name>.spv, key of IShaderBinarySource::spirv()
     const char* source;       // file in shaders/kernels/
@@ -43,6 +49,9 @@ struct SpirvProgramInfo {
 // Every program cynnl_vk may load, in the order of programs.inc.
 [[nodiscard]] std::span<const SpirvProgramInfo> spirvPrograms() noexcept;
 [[nodiscard]] const SpirvProgramInfo* findSpirvProgram(std::string_view name) noexcept;
+// Same, in the table of another library (v0.4.2).
+[[nodiscard]] const SpirvProgramInfo* findSpirvProgram(std::span<const SpirvProgramInfo> programs,
+                                                       std::string_view name) noexcept;
 
 // True when this build of cynnl_vk embeds the SPIR-V of every program.
 [[nodiscard]] bool hasEmbeddedSpirv() noexcept;
@@ -64,27 +73,34 @@ public:
 // An IShaderBinarySource that owns copies of the programs it is given (memory or files).
 class SpirvLibrary final : public IShaderBinarySource {
 public:
+    // CyNNL's programs.
     SpirvLibrary();
+    // The programs of another library (v0.4.2). The table must outlive this object (static).
+    explicit SpirvLibrary(std::span<const SpirvProgramInfo> programs);
     ~SpirvLibrary() override;
     SpirvLibrary(SpirvLibrary&&) noexcept;
     SpirvLibrary& operator=(SpirvLibrary&&) noexcept;
     SpirvLibrary(const SpirvLibrary&) = delete;
     SpirvLibrary& operator=(const SpirvLibrary&) = delete;
 
-    // Copies a program (replaces one of the same name). The name must be one of spirvPrograms().
+    // Copies a program (replaces one of the same name). The name must be one of programs().
     Status add(std::string_view name, std::span<const uint32_t> words);
     // Same, from the bytes of a .spv file (size a multiple of 4, host byte order).
     Status addBytes(std::string_view name, std::span<const std::byte> bytes);
-    // Reads <directory>/<name>.spv for every program of spirvPrograms(); returns how many were
+    // Reads <directory>/<name>.spv for every program of programs(); returns how many were
     // read. requireAll: a missing file is an error (nothing is kept from this call then).
     Result<uint32_t> loadDirectory(const std::filesystem::path& directory, bool requireAll = false);
 
     [[nodiscard]] std::span<const uint32_t> spirv(std::string_view name) const override;
-    [[nodiscard]] uint32_t size() const noexcept;
+    // The table this library was built with (v0.4.2).
+    [[nodiscard]] std::span<const SpirvProgramInfo> programs() const noexcept { return table_; }
+    [[nodiscard]] uint32_t size() const noexcept; // programs held
     void clear() noexcept;
 
 private:
     struct Impl;
+    [[nodiscard]] Impl& storage();
+    std::span<const SpirvProgramInfo> table_;
     std::unique_ptr<Impl> impl_;
 };
 

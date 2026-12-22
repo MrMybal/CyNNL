@@ -71,6 +71,9 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
 - **Shared files** (new, `cynnl/core/file_io.hpp`): the safe save of B1 is public, `writeFileAtomically()`,
   with `readWholeFile()` and the checks of a section table that cannot wrap around, `rangeWithin()`,
   `fileSection()`, `copySection()`. `.cynnl` files and the pipeline cache of `HeadlessHost` use them.
+- **Shared SPIR-V loader**: `SpirvLibrary(programs)` serves the program table of any library, no longer
+  CyNNL's only. A `.spv` file that is there but cannot be read is now an error of `loadDirectory()`, no
+  longer a missing file.
 
 ## Changes in 0.4.1
 

@@ -3,10 +3,11 @@
 
 #include "cynnl/vk/shader_source.hpp"
 
-#include <array>
+#include "cynnl/core/file_io.hpp"
+
 #include <cstring>
-#include <fstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -32,9 +33,9 @@ constexpr size_t kProgramCount = sizeof(kPrograms) / sizeof(kPrograms[0]);
 constexpr uint32_t kSpirvMagic = 0x07230203u;
 constexpr size_t kSpirvHeaderWords = 5u;
 
-int64_t programIndex(std::string_view name) noexcept {
-    for (size_t i = 0; i < kProgramCount; ++i) {
-        if (name == kPrograms[i].name) {
+int64_t programIndex(std::span<const SpirvProgramInfo> programs, std::string_view name) noexcept {
+    for (size_t i = 0; i < programs.size(); ++i) {
+        if (name == programs[i].name) {
             return static_cast<int64_t>(i);
         }
     }
@@ -52,9 +53,14 @@ std::span<const SpirvProgramInfo> spirvPrograms() noexcept {
     return {kPrograms, kProgramCount};
 }
 
+const SpirvProgramInfo* findSpirvProgram(std::span<const SpirvProgramInfo> programs,
+                                         std::string_view name) noexcept {
+    const int64_t i = programIndex(programs, name);
+    return i < 0 ? nullptr : &programs[static_cast<size_t>(i)];
+}
+
 const SpirvProgramInfo* findSpirvProgram(std::string_view name) noexcept {
-    const int64_t i = programIndex(name);
-    return i < 0 ? nullptr : &kPrograms[i];
+    return findSpirvProgram(spirvPrograms(), name);
 }
 
 bool hasEmbeddedSpirv() noexcept {
@@ -88,27 +94,35 @@ Status validateSpirv(std::span<const uint32_t> words, std::string_view what) {
 // ---------------------------------------------------------------------------------------------
 
 struct SpirvLibrary::Impl {
-    std::array<std::vector<uint32_t>, kProgramCount> programs;
+    std::vector<std::vector<uint32_t>> programs; // same order as the table
 };
 
-SpirvLibrary::SpirvLibrary() : impl_(std::make_unique<Impl>()) {}
+SpirvLibrary::SpirvLibrary() : SpirvLibrary(spirvPrograms()) {}
+SpirvLibrary::SpirvLibrary(std::span<const SpirvProgramInfo> programs)
+    : table_(programs) {}
 SpirvLibrary::~SpirvLibrary() = default;
 SpirvLibrary::SpirvLibrary(SpirvLibrary&&) noexcept = default;
 SpirvLibrary& SpirvLibrary::operator=(SpirvLibrary&&) noexcept = default;
 
+// Created on first use, and again after a move.
+SpirvLibrary::Impl& SpirvLibrary::storage() {
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+        impl_->programs.resize(table_.size());
+    }
+    return *impl_;
+}
+
 Status SpirvLibrary::add(std::string_view name, std::span<const uint32_t> words) {
-    const int64_t i = programIndex(name);
+    const int64_t i = programIndex(table_, name);
     if (i < 0) {
         return Status::error(StatusCode::InvalidArgument,
-                             "SpirvLibrary::add: '" + std::string(name) + "' is not a CyNNL program");
+                             "SpirvLibrary::add: '" + std::string(name) + "' is not a program of this library");
     }
     if (Status st = validateSpirv(words, name); !st.ok()) {
         return st;
     }
-    if (!impl_) {
-        impl_ = std::make_unique<Impl>();
-    }
-    impl_->programs[static_cast<size_t>(i)].assign(words.begin(), words.end());
+    storage().programs[static_cast<size_t>(i)].assign(words.begin(), words.end());
     return Status::success();
 }
 
@@ -125,46 +139,40 @@ Status SpirvLibrary::addBytes(std::string_view name, std::span<const std::byte> 
 }
 
 Result<uint32_t> SpirvLibrary::loadDirectory(const std::filesystem::path& directory, bool requireAll) {
-    std::array<std::vector<uint32_t>, kProgramCount> loaded;
+    std::vector<std::vector<uint32_t>> loaded(table_.size());
     uint32_t count = 0;
-    for (size_t i = 0; i < kProgramCount; ++i) {
-        const std::filesystem::path file = directory / (std::string(kPrograms[i].name) + ".spv");
-        std::ifstream in(file, std::ios::binary | std::ios::ate);
-        if (!in) {
-            if (requireAll) {
-                return Status::error(StatusCode::IoError, "SpirvLibrary::loadDirectory: cannot open " + file.string());
-            }
+    for (size_t i = 0; i < table_.size(); ++i) {
+        const std::filesystem::path file = directory / (std::string(table_[i].name) + ".spv");
+        std::error_code ec;
+        if (!requireAll && !std::filesystem::exists(file, ec)) {
             continue;
         }
-        const std::streamoff size = in.tellg();
-        if (size <= 0 || size % static_cast<std::streamoff>(sizeof(uint32_t)) != 0) {
+        auto bytes = readWholeFile(file);
+        if (!bytes.ok()) {
+            return Status::error(bytes.status().code, "SpirvLibrary::loadDirectory: " + bytes.status().message);
+        }
+        if (bytes.value().empty() || bytes.value().size() % sizeof(uint32_t) != 0u) {
             return Status::error(StatusCode::InvalidFormat,
-                                 file.string() + ": SPIR-V size is not a positive multiple of 4 bytes");
+                                 pathToUtf8(file) + ": SPIR-V size is not a positive multiple of 4 bytes");
         }
-        std::vector<uint32_t> words(static_cast<size_t>(size) / sizeof(uint32_t));
-        in.seekg(0);
-        if (!in.read(reinterpret_cast<char*>(words.data()), size)) {
-            return Status::error(StatusCode::IoError, "SpirvLibrary::loadDirectory: cannot read " + file.string());
-        }
-        if (Status st = validateSpirv(words, file.string()); !st.ok()) {
+        std::vector<uint32_t> words(bytes.value().size() / sizeof(uint32_t));
+        std::memcpy(words.data(), bytes.value().data(), bytes.value().size());
+        if (Status st = validateSpirv(words, pathToUtf8(file)); !st.ok()) {
             return st;
         }
         loaded[i] = std::move(words);
         ++count;
     }
-    if (!impl_) {
-        impl_ = std::make_unique<Impl>();
-    }
-    for (size_t i = 0; i < kProgramCount; ++i) {
+    for (size_t i = 0; i < table_.size(); ++i) {
         if (!loaded[i].empty()) {
-            impl_->programs[i] = std::move(loaded[i]);
+            storage().programs[i] = std::move(loaded[i]);
         }
     }
     return count;
 }
 
 std::span<const uint32_t> SpirvLibrary::spirv(std::string_view name) const {
-    const int64_t i = programIndex(name);
+    const int64_t i = programIndex(table_, name);
     if (i < 0 || !impl_) {
         return {};
     }

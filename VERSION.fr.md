@@ -82,6 +82,9 @@ chargent comme avant.
   `writeFileAtomically()`, avec `readWholeFile()` et les contrôles d’une table de sections qui ne peuvent pas
   déborder, `rangeWithin()`, `fileSection()`, `copySection()`. Les fichiers `.cynnl` et le cache de
   pipelines de `HeadlessHost` s’en servent.
+- **Chargeur SPIR-V en commun** : `SpirvLibrary(programs)` sert la table de programmes de n’importe quelle
+  librairie, plus seulement celle de CyNNL. Un fichier `.spv` présent mais illisible est maintenant une
+  erreur de `loadDirectory()`, et non plus un fichier absent.
 
 ## Changements de la 0.4.1
 

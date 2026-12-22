@@ -5,13 +5,20 @@
 
 #include <doctest/doctest.h>
 
+#include "cynnl/core/file_io.hpp"
 #include "cynnl/core/network.hpp"
 #include "cynnl/vk/network.hpp"
+#include "cynnl/vk/shader_source.hpp"
 #include "vk_test_harness.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <random>
+#include <span>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 using namespace cynnl;
@@ -250,4 +257,43 @@ TEST_CASE("B9: grids with one feature do not shift the FP16 reads of the grids a
             }
         }
     }
+}
+
+TEST_CASE("SpirvLibrary serves the programs of another library") {
+    static constexpr SpirvProgramInfo kTable[] = {{"lib_a", "a.slang", "mainA", "spirv_1_5", "", ""},
+                                                  {"lib_b", "b.slang", "mainB", "spirv_1_5", "", ""}};
+    CHECK(findSpirvProgram(kTable, "lib_b") == &kTable[1]);
+    CHECK(findSpirvProgram(kTable, "mlp_infer_fp16") == nullptr);
+
+    const std::vector<uint32_t> words = {0x07230203u, 0x00010500u, 0u, 1u, 0u};
+    SpirvLibrary lib(kTable);
+    CHECK(lib.programs().size() == 2u);
+    CHECK(lib.size() == 0u);
+    REQUIRE(lib.add("lib_a", words).ok());
+    CHECK_FALSE(lib.add("mlp_infer_fp16", words).ok()); // CyNNL's, not in this table
+    CHECK(lib.size() == 1u);
+    CHECK(lib.spirv("lib_a").size() == words.size());
+    CHECK(lib.spirv("lib_b").empty());
+
+    SpirvLibrary moved = std::move(lib);
+    CHECK(moved.size() == 1u);
+    CHECK(moved.programs().data() == kTable);
+
+    // From files: the missing one is optional unless requireAll
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("cynnl_spirv_" + std::to_string(std::random_device{}()));
+    REQUIRE(std::filesystem::create_directory(dir));
+    const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4u);
+    REQUIRE(writeFileAtomically(dir / "lib_b.spv", bytes).ok());
+    auto count = moved.loadDirectory(dir);
+    REQUIRE(count.ok());
+    CHECK(count.value() == 1u);
+    CHECK(moved.size() == 2u);
+    CHECK_FALSE(moved.loadDirectory(dir, true).ok());
+    REQUIRE(writeFileAtomically(dir / "lib_b.spv", bytes.first(6)).ok());
+    CHECK(moved.loadDirectory(dir).status().code == StatusCode::InvalidFormat);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    CHECK(SpirvLibrary().programs().data() == spirvPrograms().data());
 }
