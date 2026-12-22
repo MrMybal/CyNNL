@@ -74,6 +74,10 @@ chargent comme avant.
   calculent la dernière couche en demi-précision : une sortie supérieure à 65 504 y est infinie, et juste
   ailleurs. Le chemin utilisé dépend du GPU : garder les cibles d’entraînement en dessous, ou imposer un
   autre chemin. `cynnl/vk/network.hpp` et `docs/inline-eval.fr.md` le disent, et un test le vérifie.
+- **B9, une grille à une caractéristique ne décale plus les grilles suivantes (FP16, GPU)** : une grille à
+  `featuresPerLevel = 1` et au nombre de valeurs impair fait commencer la suivante au milieu d’un mot de
+  32 bits, ce que les lectures FP16 ignoraient : sorties fausses de l’inférence fusionnée, sur tous les
+  chemins. Ces grilles sont maintenant lues valeur par valeur ; la disposition des paramètres ne change pas.
 
 ## Changements de la 0.4.1
 

@@ -70,7 +70,7 @@ struct EncodingConfig {
 
     // MultiResGrid2D / MultiResHashGrid3D
     uint32_t numLevels = 16;
-    uint32_t featuresPerLevel = 2; // 2, 4, or 8
+    uint32_t featuresPerLevel = 2; // 1, 2, 4 or 8
     uint32_t baseResolution = 16;
     float perLevelScale = 1.5f;
     uint32_t log2HashmapSize = 19; // HashGrid3D only: T = 2^log2HashmapSize

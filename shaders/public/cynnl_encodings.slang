@@ -359,6 +359,7 @@ public void cynnlEncodeComposite<TSlices : ICynnlArray<CynnlEncodingSliceDesc>, 
 // FP16 (half2 packed) Inline Encoding Evaluators (2x less VRAM bandwidth!)
 // Consumes VkNetwork::encodingParamsHalfBuffer() directly with zero copy.
 // ===========================================================================
+// halfElemBase must be even (cynnlLoadHalf2AsFloat2 takes any index).
 public float2 cynnlLoadHalf2At<TEncParamsFp16 : ICynnlBytes>(TEncParamsFp16 gEncParamsFp16, uint halfElemBase) {
     uint word = gEncParamsFp16.Load(halfElemBase * 2u);
     return float2(f16tof32(word & 0xFFFFu), f16tof32(word >> 16u));
@@ -400,14 +401,16 @@ public void cynnlEncodeGrid2DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDesc>,
         uint i01 = base + ((iy + 1u) * stride + ix) * F;
         uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
 
-        if (F == 2u) {
+        // Pairs need an even index: a grid with F = 1 can end on an odd one.
+        bool pairs = ((F | base) & 1u) == 0u;
+        if (F == 2u && pairs) {
             float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00) +
                          w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
                          w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
                          w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
             outVec[outBase + l * 2u + 0u] = val.x;
             outVec[outBase + l * 2u + 1u] = val.y;
-        } else if ((F & 1u) == 0u) {
+        } else if (pairs) {
             for (uint f = 0u; f < F; f += 2u) {
                 float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
                              w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
@@ -491,7 +494,9 @@ public void cynnlEncodeHashGrid3DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDe
         float w001 = wx0 * wy0 * wz1, w101 = wx1 * wy0 * wz1;
         float w011 = wx0 * wy1 * wz1, w111 = wx1 * wy1 * wz1;
 
-        if (F == 2u) {
+        // Pairs need an even index: a grid with F = 1 can end on an odd one.
+        bool pairs = ((F | base) & 1u) == 0u;
+        if (F == 2u && pairs) {
             float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000) +
                          w100 * cynnlLoadHalf2At(gEncParamsFp16, c100) +
                          w010 * cynnlLoadHalf2At(gEncParamsFp16, c010) +
@@ -502,7 +507,7 @@ public void cynnlEncodeHashGrid3DFp16<TGridLevels : ICynnlArray<CynnlGridLevelDe
                          w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
             outVec[outBase + l * 2u + 0u] = val.x;
             outVec[outBase + l * 2u + 1u] = val.y;
-        } else if ((F & 1u) == 0u) {
+        } else if (pairs) {
             for (uint f = 0u; f < F; f += 2u) {
                 float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
                              w100 * cynnlLoadHalf2At(gEncParamsFp16, c100 + f) +

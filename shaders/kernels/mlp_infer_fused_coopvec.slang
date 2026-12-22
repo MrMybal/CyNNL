@@ -213,14 +213,16 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 uint i01 = base + ((iy + 1u) * stride + ix) * F;
                 uint i11 = base + ((iy + 1u) * stride + (ix + 1u)) * F;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00) +
                                  w10 * cynnlLoadHalf2At(gEncParamsFp16, i10) +
                                  w01 * cynnlLoadHalf2At(gEncParamsFp16, i01) +
                                  w11 * cynnlLoadHalf2At(gEncParamsFp16, i11);
                     sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
                     sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w00 * cynnlLoadHalf2At(gEncParamsFp16, i00 + f) +
                                      w10 * cynnlLoadHalf2At(gEncParamsFp16, i10 + f) +
@@ -296,7 +298,9 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                 float w001 = wx0 * wy0 * wz1, w101 = wx1 * wy0 * wz1;
                 float w011 = wx0 * wy1 * wz1, w111 = wx1 * wy1 * wz1;
 
-                if (F == 2u) {
+                // Pairs need an even index: a grid with F = 1 can end on an odd one.
+                bool pairs = ((F | base) & 1u) == 0u;
+                if (F == 2u && pairs) {
                     float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000) +
                                  w100 * cynnlLoadHalf2At(gEncParamsFp16, c100) +
                                  w010 * cynnlLoadHalf2At(gEncParamsFp16, c010) +
@@ -307,7 +311,7 @@ void encodeSampleToShared(uint lane, uint sampleInBase) {
                                  w111 * cynnlLoadHalf2At(gEncParamsFp16, c111);
                     sEnc[outBase + l * 2u + 0u][lane] = half(val.x);
                     sEnc[outBase + l * 2u + 1u][lane] = half(val.y);
-                } else if ((F & 1u) == 0u) {
+                } else if (pairs) {
                     for (uint f = 0u; f < F; f += 2u) {
                         float2 val = w000 * cynnlLoadHalf2At(gEncParamsFp16, c000 + f) +
                                      w100 * cynnlLoadHalf2At(gEncParamsFp16, c100 + f) +

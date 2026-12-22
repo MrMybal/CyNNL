@@ -213,3 +213,41 @@ TEST_CASE("B8: outputs beyond 65 504 need a path without cooperative hardware (d
         }
     }
 }
+
+TEST_CASE("B9: grids with one feature do not shift the FP16 reads of the grids after them") {
+    auto& h = VkTestHarness::shared();
+    REQUIRE_MESSAGE(h.ok(), h.initError());
+    NetworkConfig cfg;
+    // 17 x 17 = 289 values: everything after starts in the middle of a 32-bit word
+    cfg.encoding = EncodingConfig::makeComposite(7, {
+        {0, EncodingConfig::makeGrid2D(1, 1, 16, 1.0f)},
+        {2, EncodingConfig::makeGrid2D(3, 2, 8, 1.7f)},
+        {4, EncodingConfig::makeHashGrid3D(3, 4, 4, 1.6f, 8)}}, true);
+    cfg.mlp.hiddenWidth = 32;
+    cfg.mlp.hiddenLayers = 2;
+    cfg.mlp.outputDim = 3;
+    cfg.networkCount = 2;
+    auto cpuRes = CpuNetwork::create(cfg);
+    REQUIRE(cpuRes.ok());
+    auto& cpu = cpuRes.value();
+    Rng rng(9);
+    for (auto& p : cpu.encMasterParams()) p = rng.nextUniform(-1.0f, 1.0f);
+    constexpr uint32_t N = 64;
+    std::vector<float> inputs(N * 7), expected(N * 3);
+    for (auto& x : inputs) x = rng.nextUniform(0.02f, 0.98f);
+
+    for (const uint32_t networkId : {0u, 1u}) {
+        cpu.infer(inputs, expected, N, false, CpuPrecisionMode::Fp32, networkId);
+        for (const ExecutionBackend backend : inferBackends(h)) {
+            for (const bool fused : {true, false}) {
+                const auto out = gpuInfer(h, cpu, inputs, backend, fused, networkId);
+                float maxDiff = 0.0f;
+                for (size_t i = 0; i < out.size(); ++i) maxDiff = std::max(maxDiff, std::fabs(out[i] - expected[i]));
+                CAPTURE(std::string(executionBackendName(backend)));
+                CAPTURE(fused);
+                CAPTURE(networkId);
+                CHECK(maxDiff < 2e-2f);
+            }
+        }
+    }
+}

@@ -64,6 +64,10 @@ Corrections of the audit of 2026-12-22. The API only grows and valid `.cynnl` fi
   compute the last layer in half precision: an output beyond 65 504 is infinite there and correct
   elsewhere. Which path runs depends on the device: keep the training targets below, or force another path.
   `cynnl/vk/network.hpp` and `docs/inline-eval.md` say so, and a test keeps the statement true.
+- **B9, grids with one feature no longer shift the grids after them (FP16, GPU)**: a grid with
+  `featuresPerLevel = 1` and an odd number of values makes the next one start in the middle of a 32-bit
+  word, which the FP16 reads ignored: wrong outputs of the fused inference, on every path. They now read
+  such grids value by value; the layout of the parameters does not change.
 
 ## Changes in 0.4.1
 
