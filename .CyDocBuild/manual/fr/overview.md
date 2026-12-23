@@ -4,18 +4,20 @@ title: Présentation de CyNNL
 description: Choisir une intégration CPU ou Vulkan pour de petits réseaux de rendu neuronal.
 section: Manuel
 order: 0
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Choisir un point de départ {#getting-started}
 
-CyNNL 0.2.0 fournit des encodages différentiables, de petits réseaux entièrement connectés et des primitives d’entraînement. C’est une bibliothèque C++20 indépendante du moteur, avec runtime Slang/Vulkan optionnel. Les systèmes de rendu, comme les caches de radiance et représentations neuronales de textures, restent à construire autour de ces primitives.
+CyNNL 0.4.2 fournit des encodages différentiables, de petits réseaux entièrement connectés et des primitives d’entraînement. C’est une bibliothèque C++20 indépendante du moteur, avec runtime Slang/Vulkan optionnel. Les systèmes de rendu, comme les caches de radiance et représentations neuronales de textures, restent à construire autour de ces primitives.
 
 - [Compiler un exemple CPU](doc:quickstart#build) sans Vulkan, Slang, Python ni CUDA.
 - [Configurer les encodages et réseaux](doc:configuration) pour vos données.
 - [Entraîner et évaluer](doc:training) avec paramètres maîtres FP32 et EMA/QAT optionnels.
 - [Intégrer Vulkan](doc:vulkan) à un périphérique et à un circuit de commandes existants.
 - [Utiliser les shaders intégrés](doc:shaders), [sauvegarder les poids](doc:serialization) ou [diagnostiquer un échec](doc:troubleshooting).
+
+Pour passer de la version 0.3 à la version 0.4, utilisez `auto` ou `std::span` pour les vues sur les paramètres CPU. Le réseau stocke ses paramètres dans `cynnl::Vector<T>` avec l’allocateur de l’hôte. Consultez le [guide de migration vers la version 0.4](https://github.com/MrMybal/CyNNL/blob/main/docs/migration-0.4.fr.md).
 
 ## Choix d’exécution {#backends}
 
