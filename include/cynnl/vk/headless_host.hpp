@@ -45,6 +45,10 @@ struct HeadlessHostOptions {
     // compiles its pipelines again unless the driver keeps them (about 50 s for a small network on
     // an RTX 3090 whose driver cache is full). Data the driver refuses starts an empty cache.
     std::filesystem::path pipelineCacheFile;
+    // Enables scalarBlockLayout too. CyNNL does not ask for it; programs of a library built on it that
+    // are compiled with -fvk-use-scalar-layout may need it (CyNDL, CyNDO). Creation fails on a device
+    // without it.
+    bool scalarBlockLayout = false;
 };
 
 class HeadlessHost {

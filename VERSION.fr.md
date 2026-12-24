@@ -6,6 +6,14 @@ Cet état des sources utilise la version **0.4.2** déclarée par CMake et expos
 
 La 0.4.0 prépare CyNNL pour un moteur qui compile ses sources et possède le GPU : Cyngine et son moteur de rendu Cyveyl 2.3.0 (fiche de passation « Bibliothèques neuronales »). La plupart des changements sont additifs ; ce qui peut casser une construction 0.3 est listé dans [Ruptures](#ruptures) et dans le [guide de migration](docs/migration-0.4.fr.md). Les notes des versions précédentes sont dans l’historique git.
 
+## Non publié
+
+- `HeadlessHost` laissait vivre son objet de messages de validation quand un autre hôte avait été créé
+  après lui sans validation : le pointeur global de la fonction était alors nul. La fonction vient
+  maintenant de l’instance.
+- `HeadlessHostOptions::scalarBlockLayout` (nouveau, éteint par défaut) active cette fonction de l’appareil
+  pour les programmes d’une bibliothèque bâtie sur CyNNL. CyNDL et CyNDO s’en servent.
+
 ## Changements de la 0.4.2
 
 Corrections de l’audit du 2026-12-22. L’API ne fait que s’étendre et les fichiers `.cynnl` valides se

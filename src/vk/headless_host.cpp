@@ -162,8 +162,12 @@ void HeadlessHost::destroy() noexcept {
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
     }
-    if (messenger_ != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT != nullptr) {
-        vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
+    if (messenger_ != VK_NULL_HANDLE) {
+        // From the instance itself. volk's global pointer is null once another host was created
+        // without validation, and the messenger was left alive.
+        const auto destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+        if (destroyMessenger != nullptr) destroyMessenger(instance_, messenger_, nullptr);
         messenger_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
@@ -382,6 +386,19 @@ Result<std::unique_ptr<HeadlessHost>> HeadlessHost::create(const HeadlessHostOpt
         std::string missing;
         for (const auto& m : req.missingRequired) missing += (missing.empty() ? "" : ", ") + m;
         return Status::error(StatusCode::Unsupported, "Device lacks required features: " + missing);
+    }
+
+    if (opt.scalarBlockLayout) { // see HeadlessHostOptions
+        VkPhysicalDeviceVulkan12Features has12{};
+        has12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 has{};
+        has.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        has.pNext = &has12;
+        vkGetPhysicalDeviceFeatures2(host->physicalDevice_, &has);
+        if (has12.scalarBlockLayout != VK_TRUE) {
+            return Status::error(StatusCode::Unsupported, "Device lacks required features: scalarBlockLayout");
+        }
+        req.features12.scalarBlockLayout = VK_TRUE;
     }
 
     const float prio = 1.0f;
